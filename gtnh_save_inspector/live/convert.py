@@ -17,6 +17,7 @@ import re
 from ..dimensions import label_for_id
 from ..filters import normalize_measurements
 from ..machines import get_active_profile
+from ..measurements import valid_inventory_summary
 from ..extractors.schema import SchemaExtractorLive
 from .evidence import live_identity_conflict, mark_duplicate_positions, runtime_names
 
@@ -72,26 +73,83 @@ def live_selectors(machine, profile=None):
     return result
 
 
+@lru_cache(maxsize=128)
+def _runtime_targets(catalog, pack, token):
+    """Enumerate the registered ID and possible JVM class pairs for a selector.
+
+    A single pipe ID can use either its registered class or a concrete parent.
+    Conversely the parent class can match several IDs. Keep the pack in the
+    key because registrations and categories can change between releases.
+    """
+    numeric = token.isdecimal()
+    category = token in _CATEGORIES
+    targets = set() if numeric or category else set(_registered_targets(catalog, token, pack))
+    result = set()
+    for profile in ([pack] if pack else catalog.profiles):
+        if numeric:
+            mid = int(token)
+            candidates = [(mid, profile.machine_for_id(mid))]
+        else:
+            candidates = profile._machines.items()
+        for mid, record in candidates:
+            if record is None or (category and record.category != token):
+                continue
+            by_id = numeric or category or "#" + str(mid) in targets
+            if by_id:
+                # An ID filter also receives unknown mod subclasses. An exact
+                # class filter alone cannot account for those rows.
+                result.add((profile.pack, mid, None))
+            if by_id or "=" + record.class_name in targets:
+                result.add((profile.pack, mid, record.class_name))
+            parent = profile.concrete_pipe_parent(record)
+            if parent and (by_id or "=" + parent.class_name in targets):
+                result.add((profile.pack, mid, parent.class_name))
+    return frozenset(result)
+
+
 def covers_live_query(scope, machine, found):
-    """Every requested alternative must lie in one captured alternative."""
-    from ..core.scope import _covers_machine
-    profile = scope.get("profile")
-    captured = live_selectors(scope.get("machine"), profile) or [("", False)]
-    requested = live_selectors(machine, profile)
-
-    def covers(original, literal, wanted, raw):
-        # An offline substring search would incorrectly infer that "EyeOf"
-        # captured MTEEyeOfHarmony, or that "MTE" and "mte" are equivalent.
-        if raw and (not found or not scope.get("runtime_names_complete")):
+    """A replay may narrow the actual JVM filter, never widen it."""
+    from ..machines import registry
+    catalog = registry()
+    pack = catalog.profile_named(scope.get("profile"))
+    captured = live_selectors(scope.get("machine"), pack)
+    if not captured:
+        captured = [("all" if scope.get("include_fallback") else "multiblock", False)]
+    requested = live_selectors(machine, pack)
+    unrestricted = ("all", False) in captured and scope.get("include_fallback")
+    complete = scope.get("runtime_names_complete")
+    covered = None
+    for wanted, raw in requested:
+        # A registered name can translate to an exact JVM class as well as to
+        # IDs. An old file with just the decoded label cannot reapply that test.
+        if raw:
+            if not (complete and found and (unrestricted or (wanted, True) in captured)):
+                return False
+            continue
+        if (not complete and wanted not in _CATEGORIES
+                and any(t.startswith("=") for t in _registered_targets(catalog, wanted, pack))):
             return False
-        unrestricted = original in ("", "all") and scope.get("include_fallback")
-        if (literal or raw) and not unrestricted and (original, literal) != (wanted, raw):
+        if unrestricted or (wanted, False) in captured:
+            continue
+        if covered is None:
+            covered = set()
+            # New probes can ask the JVM for the IDs behind a class as well.
+            # A row dropped in Python may have been an extension using that ID.
+            # Only claim the extra coverage when every sampled row survived
+            # the class filter, before --where or --until was applied.
+            complete_ids = (scope.get("class_id_prefilter") is True and scope.get("raw_count") is not None
+                            and scope["raw_count"] == scope.get("selection", {}).get("candidates"))
+            for original, literal in captured:
+                if literal:
+                    continue
+                covered.update(_runtime_targets(catalog, pack, original))
+                if complete_ids:
+                    for mid in _class_ids(catalog, pack, original):
+                        covered.update(_runtime_targets(catalog, pack, str(mid)))
+        needed = _runtime_targets(catalog, pack, wanted)
+        if not needed or not needed.issubset(covered):
             return False
-        return _covers_machine(scope, original, wanted, found)
-
-    return bool(requested) and all(
-        any(covers(original, literal, wanted, raw) for original, literal in captured)
-        for wanted, raw in requested)
+    return bool(requested)
 
 
 def runtime_names_complete(entries):
@@ -102,6 +160,19 @@ def runtime_names_complete(entries):
             return False
         seen = True
     return seen
+
+
+def decoded_identity_ids(scope, key, value):
+    """A decoded name in --where can span more IDs than an exact JVM class."""
+    from ..machines import registry
+
+    catalog = registry()
+    pack = catalog.profile_named(scope.get("profile"))
+    attr = {"machine": "label", "machineName": "label", "machineClass": "class_name",
+            "machineDisplay": "display", "machineDisplayZh": "display_zh"}[key]
+    ids = {mid for p in ([pack] if pack else catalog.profiles)
+           for mid, record in p._machines.items() if getattr(record, attr) == value}
+    return ",".join(map(str, sorted(ids)))
 
 
 def matches_live_machine(entry, wanted, profile=None):
@@ -191,6 +262,11 @@ def machine_to_entry(machine: dict, dim_labels=None) -> dict:
     sample = dict(machine)
     if not sample.get("class") and sample.get("mteClass"):
         sample["class"] = sample["mteClass"]
+    if not sample.get("class") and isinstance(sample.get("fullClass"), str):
+        # Some bridges only supply the binary name. Keep it for the identity
+        # check, even if the selected pack can resolve the numeric ID alone.
+        tail = sample["fullClass"].rsplit(".", 1)[-1]
+        sample["class"] = re.sub(r"^.*\$[0-9]*", "", tail) or tail
     # The tile ID and a reflected mID can disagree. Decode against the tile
     # ID for display, but never let a conflicting value prove a condition.
     raw = sample.get("fields") or {}
@@ -231,11 +307,37 @@ def machine_to_entry(machine: dict, dim_labels=None) -> dict:
     if invalid_id or live_identity_conflict(entry, profile.pack if profile else None):
         entry["invalid_fields"] = ["mID"]
     inventory = sample.get("inventory")
-    if isinstance(inventory, dict) and inventory.get("incomplete") is True:
+    if inventory is not None and not valid_inventory_summary(inventory):
         entry.setdefault("invalid_fields", []).extend(("inventory.itemCount", "inventory.slotsUsed"))
-        if "inventory" in fields:
+        if isinstance(fields.get("inventory"), dict):
             fields["inventory"].update(itemCount=None, slotsUsed=None)
     return normalize_measurements(entry)
+
+
+def _class_ids(catalog, pack, token):
+    """The actual IDs accompanying a registered JVM class, including pipe children."""
+    from ..machines import canonical_machine_name
+
+    if (token.isdecimal() or token.casefold() in _CATEGORIES
+            or not any(t.startswith("=") for t in _registered_targets(catalog, token, pack))):
+        return set()
+    return {mid for _, mid, _ in _runtime_targets(catalog, pack, canonical_machine_name(token))}
+
+
+def probe_filter(machine, profile=None):
+    """Collect registered IDs alongside exact classes, then recheck classes in Python."""
+    from ..machines import registry
+
+    spec = agent_filter(machine, profile)
+    if not spec or "=" not in spec:
+        return spec, False
+    catalog = registry()
+    extra_ids = {"#" + str(mid) for token in machine_tokens(machine)
+                 for mid in _class_ids(catalog, profile, token)}
+    extra_ids.difference_update(spec.split(","))
+    if not extra_ids:
+        return spec, False
+    return ",".join([spec, *sorted(extra_ids)]), True
 
 
 def agent_filter(machine, profile=None):

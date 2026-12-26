@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.3 命令手册
+# GTNH Save Inspector v1.3.4 命令手册
 
 [返回首页](README.md) · [GUI 图解](README.md#gui) · [AI 调用指南](README.md#ai) · [English](README_en.md)
 
@@ -64,13 +64,17 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 
 普通浏览可按位置跳过无关区块。`check --world` 和带 `--strict`、`--report` 或 `--out` 的扫描会核对所选维度内的区块，防止漏掉放错位置的记录。`--limit`、`--top` 的早停规则仍生效。
 
-条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。支持 `stored.fluid.hydrogen` 这样的路径，实际带点的键优先。预览截断导致路径有歧义时，字段按不可用处理。
+条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。条件、坐标和数值选项中的数字都不能加下划线。科学计数法要写完整，如 `1e+3`。比较类似数字的文本时给值加引号，如 `progress="29178_"`。
+
+支持 `stored.fluid.hydrogen` 这样的路径，实际带点或方括号的键优先。预览截断导致路径有歧义时，字段按不可用处理。
 
 从 v1.3.2 起，`fields.` 明确选择业务字段。`fields.level` 读 `level`，`fields.fields.level` 才读字面键 `fields.level`。同理，用 `fields.extractor` 选择插件的同名字段。迁移旧筛选和白名单时请核对键名。
 
 双精度读数恰好表示有符号 64 位大整数时，按精确整数计算。其他浮点数按显示的十进制值比较，筛选、断言和差值使用同一规则。无法准确表示的差值为 `null`。布尔值用 `true` 或 `false`。`NaN` 和无穷大会标为不可用，包括预览省略的部分。
 
-一个数字维度对应多个实际目录时，用 `--dim` 给出完整目录名。一个 ZIP 只能有一个顶层世界。目录和 ZIP 都按文件名识别 `level.dat`，忽略大小写。子存档的区块归子存档所有。
+`--dim 0` 和 `--dim overworld` 指主世界。若有同名的 `overworld/region` 子目录，用 `--dim ./overworld` 单独查询。嵌套目录要显式传入，如 `--dim Mods/DIM1`。同一编号或忽略大小写后有多个目录时，用实际目录名和原始大小写。
+
+一个 ZIP 只能有一个顶层世界。目录和 ZIP 都按文件名识别 `level.dat`，忽略大小写。子存档的区块归子存档所有。
 
 `scope.selection.missing` 统计候选机器缺少的字段。`unresolved` 单列仍可能影响结果的数量。候选数为零时，用已知字段定义核对拼写。无法验证的字段会提示 `missing_fields`。
 
@@ -87,7 +91,7 @@ gtnh-inspect dump --world tests/fixtures/world --dim 0 --pos "1,49,1" --max-item
 
 `show` 查看提取后的字段。`dump` 查看原始 NBT 预览，`--max-items` 默认 64。两者都支持 `--profile`。省略维度时默认取首个命中。
 
-`--strict` 会检查所选维度的所有区块，确认坐标唯一。遇到重复、错位或区块读取失败时返回 3。大存档建议指定 `--dim`。`show --strict` 还会核对字段和机型版本。遇到 `ambiguous_profile` 时指定 `--profile`。单点未找到返回 2。要断言不存在，用 `check --expect-count 0`。
+`--strict` 会检查所选维度的所有区块，确认坐标唯一。遇到重复、错位、区块读取失败，或有记录缺少坐标且无法排除它也在目标位置时，返回 3。大存档建议指定 `--dim`。`show --strict` 还会核对字段和机型版本。遇到 `ambiguous_profile` 时指定 `--profile`。单点未找到返回 2。要断言不存在，用 `check --expect-count 0`。
 
 ## 5. 批量扫描与分页
 
@@ -117,6 +121,8 @@ gtnh-inspect scan --world tests/fixtures/world --sort progress --offset 0 --limi
 
 `scan --json` 的记录在 `entries`，范围在 `snapshot.meta.scope`。`--summary` 把范围放在顶层 `scope`。`--jsonl` 每行一台机器，不能和汇总选项合用。
 
+<a id="checks"></a>
+
 ## 6. 断言和复验
 
 ```powershell
@@ -132,6 +138,8 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 
 快照有筛选或边界时，只能证明记录范围内的情况。未采到、坐标冲突、字段缺失、解析失败、旧快照缺少范围等情况，都可能让结论变为 `INCONCLUSIVE`。
 
+复验旧快照时，非空结果只覆盖文件中记录的维度。v1.3.3 及更早版本可能漏扫 `overworld/region` 子目录。要确认整个世界的数量，请用新版重新扫描。保留文件和 `scope` 中的版本号，工具靠它们识别旧数据的限制。
+
 只写 `check --snapshot 文件` 会检查已保存的记录。指定新目标时，必须能证明新范围没有扩大。比如原快照筛选了 `progress>100`，复验 `progress>200` 有效。改成 `progress>0` 需要重扫。新增机型、维度或坐标时，请一并保留原筛选条件。
 
 按机型筛过的旧快照可能缺少 `scope.selector_exceptions`。改用新 ID 或别名时，如果无法排除其他同名、同 ID 机器，工具会返回 3。可以按原条件复验，或用 `scan --all --strict --out` 重采。
@@ -144,7 +152,11 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 |---|---|
 | `scope_conflict` | 记录与声明的数量、位置、机型或筛选条件矛盾。核对 ID、类别和版本，再重新采集 |
 | `legacy_filter_unverified` | 旧版筛选可能丢失记录。用当前版本按相同目标重采 |
-| `legacy_inventory_unverified` | 旧版库存可能跳过无法读取的物品。只看得到数量下界，确认空仓或精确数量需重采 |
+| `legacy_inventory_unverified` | 旧版可能漏读物品，或把小写 `inventory` 当成实际库存。即使数量非零，也请重采 |
+| `legacy_dimensions_unverified` | 旧版可能漏扫同名目录。用实际维度名重采，确认全世界为空时请重扫所有维度 |
+| `legacy_bytes_unverified` | 无法区分旧字节数组、文本和同形对象。用同一新版工具重采两边 |
+| `legacy_number_unverified` | 旧读数丢失类型，或无法确认大整数的零值。请重新采集 |
+| `identity_conflict` | 机器 ID、运行时类或选定版本不一致。核对 `--profile` 和实际整合包 |
 | `unverified_world` | 世界头无效或缺失。核对路径和 `level.dat` |
 | `unverified_chunks` | 有区块未核实，零命中和非零数量都无法确认。改用 `check --world`，或用 `scan --strict --out` 重新采集 |
 | `ambiguous_dims` | 数字 ID 对应多个维度目录。改用明确目录名 |
@@ -180,7 +192,11 @@ gtnh-inspect diff --a baseline.json --b after.json --ignore idleSinceStop --allo
 
 `--ignore` 和 `--allow-field` 优先匹配字面键。若存在 `foo.bar`，允许它变化不会放行嵌套对象 `foo` 下的 `bar`。`items[0]` 可指定第一个元素，`items` 覆盖整个列表。按 `--machine` 比较时，`selection_changed=true` 表示同一位置进入或退出筛选。`matched_before` 和 `matched_after` 给出两侧状态，字段白名单不会放行此变化。
 
-长字段只显示预览。`preview_count` 记录摘要数，`preview_hashes` 核对省略内容，变化路径以 `.__omitted__` 结尾。摘要缺失或旧版预览无法核实时，`comparison.preview_unverified` 会标出数量。此时严格比较返回 3，请用同一新版工具重新采集。检查具体值可用 `dump` 或专用提取器。两份快照都记录世界指纹且不匹配时，比较会提示来源不同。
+长字段只显示预览。`preview_count` 记录摘要数，`preview_hashes` 核对省略内容，`preview_kinds` 区分省略提示和真实的 `...` 键。省略内容变化时，路径以 `.__omitted__` 结尾。`comparison.preview_unverified` 大于 0 时，严格比较返回 3，请用同一新版工具重新采集。检查具体值可用 `dump` 或专用提取器。
+
+字节数组以十六进制显示。`byte_paths` 记录它们在每行 `fields` 中的路径，`byte_count` 记录路径数。`check` 示例的路径从 `values` 算起。`--group-by` 的路径从当前分组算起，以 `value` 开头。普通对象也可以有 `hex` 键，判断类型请读路径标记。字节数组和同形对象互换时，变化路径以 `.__type__` 结尾。
+
+两份快照都记录世界指纹且不匹配时，比较会提示来源不同。摘要和范围检查能发现部分缺失或矛盾，无法证明文件未经改写。
 
 摘要路径里的字面点号写成 `%2E`。例如 `extra.box%2Esub` 是一个含点号的键，`extra.box.sub` 是两层键。忽略父字段时也会忽略它下面的数组变化。
 
@@ -250,7 +266,9 @@ gtnh-inspect probe stop --pid 12345 --json
 
 `scope.missing_dims` 是请求了但没有加载的维度，`scope.failed_dims` 是读取失败的维度。只加载一部分时，`probe dump` 保留可见记录并返回 3。请求的维度全部未加载时，`dump` 返回 1，要求命中的监控返回 3。普通监控还应检查每帧的 `scope`。
 
-在线快照保留 `runtime_class` 和 `runtime_full_class`。复验类名片段时使用 JVM 的大小写和前后缀规则。旧版缺少这些值时，改用明确的数字 ID 或重新采集。库存读取失败会标记 `invalid_fields`。监控期间服务中断且未可靠命中时，`--require-match` 返回 3。
+在线快照保留 `runtime_class` 和 `runtime_full_class`。复验类名片段时使用 JVM 的大小写和前后缀规则。一种运行时类可能对应多个 ID。只采了 `15470` 时，不能确认所有 `MTEPipeData` 的数量。按类名或完整范围重新采集。
+
+v1.3.4 使用 Agent 19 和协议 20。扩展字段里的 Java 大整数与同内容文本会保留不同类型。库存读取失败会标记 `invalid_fields`。监控期间服务中断且未可靠命中时，`--require-match` 返回 3。
 
 ## 9. GUI 和配置
 

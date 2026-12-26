@@ -83,7 +83,9 @@ def dimension_key(label) -> Tuple[str, object]:
     dimension_id = dimension_id_of(label)
     if dimension_id is not None:
         return ("id", dimension_id)
-    return ("label", str(label).lower())
+    # Alias detection must agree with resolve_dim, including Unicode names
+    # where lowercasing alone cannot detect two competing spellings.
+    return ("label", str(label).casefold())
 
 
 def ambiguous_dimensions(requested, folders):

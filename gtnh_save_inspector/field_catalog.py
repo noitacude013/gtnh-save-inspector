@@ -7,7 +7,7 @@ import re
 from .machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, decoder_name,
 )
-from .machines import CATEGORY_PIPE, FIELD_GROUPS, Machine, Profile
+from .machines import CATEGORY_PIPE, FIELD_GROUPS, Machine, Profile, registry
 
 
 # Only report units established by the source quantity. For example, chance
@@ -30,6 +30,7 @@ _DETAILS = {
     "shutdown": ("Last shutdown reason key", None),
     "checkRecipe": ("Recipe check result key", None),
     "machineName": ("Resolved machine label", None),
+    "machineClass": ("Fully qualified class saved for ambiguous offline labels", None),
     "machineCategory": ("Machine category in the profile", None),
     "machineDisplay": ("Display name", None),
     "machineDisplayZh": ("Chinese display name when distinct", None),
@@ -115,6 +116,8 @@ def _common(fields, machine):
     ))
     fields.setdefault("inventory", _field("inventory", "tag", ["Inventory", "inventory"], live=True))
     fields["extra"] = _field("extra", "tag", live=True)
+    if machine.label in registry().ambiguous_classes:
+        fields["machineClass"] = _field("machineClass", "string", source="registry")
     names = ["machineName", "machineCategory"]
     if machine.display or machine.factory:
         names.append("machineDisplay")
@@ -246,8 +249,6 @@ def describe_fields(profile: Profile, machine: Machine, wanted=None) -> list:
 
 def unverified_fields(names, machine=None, profile=None):
     """Check spelling against a known schema when no rows are available."""
-    from .machines import registry
-
     originals = {name: name.removeprefix("fields.") for name in names
                  if name not in ("fields", "machine", "pos", "dim", "chunk")}
     names = set(originals.values()) - {"mID"}

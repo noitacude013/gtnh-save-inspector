@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Live probe agent for gtnh-save-inspector (protocol version 19).
+ * Live probe agent for gtnh-save-inspector (protocol version 20).
  *
  * Attached to a running GTNH client/server JVM, it periodically writes one JSON line
  * describing every GregTech meta tile entity it can find:
@@ -31,6 +31,8 @@ import java.util.TreeSet;
  *  "dim":180,"x":..,"y":..,"z":..,"chunk":[cx,cz],"chunkModified":true,
  *  "fields":{...},"inventory":{...}}]}
  *
+ * Version 20 emits reflected BigInteger values as integers, preserving the
+ * distinction from decimal strings in extension fields.
  * Version 19 distinguishes unreadable item counts from zero and reports each
  * new server outage, including those shortly after a successful reconnection.
  * Version 18 isolates tile reflection failures and enforces the sampling window
@@ -55,7 +57,7 @@ import java.util.TreeSet;
  * out=PATH;stop=PATH;session=ID;interval=1000;filter=A,B;samples=1;timeoutNanos=0;log=PATH;maxfields=400
  * mbonly=true;delegates=false;mode=machines|worlds|chunk|te;max=500
  */
-public class LiveProbeAgent18 {
+public class LiveProbeAgent19 {
 
     /** Parse the filter once per attach, even for multi-ID pipe families. */
     static final class MachineFilter {
@@ -303,7 +305,7 @@ public class LiveProbeAgent18 {
         // Changing current invalidates the previous sampler. Only its own
         // thread may close the streams, after notifying its reader of exit.
         Session session;
-        synchronized (LiveProbeAgent18.class) {
+        synchronized (LiveProbeAgent19.class) {
             generationCounter++;
             session = new Session(generationCounter, out, log, stopPath, sessionTag, filter, mode,
                     maxMachines, maxFields, dimFilter, targetX, targetY, targetZ,
@@ -311,7 +313,7 @@ public class LiveProbeAgent18 {
             session.timeoutNanos = timeoutNanos;
             current = session;
         }
-        logline(session, "live probe 18 attached (protocol=19, generation=" + session.generation
+        logline(session, "live probe 19 attached (protocol=20, generation=" + session.generation
                 + ", interval=" + intervalMs + "ms, filter=" + filter
                 + ", mbonly=" + multiblocksOnly + ")");
         retirePreviousAgent(session);
@@ -332,7 +334,7 @@ public class LiveProbeAgent18 {
                             + "\"" + (session.timedOut ? ",\"timedOut\":true" : "")
                             + ",\"time\":" + System.currentTimeMillis() + "}");
                     closeQuietly(session);
-                    synchronized (LiveProbeAgent18.class) {
+                    synchronized (LiveProbeAgent19.class) {
                         if (current == session) current = null;
                     }
                     if (session.stopPath != null && session.stopPath.contains(".stop.")) {
@@ -367,8 +369,9 @@ public class LiveProbeAgent18 {
         for (Class<?> prior : inst.getAllLoadedClasses()) {
             String name = prior.getName();
             if (!"LiveProbeAgent14".equals(name) && !"LiveProbeAgent15".equals(name)
-                    && !"LiveProbeAgent16".equals(name) && !"LiveProbeAgent17".equals(name)) continue;
-            if (prior.getClassLoader() != LiveProbeAgent18.class.getClassLoader()) continue;
+                    && !"LiveProbeAgent16".equals(name) && !"LiveProbeAgent17".equals(name)
+                    && !"LiveProbeAgent18".equals(name)) continue;
+            if (prior.getClassLoader() != LiveProbeAgent19.class.getClassLoader()) continue;
             try {
                 Field currentField = prior.getDeclaredField("current");
                 if (!(name + "$Session").equals(currentField.getType().getName())) continue;
@@ -1567,7 +1570,7 @@ public class LiveProbeAgent18 {
             return value.toString();
         }
         if (value instanceof Integer || value instanceof Long || value instanceof Short
-            || value instanceof Byte) {
+            || value instanceof Byte || value instanceof BigInteger) {
             return value.toString();
         }
         if (value instanceof Float || value instanceof Double) {
@@ -1576,9 +1579,6 @@ public class LiveProbeAgent18 {
                 return null;
             }
             return Double.toString(number);
-        }
-        if (value instanceof BigInteger) {
-            return quote(value.toString());
         }
         if (value instanceof String) {
             return quote((String) value);

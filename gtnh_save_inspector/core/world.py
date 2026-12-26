@@ -17,6 +17,32 @@ from .region import RegionFile, level_of, tile_entities_of
 REGION_DIR_RE = re.compile(r"(?:(?P<dir>.+)/)?region/", re.IGNORECASE | re.ASCII)
 REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca", re.IGNORECASE | re.ASCII)
 ChunkNeedle = Union[bytes, Tuple[bytes, ...]]
+# The root has always been called "overworld". A child with that literal
+# name needs its own label, outside the namespace of valid save paths.
+_CHILD_OVERWORLD = "./overworld"
+
+
+def _dimension_label(folder):
+    if not folder:
+        return "overworld"
+    return _CHILD_OVERWORLD if folder == "overworld" else folder
+
+
+def _dimension_folder(label):
+    if label == "overworld":
+        return ""
+    return "overworld" if label == _CHILD_OVERWORLD else label
+
+
+def _spelling(name, choices):
+    """Exact spelling wins. Never choose between two case variants by order."""
+    folded = name.casefold()
+    matches = [value for value in choices if value.casefold() == folded]
+    if name in matches or not matches:
+        return name
+    if len(matches) > 1:
+        raise WorldError("ambiguous dimension spelling: %s" % name)
+    return matches[0]
 
 
 def level_file(directory):
@@ -111,6 +137,7 @@ class ScanStats:
         self.chunks_skipped = 0
         self.chunks_parsed = 0
         self.parse_errors = 0
+        self.invalid_positions = 0  # Incomplete coordinates that could match a strict point.
         self.tile_entities = 0
 
     def add(self, **values):
@@ -170,14 +197,26 @@ class WorldSource:
         """Return a stable label for the actual dimension directory."""
         return dim
 
+    def dimension_choices(self, requested):
+        """Expose spelling collisions for explicitly requested nested paths only."""
+        labels = list(self.dims())
+        for name in requested or ():
+            if "/" in name and name != _CHILD_OVERWORLD:
+                labels.extend(self._nested_spellings(name))
+        return list(dict.fromkeys(labels))
+
+    def _nested_spellings(self, name):
+        return ()
+
     def _dimension_belongs_here(self, dim: str) -> bool:
         """A child save owns its region files, including its own dimensions."""
         if dim == "overworld":
             return True
+        dim = _dimension_folder(dim)
         if not dim or "\\" in dim or os.path.isabs(dim) or os.path.splitdrive(dim)[0]:
             return False
         parts = dim.split("/")
-        if any(part in ("", ".", "..") for part in parts):
+        if any(part in ("", ".", "..") or os.path.splitdrive(part)[0] for part in parts):
             return False
         return not any(self.exists("/".join(parts[:i]) + "/level.dat")
                        for i in range(1, len(parts) + 1))
@@ -228,7 +267,7 @@ class DirectoryWorld(WorldSource):
     def _region_folder(self, dim):
         if not self._dimension_belongs_here(dim):
             return None
-        prefix = "" if dim == "overworld" else dim + "/"
+        prefix = "" if dim == "overworld" else _dimension_folder(dim) + "/"
         folder = self._abs(prefix)
         if not os.path.isdir(folder):
             return None
@@ -243,7 +282,8 @@ class DirectoryWorld(WorldSource):
     @cached_property
     def _folders(self):
         folders, physical = {}, {}
-        for dim in ["overworld"] + sorted(name for name in os.listdir(self.path) if name != "overworld"):
+        for folder in [""] + sorted(os.listdir(self.path)):
+            dim = _dimension_label(folder)
             path = self._region_folder(dim)
             if not path:
                 continue
@@ -253,10 +293,31 @@ class DirectoryWorld(WorldSource):
                 folders[dim] = path
         return folders, physical
 
+    def _nested_spellings(self, name):
+        # Walk only matching components. A second spelling matters even if the
+        # caller selected the first exactly: both must survive on replay.
+        if not self._dimension_belongs_here(name):
+            return ()
+        parents = [""]
+        for part in name.split("/"):
+            children = []
+            for parent in parents:
+                with os.scandir(self._abs(parent)) as entries:
+                    for item in entries:
+                        if item.name.casefold() != part.casefold() or not item.is_dir():
+                            continue
+                        child = parent + "/" + item.name if parent else item.name
+                        if not self.exists(child + "/level.dat"):
+                            children.append(child)
+            parents = children
+        return sorted(child for child in parents if self._region_folder(child))
+
     def physical_dimension(self, dim):
         folders, physical = self._folders
-        if dim in folders:
+        if dim in folders or dim == _CHILD_OVERWORLD:
             return dim
+        if "/" in dim:
+            dim = _spelling(dim, self._nested_spellings(dim))
         path = self._region_folder(dim)
         if path is None:
             return dim
@@ -265,10 +326,12 @@ class DirectoryWorld(WorldSource):
         return physical.setdefault(os.path.realpath(self._abs(path)), dim)
 
     def dims(self) -> Dict[str, str]:
-        return {dim: "" if dim == "overworld" else dim for dim in self._folders[0]}
+        return {dim: _dimension_folder(dim) for dim in self._folders[0]}
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
-        path = self._folders[0].get(dim) or self._region_folder(dim)
+        path = self._folders[0].get(dim)
+        if not path and dim != _CHILD_OVERWORLD:
+            path = self._region_folder(dim)
         if not path:
             return []
         region_dir = self._abs(path)
@@ -296,6 +359,10 @@ class ZipWorld(WorldSource):
         try:
             self._headers = {}
             for name in self._names:
+                if "\\" in name:
+                    leaf = name.replace("\\", "/").rsplit("/", 1)[-1]
+                    if leaf.casefold() == "level.dat" or REGION_FILE_RE.fullmatch(leaf):
+                        raise WorldError("ambiguous backup path: %s" % name)
                 folder, sep, base = name.rpartition("/")
                 if base.casefold() == "level.dat":
                     key = folder + sep + "level.dat"
@@ -304,6 +371,12 @@ class ZipWorld(WorldSource):
                     self._headers[key] = name
             self._folded_headers = {key.casefold() for key in self._headers}
             self._world_root = world_root or self._detect_world_root(self._headers)
+            for key in self._headers:
+                # An alternate spelling such as child/./level.dat must not
+                # make child/region appear to belong to the enclosing world.
+                if key.startswith(self._world_root) and any(
+                        part in ("", ".", "..") for part in key[len(self._world_root):].split("/")):
+                    raise WorldError("ambiguous level.dat path: %s" % key)
         except WorldError:
             self._zip.close()
             raise
@@ -343,18 +416,36 @@ class ZipWorld(WorldSource):
 
     def entries(self) -> List[str]:
         prefix = self._world_root
-        return [name[len(prefix) :] for name in self._names if name.startswith(prefix)]
+        entries = []
+        for name in self._names:
+            if name.startswith(prefix):
+                entries.append(name[len(prefix):])
+            elif (name[:len(prefix)].casefold() == prefix.casefold()
+                  and REGION_DIR_RE.match(name, len(prefix))):
+                # A directory backup cannot represent two case variants of
+                # this root on Windows. Do not silently discard its regions.
+                raise WorldError("ambiguous spelling of backup world root: %s" % name)
+        return entries
 
     @cached_property
     def _regions(self) -> Dict[str, List[Tuple[str, int, int]]]:
         # Archive member order must not change the version vote or --limit.
         # Index once and visit each dimension in the same order as a directory.
-        groups, spellings = {}, {}
+        groups, spellings, excluded = {}, {}, set()
         for rest in self.entries():
             folder = REGION_DIR_RE.match(rest)
-            if not folder or folder["dir"] == "overworld":
+            if not folder:
                 continue
-            dim = folder["dir"] or "overworld"
+            if folder["dir"] and any(part in ("", ".", "..") for part in folder["dir"].split("/")):
+                raise WorldError("ambiguous region path: %s" % rest)
+            dim = _dimension_label(folder["dir"])
+            if dim in excluded:
+                continue
+            # Validate the parent save's dimensions only. An independent
+            # child save's layout must not affect the parent lookup.
+            if dim not in groups and not self._dimension_belongs_here(dim):
+                excluded.add(dim)
+                continue
             if spellings.setdefault(dim, folder[0]) != folder[0]:
                 raise WorldError("multiple region directories for %s" % dim)
             regions = groups.setdefault(dim, [])
@@ -362,11 +453,19 @@ class ZipWorld(WorldSource):
             if match:
                 regions.append((rest, int(match[1]), int(match[2])))
         order = sorted(groups, key=lambda dim: (dim != "overworld", dim))
-        return {dim: sorted(groups[dim]) for dim in order if self._dimension_belongs_here(dim)}
+        return {dim: sorted(groups[dim]) for dim in order}
 
     def dims(self) -> Dict[str, str]:
         # As in DirectoryWorld, nested folders require an explicit dimension.
-        return {dim: "" if dim == "overworld" else dim for dim in self._regions if "/" not in dim}
+        return {dim: _dimension_folder(dim) for dim in self._regions if "/" not in _dimension_folder(dim)}
+
+    def physical_dimension(self, dim):
+        if "/" in dim and dim != _CHILD_OVERWORLD:
+            return _spelling(dim, self._regions)
+        return dim
+
+    def _nested_spellings(self, name):
+        return (dim for dim in self._regions if dim.casefold() == name.casefold())
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
         return list(self._regions.get(dim, ()))
@@ -437,8 +536,11 @@ def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int
         for (_, _, _, te), eligible in iter_scan_rows(world, [dim], stats=verify):
             if eligible and observe_vote is not None:
                 observe_vote(te)
-            if _block_position(te) == pos:
+            actual = _block_position(te)
+            if actual == pos:
                 yield te
+            elif actual is None and _could_match(te, pos):
+                verify.add(invalid_positions=1)
         return
     x, y, z = pos
     chunk_x, chunk_z = x >> 4, z >> 4
@@ -453,10 +555,20 @@ def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int
         return
     if check_header:
         level = level_of(chunk)
-        if (level.get("xPos"), level.get("zPos")) != (chunk_x, chunk_z):
+        header = level.get("xPos"), level.get("zPos")
+        if not all(type(value) is int for value in header) or header != (chunk_x, chunk_z):
             raise WorldError("chunk header does not match physical slot in %s" % dim)
+        entities = level.get("TileEntities", [])
+        if not isinstance(entities, list) or any(not isinstance(te, dict) for te in entities):
+            raise WorldError("invalid TileEntities list in %s" % dim)
     for te in tile_entities_of(chunk):
-        if _block_position(te) == pos:
+        actual = _block_position(te)
+        if check_header:
+            if actual is None and _could_match(te, pos):
+                raise WorldError("incomplete coordinates at %s in %s" % (list(pos), dim))
+            if actual is not None and (actual[0] >> 4, actual[2] >> 4) != (chunk_x, chunk_z):
+                raise WorldError("misplaced tile entity in %s" % dim)
+        if actual == pos:
             yield te
 
 
@@ -486,6 +598,17 @@ def _selected_slots(region, window):
             slot = (z << 5) | x
             if region.slot_info(slot) is not None:
                 yield slot
+
+
+def _could_match(te, pos):
+    """A valid differing coordinate is enough to rule out this position."""
+    if not isinstance(te, dict):
+        return True
+    for key, expected in zip(("x", "y", "z"), pos):
+        value = te.get(key)
+        if (type(value) is int or type(value) is float and value.is_integer()) and value != expected:
+            return False
+    return True
 
 
 def _block_position(te):

@@ -179,6 +179,8 @@ class _Reader:
                 if child_type == TAG_END:
                     return result
                 name = self.string()
+                if name in result:
+                    raise NbtError("duplicate NBT compound key %r" % name)
                 result[name] = self.payload(child_type)
         if tag == TAG_INT_ARRAY:
             length = self.i32()

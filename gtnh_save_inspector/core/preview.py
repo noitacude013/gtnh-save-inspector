@@ -7,18 +7,24 @@ import math
 import re
 from urllib.parse import unquote
 
+from .byte_values import byte_type_changes
+
 # The writer and the evidence verifier use the same display limits.
 CONTAINER_LIMIT = 8
 DYNAMIC_LIMIT = 16
 EXTRA_LIMIT = 32
 BYTE_LIMIT = 32
+# Plugins could define these business fields before row metadata used the names.
+SHADOWABLE_METADATA = frozenset(("extractor", "source_identity", "preview_count",
+                                 "preview_kinds", "byte_paths", "byte_count"))
 _STEP = re.compile(r"\.|\[([0-9]+)\]")
 
 
 def shadows_child(name, values):
     """A literal key can shadow either a named child or an array element."""
-    step = _STEP.search(name)
-    return step is not None and name[:step.start()] in values
+    # In "slot[0].energy" the parent may be the literal key "slot[0]",
+    # even when no key named "slot" exists.
+    return any(name[:step.start()] in values for step in _STEP.finditer(name))
 
 
 def child_path(parent, key):
@@ -34,9 +40,16 @@ class PreviewHashes(dict):
     def __init__(self):
         super().__init__()
         self.invalid = set()
+        self.kinds = {}
 
-    def record(self, path, tail):
+    def record(self, path, tail, kind):
         self[path] = fingerprint(tail, invalid=self.invalid, path=path)
+        self.kinds[path] = kind
+
+    def clip_map(self, path, visible, tail):
+        """A user key named '...' must not be mistaken for our size hint."""
+        self.record(path, tail, "literal" if "..." in visible else "map")
+        visible.setdefault("...", "%d more" % len(tail))
 
 
 def fingerprint(value, *, invalid=None, path=None):
@@ -84,6 +97,8 @@ def has_preview_marker(value):
 
 
 _EOH_MAPS = ("itemOutput", "fluidOutput")
+_PREFIX_WRITERS = ("1.2", "1.3", "1.3.0", "1.3.1", "1.3.2")
+PREVIEW_KINDS = ("map", "literal", "list", "bytes", "stack", "merged")
 
 
 class _LegacyHashes(dict):
@@ -94,26 +109,44 @@ class _LegacyPluginFields(dict):
     """Old compact snapshots could drop a null literal hiding a nested key."""
 
 
+class _LegacyOutput(dict):
+    """Keys possibly merged by stripping the old Eye of Harmony prefix."""
+
+    def __init__(self, value, uncertain):
+        super().__init__(value)
+        self.uncertain = uncertain
+
+
+def _lost_output_keys(root, value, hashes):
+    # Eight distinct visible keys plus the size hint prove that no
+    # visible pair merged. Even a child with its own digest might have
+    # overwritten a second spelling before the old preview was saved.
+    if root in hashes and len(value) == CONTAINER_LIMIT + 1 and has_preview_marker(value):
+        return set()
+    return set(value)
+
+
 def mark_legacy_previews(data, version):
     """Translate EOH paths and remember potentially lossy key selection."""
     from ..machine_decoders import EOH_PREFIX
 
-    if version not in ("1.2", "1.3", "1.3.0", "1.3.1", "1.3.2"):
+    if version not in _PREFIX_WRITERS:
         return
     for entry in data["entries"]:
         if entry.get("extractor"):
             fields = entry.get("fields")
-            if fields and all(value is not None for value in fields.values()):
+            if isinstance(fields, dict) and all(value is not None for value in fields.values()):
                 entry["fields"] = _LegacyPluginFields(fields)
             continue
         hashes = entry.get("preview_hashes")
-        if not hashes or isinstance(hashes, _LegacyHashes):
-            continue
         if entry.get("machine") != "MTEEyeOfHarmony":
-            entry["preview_hashes"] = _LegacyHashes(hashes)
+            if hashes:
+                entry["preview_hashes"] = _LegacyHashes(hashes)
+            continue
+        if isinstance(hashes, _LegacyHashes):
             continue
         migrated = _LegacyHashes()
-        for name, digest in hashes.items():
+        for name, digest in (hashes or {}).items():
             root, _, suffix = name.partition(".")
             if root in _EOH_MAPS and suffix.startswith(EOH_PREFIX):
                 name = root + "." + suffix.removeprefix(EOH_PREFIX)
@@ -121,32 +154,70 @@ def mark_legacy_previews(data, version):
                 # The two source names collapsed to the same displayed key.
                 entry["invalid_fields"] = sorted(set(entry.get("invalid_fields", ())) | {name})
             migrated[name] = digest
-        entry["preview_hashes"] = migrated
+        if hashes:
+            entry["preview_hashes"] = migrated
+        fields = entry.get("fields", {})
+        for root in _EOH_MAPS:
+            value = fields.get(root)
+            if isinstance(value, dict):
+                uncertain = _lost_output_keys(root, value, migrated)
+                if uncertain:
+                    fields[root] = _LegacyOutput(value, uncertain)
 
 
 def ambiguous_metadata(entry, field):
     """A removed plugin null can expose identically named row metadata."""
     fields = entry.get("fields")
-    return (field in ("extractor", "source_identity", "preview_count")
+    return (field in SHADOWABLE_METADATA
             and isinstance(fields, _LegacyPluginFields) and field in entry and field not in fields)
 
 
-def ambiguous_path(entry, path):
+def ambiguous_path(entry, path, *, mask=False):
     """An older truncated dict may have hidden a preferred literal key."""
     node = entry.get("fields")
     if len(path) > 1 and isinstance(node, _LegacyPluginFields):
         return True
+    if len(path) > 1 and isinstance(node, dict):
+        output = node.get(path[0])
+        if isinstance(output, _LegacyOutput) and path[1] in output.uncertain:
+            # A changed child digest identifies the entire public child
+            # for masking. It cannot establish any individual reading.
+            return not (mask and len(path) == 2 and encoded_path(path) in entry.get("preview_hashes", {}))
+        if "..." in path[1:] and not entry.get("extractor"):
+            parent = ""
+            value = node
+            for key in path:
+                if key == "..." and _synthetic_hint(value, parent, entry):
+                    return True
+                if isinstance(key, int):
+                    if not isinstance(value, list) or key >= len(value):
+                        break
+                    parent += "[%d]" % key
+                else:
+                    if not isinstance(value, dict) or key not in value:
+                        break
+                    parent = child_path(parent, key)
+                value = value[key]
     if len(path) < 3:
         return False
     hashes = entry.get("preview_hashes") or {}
+    # In {"a": {"b": ...}, "a.b": ...}, the path "a.b.k" descends
+    # through "a" first. If a preview omits "a", following the fallback
+    # dotted parent would silently redirect the selector.
+    if hashes:
+        for index, key in enumerate(path[1:-1], 1):
+            if isinstance(key, str) and "." in key and encoded_path(path[:index]) in hashes:
+                return True
     counted = "preview_count" in entry
     if counted:
-        if not isinstance(hashes, _LegacyHashes):
+        if not isinstance(hashes, _LegacyHashes) and "preview_kinds" in entry:
             return False
-        if entry.get("machine") == "MTEEyeOfHarmony" and path[0] in _EOH_MAPS and path[0] in hashes:
+        if (isinstance(hashes, _LegacyHashes) and entry.get("machine") == "MTEEyeOfHarmony"
+                and path[0] in _EOH_MAPS and path[0] in hashes):
             return True
-        # The 1.3.2 writer protected dotted selectors but not list indices.
-        if not any(isinstance(key, int) for key in path):
+        # 1.3.2 did not protect array indices. 1.3.3 protected only the
+        # first separator and missed literal parents such as "slot[0]".
+        if not any(isinstance(key, int) or "[" in key or "." in key for key in path[1:]):
             return False
     parent = ""
     # For a.b.c, only truncating 'a' could hide 'b.c'. A direct child
@@ -161,7 +232,8 @@ def ambiguous_path(entry, path):
                 return False
             parent = child_path(parent, key)
         node = node[key]
-        if counted and not any(isinstance(part, int) for part in path[index + 1:]):
+        if counted and not any(isinstance(part, int) or "[" in part or "." in part
+                               for part in path[index + 1:]):
             return False
         if (isinstance(node, dict)
                 and (parent in hashes or unquote(parent) in hashes or has_preview_marker(node))):
@@ -184,7 +256,7 @@ def preview_unknown(entry, name):
     paths = entry.get("preview_hashes") or {}
     parent = name.rpartition(".")[0]
     while parent:
-        if parent in paths or _encoded_path(mask_path(entry.get("fields", {}), parent)) in paths:
+        if parent in paths or encoded_path(mask_path(entry.get("fields", {}), parent)) in paths:
             return True
         container = resolve_field(entry, parent)
         if container is not None:
@@ -193,49 +265,113 @@ def preview_unknown(entry, name):
     return False
 
 
-def _markers(value, path, *, counted):
-    marker = has_preview_marker(value)
-    if marker and counted:
-        # Explicit counts distinguish small, literal marker-shaped values.
-        # A real preview leaves all eight visible slots (or more for extra
-        # and dynamic maps), or the first 32 bytes in hexadecimal.
+def _map_limits(path):
+    if path == "extra":
+        return (EXTRA_LIMIT,)
+    if path.startswith("extra."):
+        return (CONTAINER_LIMIT,)
+    return (CONTAINER_LIMIT, DYNAMIC_LIMIT)
+
+
+def _markers(value, path, *, counted, byte_paths=None):
+    # stored.* is copied directly, without schema preview limits.
+    if counted and path == "stored":
+        return
+    if path and isinstance(value, dict) and "..." in value:
+        limits = _map_limits(path)
+        if has_preview_marker(value) and (not counted or len(value) - 1 in limits):
+            yield path, "map"
+        elif not counted or len(value) in limits:
+            # A real '...' could have occupied the last display slot. It can
+            # identify a digest, but is not itself proof of truncation.
+            yield path, "literal"
+    elif path and has_preview_marker(value):
         if isinstance(value, list):
-            marker = len(value) == CONTAINER_LIMIT + 1
-        elif path == "extra":
-            marker = len(value) == EXTRA_LIMIT + 1
-        elif value.keys() == {"hex", "length"}:
-            marker = len(value["hex"]) == 2 * BYTE_LIMIT
-        else:
-            marker = len(value) in (CONTAINER_LIMIT + 1, DYNAMIC_LIMIT + 1)
-    if path and (marker or isinstance(value, dict) and "..." in value):
-        # A literal '...' may have occupied the display marker slot. It can
-        # identify a legacy digest, but is not itself proof of truncation.
-        yield path, marker
+            if not counted or len(value) == CONTAINER_LIMIT + 1:
+                yield path, "list"
+        elif not counted or (value.keys() == {"hex", "length"}
+                            and len(value["hex"]) == 2 * BYTE_LIMIT
+                            and (byte_paths is None or path in byte_paths)):
+            yield path, "bytes"
     if isinstance(value, dict):
         for name, item in value.items():
             if isinstance(item, (dict, list)):
-                yield from _markers(item, child_path(path, name), counted=counted)
+                yield from _markers(item, child_path(path, name), counted=counted, byte_paths=byte_paths)
     elif isinstance(value, list):
         for index, item in enumerate(value):
             if isinstance(item, (dict, list)):
-                yield from _markers(item, "%s[%d]" % (path, index), counted=counted)
+                yield from _markers(item, "%s[%d]" % (path, index), counted=counted, byte_paths=byte_paths)
 
 
-def _walk_mask(fields, name):
+def _synthetic_hint(value, path, entry):
+    """Distinguish display hints from real '...' attributes on old and new rows."""
+    if (not isinstance(value, dict) or "..." not in value
+            or path == "stored" or path.startswith(("stored.", "stored["))):
+        return False
+    kinds = entry.get("preview_kinds")
+    if kinds is not None and kinds.get(path) == "map":
+        return True
+    # An absent or contradictory kind cannot make an extra hint slot real.
+    return (len(value) - 1 in _map_limits(path) and isinstance(value["..."], str)
+            and bool(re.fullmatch(r"[1-9][0-9]* more", value["..."])))
+
+
+def _without_hints(value, path, entry):
+    """Keep real keys in diffs but never compare them with generated display text."""
+    result = value
+    if isinstance(value, dict):
+        if _synthetic_hint(value, path, entry):
+            result = value.copy()
+            del result["..."]
+        children = value.items()
+    elif isinstance(value, list):
+        children = enumerate(value)
+    else:
+        return value
+    for key, child in children:
+        if not isinstance(child, (dict, list)):
+            continue
+        address = (path + "[%d]" % key if isinstance(key, int) else child_path(path, key))
+        fixed = _without_hints(child, address, entry)
+        if fixed is not child:
+            if result is value:
+                result = value.copy()
+            result[key] = fixed
+    return result
+
+
+def _parent_key(node, name, arrays):
+    # Preserve ordinary descent. A literal "slot[0]" may itself be a
+    # parent, regardless of the presence of a field named "slot".
+    head, dot, _ = name.partition(".")
+    if dot and isinstance(node.get(head), dict):
+        return head
+    # GT compounds can have dots in their names (gt.covers). Prefer
+    # the longest complete prefix when ordinary descent failed.
+    for step in reversed(list(_STEP.finditer(name))):
+        if step[1] and not arrays:
+            continue
+        key = name[:step.start()]
+        if isinstance(node.get(key), list if step[1] else dict):
+            return key
+    return None
+
+
+def mask_path(fields, name, *, arrays=True):
+    """Resolve dictionary names consistently for field lookups and diff masks."""
     path = []
     node = fields
     while isinstance(node, (dict, list)):
         if isinstance(node, dict):
             if name in node:
                 return (*path, name)
-            match = _STEP.search(name)
-            if not match:
+            key = _parent_key(node, name, arrays)
+            if key is None:
                 break
-            key = name[:match.start()]
-            if key not in node:
-                break
-            name = name[match.start():]
+            name = name[len(key):]
         else:
+            if not arrays:
+                break
             match = _STEP.match(name)
             if not match or not match[1] or len(match[1]) > 10:
                 break
@@ -254,29 +390,28 @@ def _walk_mask(fields, name):
     return None
 
 
-def mask_path(fields, name):
-    """Use literal-key precedence for both visible changes and hidden tails."""
-    path = _walk_mask(fields, name)
-    if path:
-        return path
-    # A compound can itself have a dotted name, e.g. gt.covers.
-    for step in reversed(list(_STEP.finditer(name))):
-        root = name[:step.start()]
-        if "." in root and root in fields:
-            start = step.start() if step[1] else step.end()
-            tail = _walk_mask(fields[root], name[start:])
-            if tail:
-                return (root, *tail)
-    return None
-
-
-def _encoded_path(keys):
+def encoded_path(keys):
     if keys:
         path = ""
         for key in keys:
             path = path + "[%d]" % key if isinstance(key, int) else child_path(path, key)
         return path
     return None
+
+
+def selected_invalid_fields(entry, names):
+    """Match encoded omission paths as well as legacy, unescaped readings."""
+    invalid = entry.get("invalid_fields", ())
+    if not invalid or not names or "fields" in names:
+        return invalid
+    requested = set()
+    for name in names:
+        public = name.removeprefix("fields.")
+        keys = mask_path(entry.get("fields", {}), public, arrays=False)
+        requested.add(encoded_path(keys) or public)
+    return [field for field in invalid if any(
+        field == name or field.startswith((name + ".", name + "["))
+        or name.startswith((field + ".", field + "[")) for name in requested)]
 
 
 def _preview_masks(path, before, after):
@@ -288,15 +423,15 @@ def _preview_masks(path, before, after):
         name = unquote(prefix)
         for entry in (before, after):
             keys = mask_path(entry.get("fields", {}), name)
-            if keys and (ambiguous_path(entry, keys) or _encoded_path(keys) != prefix):
+            if keys and (ambiguous_path(entry, keys, mask=True) or encoded_path(keys) != prefix):
                 break
         else:
             masks.append(name)
     return masks
 
 
-def _legacy_omissions(entry, version, hashes, missing):
-    if entry.get("extractor") or version not in ("1.3", "1.3.1", "1.3.2"):
+def _legacy_omissions(entry, version, hashes, other, missing):
+    if entry.get("extractor") or version not in _PREFIX_WRITERS:
         return
     fields = entry.get("fields") or {}
     for name, value in fields.items():
@@ -309,36 +444,57 @@ def _legacy_omissions(entry, version, hashes, missing):
             missing.add(child_path("", name))
         if entry.get("machine") != "MTEEyeOfHarmony" or name not in _EOH_MAPS:
             continue
-        # Removing the EOH prefix could silently merge a pair of keys.
-        # Unhashed custom values cannot rule out a lost counterpart.
-        if name not in hashes:
-            for key in value.keys() - {"numberOfItems", "numberOfFluids", "numberOfOutputs"}:
-                path = child_path(name, key)
-                if path not in hashes:
-                    missing.add(path)
+        # A changed child digest already proves a change at that address.
+        # Equal digests cannot rule out an overwritten second spelling.
+        paths = (child_path(name, key) for key in _lost_output_keys(name, value, hashes))
+        if any(path not in hashes or path not in other or hashes[path] == other[path] for path in paths):
+            missing.add(name)
 
 
 def _capture_hashes(entry, version, missing):
     """Read canonical paths and audit each omission, not just the first."""
     hashes = entry.get("preview_hashes") or {}
     expected = entry.get("preview_count")
-    _legacy_omissions(entry, version, hashes, missing)
     fields = entry.get("fields") or {}
     counted = version not in ("1.3", "1.3.1") and type(expected) is int
+    kinds = entry.get("preview_kinds")
+    if kinds is not None and version not in _PREFIX_WRITERS:
+        absent = kinds.keys() - hashes.keys()
+        missing.update(absent)
+        if absent:
+            return hashes
+        if kinds.keys() != hashes.keys() or expected != len(hashes):
+            missing.add("<unlisted>")
+            return hashes
     if counted and expected == len(hashes):
         # The count alone does not establish coverage. A missing digest
         # and an unrelated replacement can have exactly the same total.
         if not entry.get("extractor"):
-            missing.update(path for path, omitted in _markers(fields, "", counted=True)
-                           if omitted and path not in hashes)
+            # A real compound may have precisely the shape of a clipped
+            # byte array. New writers identify bytes explicitly. Old
+            # complete compounds had count zero and no digest table.
+            byte_paths = None
+            if kinds is not None or "byte_paths" in entry or "preview_hashes" not in entry:
+                byte_paths = {encoded_path(keys) for keys in entry.get("byte_paths", ())}
+            markers = dict(_markers(fields, "", counted=True, byte_paths=byte_paths))
+            missing.update(path for path, kind in markers.items() if kind != "literal" and path not in hashes)
+            # A literal '...' can occupy the hint slot in a clipped map.
+            # Every extra field is compacted without decoder renames.
+            # Reject a substitute digest even under the same extra root.
+            for path in hashes:
+                if unquote(_STEP.split(path, maxsplit=1)[0]) not in fields:
+                    missing.add(path)
+                elif path == "extra" or path.startswith("extra."):
+                    if path not in markers or kinds is not None and kinds.get(path) != markers[path]:
+                        missing.add(path)
         return hashes
 
     # 1.3 joined all keys verbatim. 1.3.1 escaped the children only. A
     # collision cannot be disambiguated after one digest has been overwritten.
     markers = set()
     paths = {}
-    for marker, omitted in _markers(fields, "", counted=counted):
-        if omitted:
+    for marker, kind in _markers(fields, "", counted=counted):
+        if kind != "literal":
             markers.add(marker)
         name = marker
         if version == "1.3":
@@ -422,7 +578,14 @@ def preview_changes(before, after, comparison, *, versions=(None, None)):
     missing = set()
     old = _capture_hashes(before, versions[0], missing)
     new = _capture_hashes(after, versions[1], missing)
+    _legacy_omissions(before, versions[0], old, new, missing)
+    _legacy_omissions(after, versions[1], new, old, missing)
     left, right = before.get("fields") or {}, after.get("fields") or {}
+    if old or new or missing:
+        if not before.get("extractor"):
+            left = _without_hints(left, "", before)
+        if not after.get("extractor"):
+            right = _without_hints(right, "", after)
     old_left, old_right = (version in ("1.3", "1.3.1") and bool(entry.get("invalid_fields"))
                            and not entry.get("extractor")
                            for version, entry in zip(versions, (before, after)))
@@ -430,6 +593,11 @@ def preview_changes(before, after, comparison, *, versions=(None, None)):
         left, right = _align_legacy_text(left, right, old_left, old_right, comparison)
     if versions[0] != versions[1] and old and new:
         common = old.keys() & new.keys()
+        if ((versions[0] in _PREFIX_WRITERS) != (versions[1] in _PREFIX_WRITERS)
+                and before.get("machine") == after.get("machine") == "MTEEyeOfHarmony"):
+            # Up through 1.3.2 the EOH tail used prefixed NBT names. A
+            # different hash across the rename does not establish change.
+            missing.update(root for root in _EOH_MAPS if root in common and old[root] != new[root])
         left, right = _align_previews(left, right, "", common, missing)
         # Pre-1.3.2 reason aliases came from the bounded preview. A lost
         # alias at that boundary is not evidence that the machine changed.
@@ -443,6 +611,20 @@ def preview_changes(before, after, comparison, *, versions=(None, None)):
         for path in old.keys() ^ new.keys():
             if any(path.startswith((parent + ".", parent + "[")) for parent in missing):
                 missing.add(path)
+    changes = {}
+    if "byte_paths" in before or "byte_paths" in after:
+        for keys, was_bytes in byte_type_changes(before, after):
+            path = encoded_path(keys)
+            other_version = versions[1] if was_bytes else versions[0]
+            if other_version in ("1.2", "1.3", "1.3.0", "1.3.1", "1.3.2", "1.3.3"):
+                # An older writer may have presented a byte array as a compound.
+                missing.add(path)
+            else:
+                changes[path + ".__type__"] = {
+                    "before": "byte_array" if was_bytes else "compound",
+                    "after": "compound" if was_bytes else "byte_array",
+                    "delta": None, "preview_masks": _preview_masks(path, before, after),
+                }
     if "<unlisted>" in missing:
         missing.update(old.keys() ^ new.keys())
     if missing:
@@ -453,7 +635,6 @@ def preview_changes(before, after, comparison, *, versions=(None, None)):
             comparison["status"] = "partial"
         if "preview_unverified" not in comparison["reasons"]:
             comparison["reasons"].append("preview_unverified")
-    changes = {}
     for path in sorted((old.keys() | new.keys()) - missing):
         if old.get(path) != new.get(path):
             changes[path + ".__omitted__"] = {

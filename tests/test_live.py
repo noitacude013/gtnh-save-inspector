@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from gtnh_save_inspector.cli.main import main
 from gtnh_save_inspector.live import attach, convert, sampler
@@ -262,8 +263,20 @@ class ArtifactsTest(unittest.TestCase):
     def test_packaged_agent_present(self):
         jar, attach_dir = attach.default_artifact_paths()
         self.assertTrue(jar.is_file(), "missing agent jar: %s" % jar)
-        self.assertEqual(jar.name, "live-probe-18.jar")
+        self.assertEqual(jar.name, "live-probe-19.jar")
         self.assertTrue((attach_dir / "AttachMain.class").is_file())
+        self.assertEqual(attach.ensure_artifacts(), (jar, attach_dir))
+
+    def test_old_or_unreadable_agent_cannot_write_a_new_untyped_frame(self):
+        with patch.object(attach.zipfile, "ZipFile") as opener:
+            archive = opener.return_value.__enter__.return_value
+            archive.read.return_value = b"Manifest-Version: 1.0\r\nAgent-Class: LiveProbeAgent18\r\n"
+            archive.namelist.return_value = ["LiveProbeAgent18.class", "LiveProbeAgent19.class"]
+            with self.assertRaisesRegex(attach.AttachError, "protocol 20"):
+                attach.ensure_artifacts()
+            archive.read.side_effect = KeyError("manifest")
+            with self.assertRaisesRegex(attach.AttachError, "unreadable"):
+                attach.ensure_artifacts()
 
 
 class AttachGuardTest(unittest.TestCase):

@@ -174,6 +174,19 @@ fingerprints increase `comparison.preview_unverified` and block a strict pass.
 Recapture both sides with the same version when older data cannot be verified.
 Use `dump` with an appropriate `--max-items` to inspect raw values.
 
+Version 1.3.4 adds `preview_kinds` at each truncated path. Generated size
+hints are excluded from queries and diffs. A literal `...` remains a normal
+key. Hidden values from two releases may use different naming rules.
+When their fingerprints cannot be compared, strict checks return 3.
+
+Byte arrays use the same hex view on stdout and in snapshot files.
+`byte_paths` lists their paths relative to the row's `fields`, with a
+string per literal key and an integer per list index. `byte_count` records
+the number of paths. For example, `[["stored", "fluid.a", 0]]` identifies
+the first array element under the literal key `fluid.a`. In `check`
+examples the paths start in `values`. A change to a compound with identical
+hex data is visible as `.__type__`.
+
 Version 1.3.3 resolves Eye of Harmony output keys before truncation and
 preserves both source keys if removing the prefix would merge them.
 The `stored` map keeps its entries even if a key is named `id`. Field masks
@@ -184,6 +197,10 @@ An unreadable inventory stack makes the total item count and occupied slot
 count unavailable. A finite, nonnegative integral `Count` in the Java long
 range is accepted. Counter deltas and comparisons use exact integral doubles
 in the signed long range and the displayed decimal value of other doubles.
+Duplicate keys make the affected NBT compound unreadable. A signed zero
+BigInteger needs at least one byte. An empty byte array cannot prove zero.
+For offline inventories, the original `Inventory` list takes precedence
+over a lowercase summary. Old snapshots may not identify which one was read.
 
 From 1.3.1, compound keys are ordered before taking a preview. Lists retain
 their original order. Literal `%`, `.`, `[`, `]` and `,` in a key become `%25`,

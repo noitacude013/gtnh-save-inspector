@@ -499,13 +499,21 @@ class Registry:
             if name
         )
         spellings = {}
+        classes_by_identity = {}
         for pack in self.profiles:
             for machine in (*pack._by_class.values(), *pack._machines.values()):
+                # When two packs only differ by Java package, an auto scan
+                # must save the actual class to preserve qualified selectors.
+                identity = (machine.label, machine.category, machine.display,
+                            machine.display_zh or machine.display)
+                classes_by_identity.setdefault(identity, set()).add(machine.class_name)
                 for name in (machine.class_name, machine.class_name.rsplit(".", 1)[-1], machine.label):
                     if name:
                         spellings.setdefault(name.casefold(), set()).add(name)
         self.ambiguous_names = {key: frozenset(values) for key, values in spellings.items()
                                 if len(values) > 1}
+        self.ambiguous_classes = frozenset(key[0] for key, values in classes_by_identity.items()
+                                           if len(values) > 1)
 
     @classmethod
     def installed(cls) -> "Registry":
@@ -1020,6 +1028,11 @@ def legacy_name(te: dict) -> Optional[str]:
 
 def _bigint(value):
     if isinstance(value, (bytes, bytearray)):
+        # Java BigInteger(byte[]) rejects an empty representation. A
+        # real zero has a sign byte; int.from_bytes(b"") would invent it.
+        if not value:
+            from .measurements import INVALID_READING
+            return INVALID_READING
         return int.from_bytes(bytes(value), "big", signed=True)
     if isinstance(value, str):
         text = value.strip()
@@ -1056,7 +1069,8 @@ def normalize_value(spec: FieldSpec, value):
         return _bigint(value)
     if spec.kind == "bytes":
         if isinstance(value, (bytes, bytearray)):
-            return {"hex": bytes(value).hex()}
+            from .core.byte_values import ByteArrayView
+            return ByteArrayView(value)
         return value
     if spec.kind in ("int", "long", "short", "byte", "float", "double", "bool"):
         return value

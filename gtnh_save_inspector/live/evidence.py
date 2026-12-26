@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
 import re
 
 from ..core.identity import registered_identity_ok
@@ -22,11 +23,22 @@ def runtime_names(entry):
     return None
 
 
+@lru_cache(maxsize=256)
+def _registered_classes(catalog, name):
+    """Look up the sampled class across *all* packs, even for a pinned read."""
+    if "." in name:
+        return (name,) if any(name in pack._by_class for pack in catalog.profiles) else ()
+    # Older bridges sometimes supplied only a simple name. Keep all candidates
+    # rather than guessing which package a shared simple name referred to.
+    return frozenset(full for pack in catalog.profiles for full in pack._by_class
+                     if full.rsplit(".", 1)[-1] == name)
+
+
 def live_identity_conflict(entry, profile=None):
     """A reported registration and a decoded class must describe the same ID."""
     fields = entry.get("fields") or {}
     names = runtime_names(entry)
-    if not names and "runtime_class" in entry and "runtime_full_class" in entry:
+    if not names and ("runtime_class" in entry or "runtime_full_class" in entry):
         return True
     if "mID" in (entry.get("invalid_fields") or ()):
         return True
@@ -58,19 +70,52 @@ def live_identity_conflict(entry, profile=None):
     packs = [pack] if pack else catalog.profiles
     # A known runtime class is additional evidence. Some add-on pipes use
     # their concrete GT parent's class and retain their own registered ID.
-    full = names[1] if names else None
-    known = bool(full and any(full in p._by_class for p in packs))
+    # Looking only in the selected pack would treat the other pack's known
+    # class as an unknown extension and let a reused ID override the JVM.
+    known = _registered_classes(catalog, names[1]) if names else ()
+    if not known:
+        # A bridge may omit JVM names or send an extension class unknown
+        # to both packs. Neither resolves a reassigned ID, even when the
+        # extension happens to share a simple name with a registered class.
+        classes = {item._machines[mid].class_name for item in catalog.profiles
+                   if mid in item._machines}
+        if len(classes) > 1:
+            return True
     records = []
     for item in packs:
         record = item.machine_for_id(mid)
         if record is None:
             continue
-        if known and record.class_name != full:
+        if known and record.class_name not in known:
             parent = item.concrete_pipe_parent(record)
-            if not parent or parent.class_name != full:
+            if not parent or parent.class_name not in known:
                 continue
         records.append(record)
     return not registered_identity_ok(label, fields, ids, mid, records)
+
+
+def legacy_number_unverified(entry, paths=None):
+    """Before protocol 20, reflected BigInteger and decimal text shared a wire type.
+
+    Only scalar extension fields are ambiguous. The agent already used JSON
+    numbers for array and fluid-map elements, and declared bigint fields were
+    decoded by their schema. A nonnumeric title or an ordinary long remains usable.
+    """
+    fields = entry.get("fields") or {}
+    for root, values in fields.items():
+        # Dynamic schema groups (e.g. mOutputItem*) also collect arbitrary
+        # Java field names and may retain decimal scalars directly.
+        if not isinstance(values, dict) or (root not in ("extra", "raw") and "*" not in root):
+            continue
+        all_fields = paths is None or root in paths
+        if all_fields and root in (entry.get("preview_hashes") or {}):
+            # A digest of the old string representation cannot prove its type.
+            return True
+        for key, value in values.items():
+            if (isinstance(value, str) and (all_fields or root + "." + key in paths)
+                    and re.fullmatch(r"0|-?[1-9][0-9]*", value)):
+                return True
+    return False
 
 
 def position_counts(candidates):

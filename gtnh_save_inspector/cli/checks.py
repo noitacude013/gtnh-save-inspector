@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from .. import services
-from ..core.legacy import capture_version, inventory_query_unverified
+from ..core.legacy import (
+    capture_version, query_uncertainty, unverified_empty_world, unverified_nested_alias,
+)
 from ..core.preview import preview_unknown
 from ..core.scope import covers_snapshot_query, missing_fields, selection_summary
 from ..core.snapshot import changed_paths, identity_changed, remaining_fields
@@ -11,7 +13,7 @@ from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
 from ..field_catalog import unverified_fields
 from ..filters import filter_entries, matches, parse_filters, resolve_field
 from .protocol import EXIT_CODES, _json_text, _write_report
-from .selection import absolute, bounds_of, field_names, scan_world
+from .selection import absolute, bounds_of, field_names, scan_world, selected_byte_paths
 
 EXAMPLE_LIMIT = 10
 
@@ -33,6 +35,7 @@ def _snapshot_selection(args, rules, required, expectations):
     entries = data["entries"]
     reasons = list(scope.get("reasons") or ())
     bounds = bounds_of(args)
+    spatial = bool(args.dim)
     if args.dim:
         if scope.get("kind") == "live":
             dims = {dimension_key(dim) for dim in args.dim}
@@ -43,6 +46,8 @@ def _snapshot_selection(args, rules, required, expectations):
             entries = [entry for entry in entries if dimension_key(entry.get("dim")) in dims]
         else:
             captured = set(scope.get("dims") or ())
+            if unverified_nested_alias(scope, version, args.dim):
+                reasons.append("legacy_dimensions_unverified")
             inputs = scope.get("dimension_inputs", {})
             folders = captured | set(scope.get("dimension_aliases") or ()) | set(inputs)
             ambiguous = ambiguous_dimensions(args.dim, folders)
@@ -51,6 +56,10 @@ def _snapshot_selection(args, rules, required, expectations):
                 scope["ambiguous_dims"] = ambiguous
             selected = {resolve_dim(dim, folders) for dim in args.dim if dim not in ambiguous}
             selected = {inputs.get(dim, dim) for dim in selected}
+            # An identical dimension or box does not narrow a repeated
+            # filter. A spatial-only request must still prove coverage
+            # when it omits a previously captured filter altogether.
+            spatial = not rules or selected != captured
             if not selected.issubset(captured):
                 reasons.append("missing_dims")
             aliases = set(scope.get("dimension_aliases") or ())
@@ -59,6 +68,7 @@ def _snapshot_selection(args, rules, required, expectations):
                        or dimension_key(entry.get("dim")) in unambiguous]
     if bounds:
         original = scope.get("bounds")
+        spatial = spatial or not rules or tuple(bounds) != tuple(original or ())
         if original and not (_within(bounds[:3], original) and _within(bounds[3:], original)):
             reasons.append("outside_capture")
         entries = [entry for entry in entries if _within(entry.get("pos"), bounds)]
@@ -67,8 +77,9 @@ def _snapshot_selection(args, rules, required, expectations):
             entry, args.mte, profile=scope.get("profile"), live=scope["kind"] == "live")]
     selector_seen = bool(args.mte and entries)
     if rules:
-        if inventory_query_unverified(entries, version, (), rules):
-            reasons.append("legacy_inventory_unverified")
+        legacy_reason = query_uncertainty(entries, version, scope, (), rules)
+        if legacy_reason:
+            reasons.append(legacy_reason)
         selection = selection_summary(entries, (key for key, _, _ in rules), rules)
         scope["query_selection"] = selection
         missing = (missing_fields(selection) if entries else
@@ -82,10 +93,15 @@ def _snapshot_selection(args, rules, required, expectations):
             scope["missing_fields"] = sorted(set(scope["missing_fields"]) | set(missing))
             reasons.append("missing_fields")
         entries = filter_entries(entries, rules)
-    if inventory_query_unverified(entries, version, required, expectations):
-        reasons.append("legacy_inventory_unverified")
+    # Certifying absence across the entire world needs the full dimension
+    # census, even when other rows survived the original scan.
+    if args.expect_count == 0 and not args.dim and unverified_empty_world(scope, version, len(entries)):
+        reasons.append("legacy_dimensions_unverified")
+    legacy_reason = query_uncertainty(entries, version, scope, required, expectations)
+    if legacy_reason:
+        reasons.append(legacy_reason)
     if not covers_snapshot_query(scope, args.mte, args.where, rules,
-                                 spatial=bool(bounds or args.dim), found=bool(entries),
+                                 spatial=spatial, found=bool(entries),
                                  selector_seen=selector_seen):
         reasons.append("target_not_covered")
     if reasons:
@@ -96,10 +112,14 @@ def _snapshot_selection(args, rules, required, expectations):
 
 
 def _example(entry, names):
-    return {
+    example = {
         "dim": entry.get("dim"), "pos": entry.get("pos"), "machine": entry.get("machine"),
         "values": {name: resolve_field(entry, name) for name in names},
     }
+    paths = [p for name in names for p in selected_byte_paths(entry, name, name)]
+    if paths:
+        example["byte_paths"] = paths  # Relative to values, whose keys are the exact selectors.
+    return example
 
 
 def _observe(entries, required, rules):

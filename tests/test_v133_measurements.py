@@ -66,7 +66,7 @@ class MeasurementTest(CommandTest):
             self.capture(self.b, dict(TILE_ENTITIES[1], Inventory=(10, stacks)))
             self.result("check", "--snapshot", self.b, "--expect", "inventory.itemCount=0")
 
-    def test_a08_a09_legacy_inventory_establishes_only_a_lower_bound(self):
+    def test_a08_a09_legacy_offline_summary_cannot_prove_which_inventory_was_read(self):
         self.capture(self.a, dict(TILE_ENTITIES[1], Inventory=(10, [{}, {"Count": 8}])))
         for count in (8, 0):
             doc = json.loads(self.a.read_bytes())
@@ -74,15 +74,18 @@ class MeasurementTest(CommandTest):
             doc["entries"][0]["fields"]["inventory"].update(itemCount=count, slotsUsed=int(bool(count)))
             self.b.write_text(json.dumps(doc), encoding="utf8")
             check = ("check", "--snapshot", self.b, "--expect-count", 1)
-            self.result(*check, "--expect", "inventory.slots=2")
-            self.result(*check, "--expect", "fields.inventory.itemCount=0", rc=1 if count else 3)
+            # A lowercase summary can replace the actual Inventory list,
+            # so it proves neither the slot count nor a quantity lower bound.
+            self.result(*check, "--expect", "inventory.slots=2", rc=3)
+            self.result(*check, "--expect", "fields.inventory.itemCount=0", rc=3)
             self.result(*check, "--expect", "inventory.itemCount=8", rc=3)
             self.result(*check, "--require-field", "inventory.slotsUsed", rc=3)
             self.result("check", "--snapshot", self.b, "--where", "inventory.itemCount>8",
                         "--expect-count", 0, rc=3)
             if count:
                 for op in (">0", "!=0", ">=8"):
-                    self.result(*check, "--expect", "inventory.itemCount" + op)
+                    verdict = self.result(*check, "--expect", "inventory.itemCount" + op, rc=3)
+                    self.assertEqual(verdict["reason"], "legacy_inventory_unverified")
             self.compare(rc=3)
 
     def test_a10_mixed_counter_duration_is_exact_before_and_after_replay(self):

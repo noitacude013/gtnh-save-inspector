@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.3
+# GTNH Save Inspector v1.3.4
 
 只读检查 **GT New Horizons** 存档和运行中的机器。支持 Minecraft 1.7.10，内置 GTNH 2.8.4、2.9.0 机器配置包。
 
@@ -96,7 +96,9 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - 等进程结束再下结论。断言要求退出码为 0 且判定为 `PASS`。如果管道中断，即使先读到了 `PASS`，也要按最终退出码处理。
 - 按 UTF-8 分开读取标准输出和标准错误。`--json` 输出一个 JSON 文档，`--jsonl` 每行一条。加 `--safe-integers` 后，只把 `integer_paths` 标记的字符串还原为大整数。路径从当前文档或当前行开始。
 
-**复用旧快照时**，先看 `scope.reasons`。`legacy_filter_unverified` 表示旧筛选可能漏掉记录，`legacy_inventory_unverified` 表示旧库存可能少计。两种情况都需要从原存档或在线实例重采。在线复验优先传数字 ID，旧版缺少运行时类名时无法核实类名片段。
+**复用旧快照时**，查看 `scope.reasons` 或 `comparison.reasons`。遇到 `legacy_*_unverified` 或 `preview_unverified`，请用当前版本重新采集。旧版筛选、库存、维度和字段类型都可能缺少判断依据。[原因与处理](README_zh.md#checks)
+
+**核对机型时**，保留原来的 `--machine`。只采了一个 ID，无法据此确认同类机器的总数。需要换机型或对比整类机器时，先采集完整范围。
 
 ### 判断测试结果
 

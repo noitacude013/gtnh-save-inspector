@@ -17,9 +17,9 @@ from typing import List, Optional, Tuple
 from .. import __version__
 from ..dimensions import ambiguous_dimensions, dimension_key
 from ..measurements import difference, reading
-from .legacy import capture_version, uncertain_inventory
+from .legacy import capture_version, comparison_uncertainty
 from ..filters import matches as entry_matches, normalize_measurements, resolve_field
-from .preview import ambiguous_path, mask_path as _mask_path, preview_changes
+from .preview import SHADOWABLE_METADATA, ambiguous_path, mask_path as _mask_path, preview_changes
 from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query, query_scope
 from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_scan_rows
 
@@ -112,17 +112,24 @@ def _has_compound(entry, pack, name):
     return False
 
 
-def _mirrored_child(parent, child, key):
-    """Both sides must mirror the scalar; a missing child may have been removed."""
-    for side in ("before", "after"):
-        container = parent.get(side)
-        if not isinstance(container, dict):
+def _mirrored_child(parent, name, before, after):
+    """Check each emitted scalar against its own side of the compound.
+
+    Missing compounds and compounds above the preview limit emit no
+    aliases. Their absence must not detach the other side's real alias.
+    """
+    key = name[len(parent) + 1:]
+    for fields in (before, after):
+        if name not in fields:
+            continue
+        container = fields.get(parent)
+        if not isinstance(container, dict) or key not in container:
             return False
         scalar = container.get(key)
-        value = child.get(side)
+        value = fields[name]
         if type(scalar) is not type(value) or isinstance(scalar, (dict, list)) or scalar != value:
             return False
-    return True
+    return name in before or name in after
 
 
 class _FieldChanges(dict):
@@ -163,7 +170,7 @@ def remaining_fields(changes, ignored):
         # A single selector must never authorize two different addresses.
         if len(paths) == 1:
             path = paths.pop()
-            if len(path) > 1 and not any(ambiguous_path(entry, path) for entry in entries):
+            if len(path) > 1 and not any(ambiguous_path(entry, path, mask=True) for entry in entries):
                 nested.setdefault(path[0], []).append(path[1:])
     result = _FieldChanges({}, sources, entries)
     for name, values in changes.items():
@@ -231,7 +238,7 @@ def _compact_entry(entry: dict) -> dict:
 
 def _exposes_path(name, entry, fields):
     """Does removing a literal null reveal another address with that spelling?"""
-    if name in ("extractor", "source_identity", "preview_count") and name in entry:
+    if name in SHADOWABLE_METADATA and name in entry:
         return True
     return ("." in name or "[" in name) and bool(_mask_path(fields, name))
 
@@ -496,7 +503,7 @@ def assess_snapshot(payload):
     meta = (payload.get("snapshot") or {}).get("meta") or {}
     duplicates, invalid = position_issues(entries, physical=_physical_dims(meta))
     return assess_scope(meta, len(entries), duplicates, invalid, entries=entries,
-                        version=payload.get("tool_version"))
+                        version=payload.get("tool_version"), payload=payload)
 
 
 def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True) -> dict:
@@ -536,17 +543,23 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
                      for meta, data in ((a_meta, a), (b_meta, b)))
     comparison = compare_scopes(
         a_meta, b_meta, counts=(len(a_entries), len(b_entries)),
-        rows=(a_entries, b_entries), versions=versions,
+        rows=(a_entries, b_entries), versions=versions, payloads=(a, b),
         one_sided=any(key not in amap or key not in bmap for key in keys),
         duplicates={"a": len(a_duplicates), "b": len(b_duplicates)},
         invalid={"a": a_invalid, "b": b_invalid}, allow_partial=allow_partial,
     )
     reasons = comparison["reasons"]
-    if (comparison["status"] == "comparable"
-            and any(uncertain_inventory(amap.get(key), versions[0])
-                    or uncertain_inventory(bmap.get(key), versions[1]) for key in keys)):
-        comparison["status"] = "partial"
-        reasons.append("legacy_inventory_unverified")
+    if comparison["status"] == "comparable":
+        # Within the same old writer and channel, different stored values
+        # are proof of a change. Across --out and stdout even that was lost.
+        same_writer = versions[0] == versions[1] and ("page" in a) == ("page" in b)
+        for rows, other, version, meta in ((amap, bmap, versions[0], a_meta),
+                                           (bmap, amap, versions[1], b_meta)):
+            reason = comparison_uncertainty(keys, rows, version, meta["scope"],
+                                            peers=other if same_writer else None)
+            if reason and reason not in reasons:
+                comparison["status"] = "partial"
+                reasons.append(reason)
     if machine and comparison["status"] == "comparable":
         if not all(covers_snapshot_query(query_scope(meta["scope"], rows), machine, (), (),
                                          spatial=False, found=bool(keys))
@@ -639,8 +652,7 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
         for name, values in field_changes.items():
             parent = name.rpartition(".")[0]
             while parent:
-                if (parent in field_changes
-                        and _mirrored_child(field_changes[parent], values, name[len(parent) + 1:])
+                if (_mirrored_child(parent, name, before_fields, after_fields)
                         and _has_compound(before, a_meta.get("profile"), parent)
                         and _has_compound(after, b_meta.get("profile"), parent)):
                     values["alias_of"] = parent
@@ -761,7 +773,7 @@ class _SelectorExceptions:
 
 def remember_selector(entry, te, machine, extractor):
     """Retain selector input which the extractor's normalized fields can lose."""
-    from ..machines import invalid_gt_id
+    from ..machines import invalid_gt_id, registry
     if extractor is not None and not getattr(extractor, "builtin", False):
         # Plugin payloads may have their own unrelated 'machineName', 'raw'
         # or 'machineClass'. Save the selector inputs separately, without
@@ -778,6 +790,8 @@ def remember_selector(entry, te, machine, extractor):
             source["machineCategory"] = machine.category
         entry["source_identity"] = source
     else:
+        if machine is not None and machine.label in registry().ambiguous_classes:
+            entry["fields"]["machineClass"] = machine.class_name
         alias = _legacy_alias(te)
         if alias and alias != entry["fields"].get("machineName"):
             entry["machine_alias"] = alias
@@ -856,6 +870,7 @@ def matches_machine(entry, wanted, profile=None, *, live=False):
         return _matches_machine_filter(wanted, None, label, fields)
 
     from ..machines import registry
+    from .identity import offline_registration
     catalog = registry()
     if isinstance(profile, str):
         profile = catalog.profile_named(profile)
@@ -864,19 +879,7 @@ def matches_machine(entry, wanted, profile=None, *, live=False):
     aliases = [fields.get(key) for key in (
         "machineDisplay", "machineDisplayZh", "machineCategory", "machineClass",
     )]
-    # A numeric ID may identify a different class in another pack. Match the
-    # saved identity before borrowing names from an installed profile.
-    resolved = None
-    for pack in ([profile] if profile else reversed(catalog.profiles)):
-        machine = pack.machine_for_id(fields.get("mID")) if type(fields.get("mID")) is int else None
-        if machine and (label in (machine.label, machine.class_name)
-                        or fields.get("machineClass") == machine.class_name):
-            resolved = machine
-            break
-        machine = pack.machine_for_class(label)
-        if machine and not machine.factory:
-            resolved = machine
-            break
+    resolved = offline_registration(label, fields, [profile] if profile else reversed(catalog.profiles))
     # A plugin can keep the registered ID and class but owns its own selector.
     # Older snapshots have no extractor tag. Infer a built-in only if its
     # saved label actually agrees with the registration, not from class alone.
@@ -985,7 +988,7 @@ def collect(
         if target and not include_fallback and not explicit:
             if machine is not None and machine.category != "multiblock":
                 target = False
-            if machine is None and extractor.name == "GTMachine":
+            if machine is None and getattr(extractor, "builtin", False) and extractor.name == "GTMachine":
                 target = False
         if report is not None:
             valid = (pending_positions if replayable else positions).observe(dim, te, target)

@@ -27,27 +27,27 @@ public class ProbeEvidence extends ProbeReview.Server {
     }
 
     public static void main(String[] args) {
-        LiveProbeAgent18.Session s = new LiveProbeAgent18.Session(1, System.out, null, null,
+        LiveProbeAgent19.Session s = new LiveProbeAgent19.Session(1, System.out, null, null,
             null, "#15410", "machines", 100, 400, null, 0, 0, 0, 1, 3, false, false);
-        LiveProbeAgent18.current = s;
+        LiveProbeAgent19.current = s;
         OptionalStack broken = new OptionalStack();
         if (broken.stackSize != 64) throw new AssertionError();
         for (Controller controller : new Controller[] {
                 new Controller(null, null), new Controller(new Stack(), null),
                 new Controller(broken, null), new Controller(new Stack(), broken)}) {
-            System.out.println(LiveProbeAgent18.sample(s, new ProbeEvidence(controller)));
+            System.out.println(LiveProbeAgent19.sample(s, new ProbeEvidence(controller)));
         }
-        LiveProbeAgent18.mcClass = ProbeEvidence.class;
-        if (!LiveProbeAgent18.loop(s)) throw new AssertionError();
+        LiveProbeAgent19.mcClass = ProbeEvidence.class;
+        if (!LiveProbeAgent19.loop(s)) throw new AssertionError();
 
         // A transient error during server discovery cannot quietly skip a frame.
-        LiveProbeAgent18.inst = (Instrumentation) Proxy.newProxyInstance(
+        LiveProbeAgent19.inst = (Instrumentation) Proxy.newProxyInstance(
             ProbeEvidence.class.getClassLoader(), new Class<?>[] {Instrumentation.class},
             (proxy, method, params) -> {
-                LiveProbeAgent18.inst = null;
+                LiveProbeAgent19.inst = null;
                 throw new LinkageError("optional server type");
             });
         s.samples = 0;
-        if (!LiveProbeAgent18.loop(s)) throw new AssertionError();
+        if (!LiveProbeAgent19.loop(s)) throw new AssertionError();
     }
 }

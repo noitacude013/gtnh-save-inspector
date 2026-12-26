@@ -4,7 +4,7 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-**v1.3.3** uses Agent 18 and protocol 19. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+**v1.3.4** uses Agent 19 and protocol 20. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
 
 ## Sampling budget and what gets sampled
 
@@ -24,9 +24,19 @@ For example, `MTE` and `EyeOfHarmony` match `MTEEyeOfHarmony`. Its package
 prefix `tectech` and the middle fragment `EyeOf` do not match. A row saved
 by `15410,tectech` can match only the ID. Replay uses `runtime_class` and
 `runtime_full_class` to check each alternative. Recapture older snapshots
-before asserting class fragments.
+before asserting class fragments. A single ID may cover only part of a runtime
+class. For example, both 15470 and 15473 can appear as MTEPipeData. Capture
+the class or all relevant IDs before checking class-wide counts.
 
-Agent 18 checks positions before filtering and capping emitted rows. It marks
+Protocol 20 distinguishes reflected Java BigInteger values from numeric text.
+Use `--safe-integers` and `integer_paths` when consuming large values in JavaScript.
+Recapture older live snapshots before comparing decimal strings in `extra` or
+`raw`. Their original Java type may be unknown.
+When overriding `GTNH_PROBE_AGENT_JAR`, use the matching Agent 19 build.
+The loader checks the manifest before attaching because older frames have
+no reliable indication of the original numeric type.
+
+Since protocol 19, the agent checks positions before filtering and capping emitted rows. It marks
 conflicts with `duplicatePosition`. A saved entry carries `duplicate_position`.
 These positions cannot prove a hit or a change. If a tile references an
 unavailable optional class, the agent tries its inherited coordinates. If
@@ -34,7 +44,8 @@ those cannot be read, it logs the failure, marks the dimension incomplete
 and continues with the other tiles.
 
 If the tile ID, reflected ID or registered ID list disagree, the command
-reports `identity_conflict`. Check the selected `--profile` and the raw sample.
+reports `identity_conflict`. The same applies when a known runtime class
+contradicts the selected pack’s ID. Check the selected `--profile` and the raw sample.
 The conflicting row cannot trigger a watch. A dump or a watch with no valid
 witness returns 3 for this conflict. A valid witness can still prove a hit
 elsewhere in a partial sample.
@@ -200,7 +211,7 @@ schema extractor, so a live sample and a save scan produce identical field names
 
 ## How it works
 
-1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-18.jar`) and attach helper
+1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-19.jar`) and attach helper
    (`live/agent/attach/AttachMain.class`).
 2. It runs `java --add-modules jdk.attach -cp <attach dir> AttachMain <pid> <agent.jar> <args>`.
    Long or non-ASCII options travel in a temporary UTF-8 file. The `file64=`
@@ -259,7 +270,7 @@ out=<jsonl path>;stop=<stop flag path>;interval=<ms>;timeoutNanos=<ns>;filter=<c
 
 ## Agent class versioning
 
-The agent class and jar are versioned (`LiveProbeAgent18` / `live-probe-18.jar`). A running
+The agent class and jar are versioned (`LiveProbeAgent19` / `live-probe-19.jar`). A running
 game keeps the first class it loaded, so bumping the version is what lets a fixed agent load
 without restarting Minecraft. Bump both names in `agents/java/`, `agents/build.ps1`,
 `agents/build.sh` and `gtnh_save_inspector/live/attach.py` when changing the agent.

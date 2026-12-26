@@ -60,19 +60,23 @@ path, an array element or row metadata.
 - `matches(te)` is called for every TileEntity, so keep it cheap and reliable.
 - Return a dictionary with nonempty string keys and JSON-serialisable values.
   Reserve `_preview_hashes` and `_preview_invalid` for the built-in extractors.
-  Use `fields.extractor` or `fields.source_identity` to select plugin fields
-  with the same names as metadata. Use string keys in nested objects too.
+  Use `fields.extractor`, `fields.source_identity` or `fields.byte_paths` to
+  select plugin fields with the same names as metadata. Use string keys in nested objects too.
   Numeric keys become JSON strings before filtering. Mixed numeric and
   string keys in one object are rejected.
   Use `None` for missing fields. A plugin exception produces exit code 2 with
   `reason=plugin_error`. In JSON mode incidental plugin output is captured as a
   bounded diagnostic on stderr.
-- Byte arrays from NBT can be converted with `nbt.sanitize()` or decoded manually
-  (`int.from_bytes(value, "little")` for BigIntegers).
+- Byte arrays from NBT can be converted with `nbt.sanitize()` or decoded manually.
+  For a Java BigInteger check that the array is nonempty, then use
+  `int.from_bytes(value, "big", signed=True)`.
 - The plugin file must define at least one `Extractor` subclass, otherwise loading fails with an
   error.
 - Your plugin's `name` is what appears in the `machine` column and what `--machine` selects, so give it
   the machine class name you want to type.
+  A plugin may share a name with a built-in extractor. Replay uses `extractor`
+  and `source_identity` to tell them apart. Keep the original `--machine` when
+  narrowing by `machineName` since different IDs may share that name.
 - For the **live probe**, the agent dumps Java field names and the pack profile maps them onto NBT
   keys, so a machine the profile knows needs no plugin work on the live side either.
 

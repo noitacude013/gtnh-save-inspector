@@ -1225,7 +1225,6 @@
   function numericDelta(before, after) {
     const integer = (value) => Number.isSafeInteger(value) || typeof value === "bigint";
     if (integer(before) && integer(after)) return BigInt(after) - BigInt(before);
-    if (typeof before === "number" && typeof after === "number") return after - before;
     return null;
   }
 
@@ -1240,14 +1239,17 @@
       if (keys.size) {
         for (const key of keys) {
           const label = Array.isArray(before ?? after) ? "[" + key + "]" : "." + key;
-          fieldLines(lines, path + label, value(before, key), value(after, key), null, depth + 1);
+          fieldLines(lines, path + label, value(before, key), value(after, key), undefined, depth + 1);
         }
         return;
       }
       if (sameShape) return;
     }
-    const difference = delta ?? numericDelta(before, after);
-    const suffix = difference == null ? "" : " (" + (difference > 0 ? "+" : "") + difference + ")";
+    // Explicit null means the backend could not prove an exact difference.
+    // Nested fields have no delta, so only derive exact integer differences.
+    const difference = delta === undefined ? numericDelta(before, after) : delta;
+    const known = typeof difference === "bigint" || Number.isFinite(difference);
+    const suffix = known ? " (" + (difference > 0 ? "+" : "") + difference + ")" : "";
     const label = (value) => typeof value === "string" ? JSON.stringify(value) : displayValue(value);
     lines.push(path + " " + label(before) + " → " + label(after) + suffix);
   }

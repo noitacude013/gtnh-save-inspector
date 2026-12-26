@@ -12,10 +12,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-AGENT_JAR_NAME = "live-probe-18.jar"
+AGENT_JAR_NAME = "live-probe-19.jar"
+AGENT_CLASS = "LiveProbeAgent19"
 
 
 class AttachError(RuntimeError):
@@ -41,7 +43,7 @@ def _agents_root() -> Path:
     """Repository-level ``agents/`` directory (source checkout only)."""
     here = Path(__file__).resolve()
     for parent in here.parents:
-        candidate = parent / "agents" / "java" / "LiveProbeAgent18.java"
+        candidate = parent / "agents" / "java" / "LiveProbeAgent19.java"
         if candidate.is_file():
             return parent / "agents"
     return here.parent / "agent"
@@ -119,14 +121,14 @@ def _build(path: Path) -> None:
             "live-probe.jar is missing and javac/jar are not available; "
             "build it with agents/build.ps1 or agents/build.sh"
         )
-    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-18"
+    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-19"
     cache.mkdir(parents=True, exist_ok=True)
-    sources = [str(root / "java" / "LiveProbeAgent18.java"), str(root / "java" / "AttachMain.java")]
+    sources = [str(root / "java" / "LiveProbeAgent19.java"), str(root / "java" / "AttachMain.java")]
     subprocess.run([javac, "--release", "8", "-d", str(cache / "agent")] + [sources[0]], check=True)
     subprocess.run([javac, "--release", "11", "-d", str(cache / "attach")] + [sources[1]], check=True)
     manifest = cache / "manifest.txt"
     manifest.write_text(
-        "Agent-Class: LiveProbeAgent18\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
+        "Agent-Class: LiveProbeAgent19\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
         encoding="ascii",
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +154,18 @@ def ensure_artifacts() -> Tuple[Path, Path]:
             raise AttachError("failed to build the live probe agent: %s" % exc) from exc
     if not jar.is_file() or not (attach_dir / "AttachMain.class").is_file():
         raise AttachError("live probe artifacts are missing; run agents/build.ps1")
+    # Old probes emit untyped decimal strings with no version on individual
+    # frames. Check the entry point before loading an override into a JVM.
+    try:
+        with zipfile.ZipFile(jar) as archive:
+            manifest = archive.read("META-INF/MANIFEST.MF").decode("utf-8")
+            agents = re.findall(r"(?im)^Agent-Class:[ \t]*([^\r\n]*)", manifest)
+            compatible = agents == [AGENT_CLASS] and AGENT_CLASS + ".class" in archive.namelist()
+    except (OSError, KeyError, UnicodeError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise AttachError("unreadable live probe agent %s: %s" % (jar, exc)) from exc
+    if not compatible:
+        raise AttachError("incompatible live probe agent %s: expected %s (protocol 20). "
+                          "Check GTNH_PROBE_AGENT_JAR" % (jar, AGENT_CLASS))
     return jar, attach_dir
 
 

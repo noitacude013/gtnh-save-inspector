@@ -10,7 +10,7 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 datas = []
 datas += collect_data_files("gtnh_save_inspector", includes=[
     "gui/static/*", "data/profiles/*.json",
-    "live/agent/live-probe-18.jar", "live/agent/attach/*.class",
+    "live/agent/live-probe-19.jar", "live/agent/attach/*.class",
 ])
 datas += collect_data_files("webview", include_py_files=False)
 for package in ("pythonnet", "clr_loader", "cffi", "bottle", "proxy_tools"):

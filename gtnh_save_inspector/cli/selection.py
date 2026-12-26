@@ -7,6 +7,8 @@ from collections import Counter
 from pathlib import Path
 
 from .. import services
+from ..core.preview import SHADOWABLE_METADATA
+from ..core.scope import page_metadata
 from ..filters import parse_filters, payload_path, resolve_field
 from .protocol import _json_text
 
@@ -18,7 +20,7 @@ def parse_pos(text):
 def _coordinates(text, count, message):
     parts = text.split(",")
     try:
-        if len(parts) == count:
+        if len(parts) == count and "_" not in text:
             return tuple(int(part.strip()) for part in parts)
     except ValueError:
         pass
@@ -48,6 +50,21 @@ def _parse_field_selection(value):
     return set(field_names([value], "--fields")) if value is not None else None
 
 
+def selected_byte_paths(entry, field, label):
+    """Map byte types from the original fields to a selected JSON value."""
+    if not entry.get("byte_paths"):
+        return []
+    if field == "fields":
+        keys = ()
+    elif field in entry and field not in SHADOWABLE_METADATA:
+        return []
+    else:
+        keys = payload_path(entry, field)
+        if not keys:
+            return []
+    return [[label, *p[len(keys):]] for p in entry["byte_paths"] if tuple(p[:len(keys)]) == keys]
+
+
 def _select_fields(entry, names):
     if not names or "fields" in names:
         return entry
@@ -65,7 +82,12 @@ def _select_fields(entry, names):
             source, target = source[key], target.setdefault(key, {})
         else:
             target[path[-1]] = source[path[-1]]
-    return dict(entry, fields=selected)
+    result = dict(entry, fields=selected)
+    if "byte_paths" in entry:
+        result["byte_paths"] = [p for p in entry["byte_paths"]
+                                if any(tuple(p[:len(keys)]) == keys for keys in paths)]
+        result["byte_count"] = len(result["byte_paths"])
+    return result
 
 
 def validate_options(args):
@@ -128,17 +150,7 @@ def scan_world(args):
 def page_of(items, offset, limit, *, more=False):
     start = offset or 0
     rows = items[start:start + limit] if limit else items[start:] if start else items
-    end = start + len(rows)
-    has_next = more or end < len(items)
-    return rows, {
-        "offset": start, "limit": limit, "returned": len(rows),
-        "total": None if more else len(items),
-        "truncated": bool(start or has_next),
-        # Early-stop scans sort only the observed prefix. Their offsets
-        # cannot be continued in the complete (globally sorted) result.
-        "next_offset": end if has_next and not more else None,
-        **({"restart_offset": 0} if more else {}),
-    }
+    return rows, page_metadata(len(items), start, limit, len(rows), more=more)
 
 
 def group_rows(items, field):
@@ -150,10 +162,17 @@ def group_rows(items, field):
     values = {}
     for item in items:
         value = resolve_field(item, field)
-        key = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+        paths = selected_byte_paths(item, field, "value")
+        group = {"value": value}
+        if paths:
+            # Identical hex views may come from byte arrays or ordinary
+            # compounds. Ignore the order in which their keys were visited.
+            group["byte_paths"] = sorted(paths, key=repr)
+        key = (json.dumps(value, sort_keys=True, ensure_ascii=False, default=str),
+               json.dumps(group["byte_paths"]) if paths else "")
         counts[key] += 1
-        values[key] = value
-    groups = [{"value": values[key], "count": n}
+        values[key] = group
+    groups = [dict(values[key], count=n)
               for key, n in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))]
     return {"group_by": field, "groups": groups}
 
@@ -164,6 +183,8 @@ def print_groups(args, data):
         # Keep 123 and "123" distinguishable in the terminal too. Escaping
         # embedded line breaks also keeps each group on a single line.
         label = "<missing>" if value is None else json.dumps(value, ensure_ascii=False, default=str)
+        if group.get("byte_paths"):
+            label += "  byte_paths=" + json.dumps(group["byte_paths"], ensure_ascii=False)
         print("%7d  %s" % (group["count"], label))
 
 

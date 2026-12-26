@@ -32,6 +32,7 @@ from ..machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, apply_decoders, decoder_name,
     EOH_OUTPUTS, eoh_output, split_stack,
 )
+from ..core.byte_values import ByteArrayView
 from ..core.preview import (
     BYTE_LIMIT, CONTAINER_LIMIT, DYNAMIC_LIMIT, EXTRA_LIMIT, PreviewHashes, child_path,
     fingerprint, shadows_child,
@@ -141,8 +142,7 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
             if matched:
                 fields[spec.name] = matched
                 if skipped:
-                    fields[spec.name].setdefault("...", "%d more" % len(skipped))
-                    previews.record(child_path("", spec.name), skipped)
+                    previews.clip_map(child_path("", spec.name), matched, skipped)
             continue
         value = read_spec(te, spec, live=live)
         if live and value is None and spec.java_field:
@@ -225,7 +225,7 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
                 if "%s.%s" % (name, key) in fields:
                     del details[key]
         if details:
-            previews.record(child_path("", name), details)
+            previews.record(child_path("", name), details, "stack")
 
     fields["machineName"] = machine.label
     if machine.display:
@@ -273,8 +273,12 @@ def _decoded_paths(previews, family):
         root, dot, suffix = path.partition(".")
         target = renames.get(root, root) + dot + suffix
         grouped.setdefault(target, {})[path] = digest
-    return {name: next(iter(parts.values())) if len(parts) == 1 else fingerprint(parts)
-            for name, parts in grouped.items()}
+    decoded = PreviewHashes() if isinstance(previews, PreviewHashes) else {}
+    for name, parts in grouped.items():
+        decoded[name] = next(iter(parts.values())) if len(parts) == 1 else fingerprint(parts)
+        if isinstance(decoded, PreviewHashes):
+            decoded.kinds[name] = previews.kinds[next(iter(parts))] if len(parts) == 1 else "merged"
+    return decoded
 
 
 def _ordered_keys(values):
@@ -289,8 +293,10 @@ def _ordered_keys(values):
         base = name.rstrip("0123456789")
         digits = name[len(base):]
         shadows = shadows_child(name, values)
-        # Never let a display marker impersonate a real "..." key in the tail.
-        return (name != "...", not shadows, not digits, base, len(digits), digits)
+        # In chains such as a, a[0], a[0].value both longer keys shadow
+        # something. This also applies to "..." and "....value".
+        return (not shadows, -len(name) if shadows else 0, name != "...",
+                not digits, base, len(digits), digits)
 
     return sorted(values, key=order)
 
@@ -300,25 +306,23 @@ def _compact(value, previews, path):
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
         if len(raw) > BYTE_LIMIT:
-            previews.record(path, memoryview(raw)[BYTE_LIMIT:])
-        return {"hex": raw[:BYTE_LIMIT].hex(), "length": len(raw)}
+            previews.record(path, memoryview(raw)[BYTE_LIMIT:], "bytes")
+        return ByteArrayView(raw, BYTE_LIMIT)
     if isinstance(value, dict):
         preview = {}
         keys = _ordered_keys(value) if len(value) > CONTAINER_LIMIT else value
-        if len(keys) > CONTAINER_LIMIT:
-            previews.record(path, {k: value[k] for k in keys[CONTAINER_LIMIT:]})
-            keys = keys[:CONTAINER_LIMIT]
-        for key in keys:
+        visible = keys[:CONTAINER_LIMIT] if len(keys) > CONTAINER_LIMIT else keys
+        for key in visible:
             preview[str(key)] = _compact(value[key], previews, child_path(path, key))
         if len(value) > CONTAINER_LIMIT:
-            preview.setdefault("...", "%d more" % (len(value) - CONTAINER_LIMIT))
+            previews.clip_map(path, preview, {k: value[k] for k in keys[CONTAINER_LIMIT:]})
         return preview
     if isinstance(value, (list, tuple)):
         preview = [_compact(item, previews, "%s[%d]" % (path, index))
                    for index, item in enumerate(value[:CONTAINER_LIMIT])]
         if len(value) > CONTAINER_LIMIT:
             preview.append("... %d more" % (len(value) - CONTAINER_LIMIT))
-            previews.record(path, value[CONTAINER_LIMIT:])
+            previews.record(path, value[CONTAINER_LIMIT:], "list")
         return preview
     return value
 
@@ -340,8 +344,7 @@ def _extra_fields(te: dict, observed, previews) -> dict:
             continue
         extra[name] = _compact(value, previews, child_path("extra", name))
     if skipped:
-        extra.setdefault("...", "%d more" % len(skipped))
-        previews.record("extra", skipped)
+        previews.clip_map("extra", extra, skipped)
     return extra
 
 

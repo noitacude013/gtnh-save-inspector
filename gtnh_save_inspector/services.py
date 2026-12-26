@@ -14,8 +14,9 @@ import zlib
 from collections import Counter
 from typing import Callable, Iterable, List, Optional
 
+from .core.byte_values import validate_byte_paths
+from .core.preview import PREVIEW_KINDS, fingerprint
 from .core.scope import capture_scope, project_scope as project_scope, selection_summary
-from .core.preview import fingerprint
 from .core.snapshot import (
     SNAPSHOT_FORMAT,
     Snapshot,
@@ -105,6 +106,8 @@ def validate_snapshot(payload, label="snapshot") -> dict:
         fields = entry.get("fields", {})
         if not isinstance(fields, dict):
             raise ValueError("%s entry %d fields is not an object" % (label, index))
+        if "byte_paths" in entry or "byte_count" in entry:
+            validate_byte_paths(entry)
         previews = entry.get("preview_hashes", {})
         if not isinstance(previews, dict) or any(
                 not isinstance(name, str) or not name or not isinstance(value, str)
@@ -113,6 +116,11 @@ def validate_snapshot(payload, label="snapshot") -> dict:
         if "preview_count" in entry and (type(entry["preview_count"]) is not int
                                          or entry["preview_count"] < 0):
             raise ValueError("%s entry %d invalid preview count" % (label, index))
+        kinds = entry.get("preview_kinds", {})
+        if not isinstance(kinds, dict) or any(
+                not isinstance(name, str) or not name or kind not in PREVIEW_KINDS
+                for name, kind in kinds.items()):
+            raise ValueError("%s entry %d invalid preview kinds" % (label, index))
         gaps = entry.get("invalid_fields", [])
         if not isinstance(gaps, list) or any(not isinstance(name, str) or not name for name in gaps):
             raise ValueError("%s entry %d invalid field metadata" % (label, index))
@@ -145,18 +153,27 @@ def validate_snapshot(payload, label="snapshot") -> dict:
     return payload
 
 
-def _dimension_selection(world: WorldSource, requested: Optional[Iterable[str]]):
-    folders = list(world.dims().keys())
+def _dimension_selection(world: WorldSource, requested: Optional[Iterable[str]], *, folders=None):
     requested = _as_list(requested)
+    if folders is None:
+        folders = world.dimension_choices(requested)
     if requested:
         selected, aliases = {}, {}
+        ambiguous = ambiguous_dimensions(requested, folders)
         for name in requested:
+            if name in ambiguous:
+                # A bare alias cannot choose one of the physical dimensions by
+                # iteration order. Return the evidence and mark it ambiguous.
+                selected.update((folder, None) for folder in folders
+                                if dimension_key(folder) == dimension_key(name))
+                continue
             logical = resolve_dim(name, folders)
             physical = world.physical_dimension(logical)
             selected[physical] = None
             # An NTFS short name cannot be resolved after moving a snapshot.
             # Store just the observed mapping, never consult the source on replay.
-            if physical != logical and dimension_key(logical)[0] == "label":
+            if (dimension_key(physical) != dimension_key(logical)
+                    and dimension_key(logical)[0] == "label"):
                 aliases[logical] = physical
         return list(selected), aliases
     ordered = []
@@ -248,14 +265,9 @@ def scan(
             raise ValueError("bounds must be six integers (x1,y1,z1,x2,y2,z2) in ascending order")
     world = open_world(world_path)
     requested_dims = _as_list(dims)
-    folders = list(world.dims())
+    folders = world.dimension_choices(requested_dims)
     ambiguous_dims = ambiguous_dimensions(requested_dims, folders)
-    selected, dimension_inputs = _dimension_selection(world, requested_dims)
-    # A numeric alias with multiple physical folders cannot choose one by
-    # iteration order. Return the matching evidence and explicitly flag it.
-    for name in ambiguous_dims:
-        selected.extend(folder for folder in folders if folder not in selected
-                        and dimension_key(folder) == dimension_key(name))
+    selected, dimension_inputs = _dimension_selection(world, requested_dims, folders=folders)
     expressions = _as_list(where)
     rules = parse_filters(expressions)
     requested = (mte or "").strip().lower()
@@ -365,9 +377,12 @@ def scan(
 def entry_detail(world_path: str, dim: str, pos, *, scan_dims=None, infer_profile=True,
                  strict=False, local_preview=False) -> Optional[dict]:
     world = open_world(world_path)
-    if ambiguous_dimensions([dim], world.dims()):
+    folders = world.dimension_choices([dim])
+    if ambiguous_dimensions([dim], folders):
         raise ValueError("ambiguous dimension %s, specify an exact folder" % dim)
-    dim = world.physical_dimension(resolve_dim(dim, world.dims()))
+    dim = world.physical_dimension(resolve_dim(dim, folders))
+    if dim not in folders and not world.region_entries(dim):
+        return None
     point = tuple(int(value) for value in pos)
     if strict:
         stats = None if local_preview else ScanStats()
@@ -377,6 +392,8 @@ def entry_detail(world_path: str, dim: str, pos, *, scan_dims=None, infer_profil
             raise ValueError("duplicate position %s in %s" % (list(point), dim))
         if stats and stats.parse_errors:
             raise WorldError("could not verify position in %s: invalid or misplaced chunks" % dim)
+        if stats and stats.invalid_positions:
+            raise WorldError("could not verify position in %s: incomplete coordinates" % dim)
     else:
         te = read_tile_entity(world, dim, point)
     if te is None:

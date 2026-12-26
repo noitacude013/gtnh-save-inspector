@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..machines import legacy_name
-from ..measurements import INVALID_READING, difference
+from ..measurements import INVALID_READING, difference, valid_inventory_summary
 
 
 class Extractor:
@@ -97,11 +97,10 @@ def inventory_summary(te: dict):
     """Summarise a GT ``Inventory`` NBT list (offline) or live inventory dict."""
     live = te.get("inventory")
     if "Inventory" not in te and isinstance(live, dict):
-        return {
-            "slots": live.get("slots"),
-            "slotsUsed": live.get("slotsUsed"),
-            "itemCount": live.get("itemCount"),
-        }
+        keys = ("slots", "slotsUsed", "itemCount")
+        if not valid_inventory_summary(live):
+            return dict.fromkeys(keys, INVALID_READING)
+        return {key: live[key] for key in keys}
     if "Inventory" not in te:
         return None
     inventory = te["Inventory"]

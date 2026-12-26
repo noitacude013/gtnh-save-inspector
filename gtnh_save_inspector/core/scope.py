@@ -5,8 +5,8 @@ from __future__ import annotations
 from .. import __version__
 from ..dimensions import dimension_key
 from ..filters import matches, parse_filters, resolve_field
-from .identity import matches_registration, registered_identity_ok
-from .legacy import unverified_filter
+from .identity import offline_registration
+from .legacy import unverified_empty_world, unverified_filter
 
 _IDENTITY_FIELDS = frozenset(("mID", "machine", "machineName", "machineClass",
                               "machineCategory", "machineDisplay", "machineDisplayZh"))
@@ -95,7 +95,7 @@ def missing_fields(selection):
     return [key for key, count in selection.get("unresolved", selection["missing"]).items() if count]
 
 
-def known_machine(machine, profile=None):
+def known_machine(machine, profile=None, *, plugins=None):
     """Do not prove absence from a name that may just be a typo."""
     from ..machines import canonical_machine_name
     value = canonical_machine_name(machine).casefold()
@@ -110,11 +110,25 @@ def known_machine(machine, profile=None):
     needle = "".join(ch for ch in value if ch.isalnum())
     if not needle:
         return False
+
+    def named(name):
+        # Keep the same punctuation-insensitive lookup as the reader.
+        return needle in "".join(ch for ch in name.casefold() if ch.isalnum())
+
+    # Only the plugins recorded by a saved scan can establish an empty
+    # selection. A different plugin installed at replay time cannot do so.
+    if plugins and any(named(spec.partition(":")[2].rpartition(":")[0]) for spec in plugins):
+        return True
+    if any(value == name.casefold() and int(mid) not in pack._machines
+           for pack in ([profile] if profile else catalog.profiles)
+           for mid, name in pack._id_names.items()):
+        return True
     names = (catalog.exact_names if not profile else (
         name.casefold() for item in (*profile._by_class.values(), *profile._machines.values())
         for name in (item.class_name, item.label, item.display, item.display_zh) if name))
-    return (any(needle in "".join(ch for ch in name if ch.isalnum()) for name in names)
-            or any(needle in extractor.name.casefold() for extractor in EXTRACTORS))
+    return (any(named(name) for name in names)
+            or any(named(extractor.name) for extractor in EXTRACTORS
+                   if plugins is None or getattr(extractor, "builtin", False)))
 
 
 def capture_scope(*, kind, profile, profile_source, dims, machine, where, include_fallback,
@@ -166,10 +180,11 @@ def capture_scope(*, kind, profile, profile_source, dims, machine, where, includ
     if unchecked_chunks(scope):
         # A positive match proves neither uniqueness nor the total count.
         reasons.append("unverified_chunks")
-    if (kind == "offline" and not count and not reasons and scope["where"]
-            and not covers_snapshot_query(scope, None, scope["where"], parse_filters(scope["where"]),
-                                          spatial=False, found=False)):
-        reasons.append("target_not_covered")
+    if kind == "offline" and not count and not reasons and scope["where"]:
+        selector = machine if scope.get("plugins") or scope.get("identity_observed") else None
+        if not covers_snapshot_query(scope, selector, scope["where"], parse_filters(scope["where"]),
+                                     spatial=False, found=False):
+            reasons.append("target_not_covered")
     if reasons:
         scope["status"] = "partial"
     return scope
@@ -287,10 +302,8 @@ def _covers_machine(scope, original, wanted, found):
         original = str(int(original))
     if wanted.removeprefix("-").isdecimal():
         wanted = str(int(wanted))
-    if original == wanted:
-        return bool(found or known_machine(wanted, scope.get("profile")))
-    if original in ("", "all", "*") and scope.get("include_fallback"):
-        return bool(found or known_machine(wanted, scope.get("profile")))
+    if original == wanted or (original in ("", "all", "*") and scope.get("include_fallback")):
+        return bool(found or known_machine(wanted, scope.get("profile"), plugins=scope.get("plugins", ())))
     if wanted in ("*", "all", "gtmachine"):
         return False
     if not original:
@@ -374,18 +387,32 @@ def covers_snapshot_query(scope, selector, where, rules, *, spatial, found, sele
         # A custom name may be absent from the catalog. A scan that
         # actually saw candidates for this exact selector established it.
         selector_seen |= canonical_machine_name(selector) == canonical_machine_name(scope.get("machine"))
-    if selector and not (found or selector_seen) and not known_machine(selector, scope.get("profile")):
+    if selector and not (found or selector_seen) and not known_machine(
+            selector, scope.get("profile"), plugins=scope.get("plugins", ())):
         return False
     targets = [selector] if selector else []
     identity_rule = False
     captured = _conditions(scope)
     witnessed = scope.get("count") or scope.get("identity_observed")
+    # The default offline scan omits non-multiblocks. A literal repeated
+    # verbatim is sufficient to replay the same query, but a new filter
+    # still needs proof that its identity covers the requested machines.
+    same_query = (not spatial and (selector or not scope.get("machine"))
+                  and _conditions({"where": where}) == captured)
     for key, op, val in rules:
         key = _selector_name(key)
+        if scope.get("kind") == "live":
+            if key in ("runtime_class", "runtime_full_class"):
+                # A runtime class can include an unregistered ID. Require a
+                # full sample or an explicit selector bounding the query.
+                identity_rule = True
+                continue
+            if key in ("raw.mID", "fields.raw.mID"):
+                key = "mID"
         original = (key, "=" if op == "==" else op, type(val) is bool, val) in captured
-        if original and ((witnessed and key in _IDENTITY_FIELDS) or (key == "dim" and scope.get("count"))):
-            # No new identity or dimension is requested. This also covers a
-            # plugin name whose records need no plugin installed on replay.
+        if original and key == "dim" and scope.get("count"):
+            continue
+        if original and witnessed and key in _IDENTITY_FIELDS and same_query:
             continue
         if key == "dim":
             if op in ("=", "=="):
@@ -416,7 +443,12 @@ def covers_snapshot_query(scope, selector, where, rules, *, spatial, found, sele
         # A plugin's row label and payload can equal a registered name or
         # category on an entirely different source. Only the original
         # --machine selector bounds that set, not an equality in --where.
-        if not (scope.get("plugins") or scope.get("custom_extractors")):
+        if scope.get("kind") == "live" and key not in ("mID", "machineCategory"):
+            from ..live.convert import decoded_identity_ids
+            ids = decoded_identity_ids(scope, key, val)
+            if ids:
+                targets.append(ids)
+        elif not (scope.get("plugins") or scope.get("custom_extractors")):
             targets.append(str(val))
     if targets:
         # Conjunctive rules: any one exact selector can bound the others.
@@ -516,7 +548,7 @@ def _valid_scope(scope, count):
             return False
     if any(key in scope and not isinstance(scope[key], bool)
            for key in ("fast", "fast_requested", "unverified_world", "all_dimensions",
-                       "position_pruned", "identity_observed")):
+                       "position_pruned", "identity_observed", "class_id_prefilter")):
         return False
     for key in ("pid", "tick", "time"):
         if scope.get(key) is not None and type(scope[key]) not in (str, int, float):
@@ -595,7 +627,7 @@ def _plugin_identity_ok(row, fields, identity, packs, plugins):
     return False
 
 
-def _offline_identity_ok(row, fields, packs, plugins):
+def _offline_identity_ok(row, fields, packs, plugins, *, tagged=False):
     """Check the saved registration as one unit, using one compatible pack."""
     from ..machines import registry
 
@@ -614,12 +646,22 @@ def _offline_identity_ok(row, fields, packs, plugins):
         return False
     if not fields and label and not plugins:
         return False
-    registered = label.casefold() in registry().exact_names
-    # Legacy generic records and pre-1.3.1 plugins do not carry schema
-    # registration metadata. Do not invent a registration for them.
-    if not registered and not (fields.get("machineCategory") and fields.get("machineName")):
+    if not tagged and plugins and any(label == spec.partition(":")[2].rpartition(":")[0] for spec in plugins):
         return True
-    if plugins and any(label == spec.partition(":")[2].rpartition(":")[0] for spec in plugins):
+    # A generic fallback can carry an old machineName but does not populate
+    # registration metadata. A single injected alias must not select a class.
+    if label.casefold() not in registry().exact_names and not any(
+            key in fields for key in ("machineCategory", "machineClass", "machineDisplay",
+                                      "machineDisplayZh", "machineIds")):
+        # Writers recording selector exceptions also tag every plugin.
+        # An untagged generic row can only be one of the two fallbacks.
+        if tagged:
+            if label not in ("GTMachine", "GTMultiblock"):
+                return False
+            if label == "GTMultiblock" and not all(type(fields.get(k)) is int for k in ("progress", "max")):
+                return False
+        if label in ("GTMachine", "GTMultiblock") and fields.get("machineName") is not None:
+            return any(fields["machineName"] == pack._id_names.get(str(mid)) for pack in packs)
         return True
     if type(mid) is not int or fields.get("machineName", label) != label:
         return False
@@ -630,14 +672,7 @@ def _offline_identity_ok(row, fields, packs, plugins):
         # It is not an instance of that controller, even in a pinned pack.
         return ids == [mid] and not any(fields.get(name) for name in (
             "machineClass", "machineDisplay", "machineDisplayZh"))
-    records = [m for pack in packs if (m := pack.machine_for_id(mid)) is not None]
-    if not records:
-        # A runtime-only ID can still be recognized by its NBT signature.
-        # Such a record has no catalog ID list and must retain its category.
-        candidates = [m for pack in packs if (m := pack.machine_for_class(label)) is not None]
-        return not candidates or (ids is None and fields.get("machineCategory") is not None
-                                  and any(matches_registration(label, fields, m) for m in candidates))
-    return registered_identity_ok(label, fields, ids, mid, records)
+    return offline_registration(label, fields, packs) is not None
 
 
 def _consistent_stats(scope, candidates):
@@ -722,12 +757,13 @@ def _consistent_rows(scope, entries):
         if not _consistent_chunk(row):
             return False
         if scope["kind"] == "offline":
-            if "fields" not in row or not _offline_identity_ok(row, fields, packs, scope.get("plugins")):
+            if "fields" not in row or not _offline_identity_ok(
+                    row, fields, packs, scope.get("plugins"), tagged="selector_exceptions" in scope):
                 return False
             if default:
                 source = row.get("source_identity", fields)
                 if (source.get("machineCategory") not in (None, "multiblock")
-                        or row.get("machine") == "GTMachine"):
+                        or (row.get("machine") == "GTMachine" and not row.get("extractor"))):
                     return False
                 if (not source.get("machineCategory") and not row.get("extractor")
                         and type(fields.get("mID")) is int):
@@ -759,6 +795,41 @@ def _consistent_rows(scope, entries):
             except ValueError:
                 return False
     return True
+
+
+def page_metadata(total, offset, limit, returned, *, more=False):
+    """Both the scan writer and the evidence reader use the observed pre-page count."""
+    end = offset + returned
+    return {
+        "offset": offset, "limit": limit, "returned": returned,
+        "total": None if more else total,
+        "truncated": bool(offset or more or end < total),
+        # An early-stop scan sorted only a prefix and cannot be continued.
+        "next_offset": end if end < total and not more else None,
+        **({"restart_offset": 0} if more else {}),
+    }
+
+
+def _consistent_page(payload, scope, count):
+    # Native --out and GUI snapshots usually carry neither outer field.
+    if not payload or scope["kind"] != "offline":
+        return True
+    total = scope.get("total_count", count)
+    if total is None or ("count" in payload and
+                         (not _is_count(payload["count"]) or payload["count"] != total)):
+        return False
+    if "page" not in payload:
+        return True
+    offset = scope.get("offset") or 0
+    limit = min((scope[k] for k in ("page_limit", "limit", "top") if scope.get(k)), default=None)
+    remaining = max(total - offset, 0)
+    if count != min(remaining, limit or remaining):
+        return False
+    expected = page_metadata(total, offset, limit, count, more="limit_reached" in scope["reasons"])
+    page = payload["page"]
+    return (isinstance(page, dict) and ("restart_offset" in page) == ("restart_offset" in expected)
+            and all(key in page and type(page[key]) is type(value) and page[key] == value
+                    for key, value in expected.items()))
 
 
 def _consistent_header(meta, scope, count):
@@ -793,7 +864,7 @@ def query_scope(scope, entries):
     return result
 
 
-def assess_scope(meta, count, duplicates=0, invalid=0, *, entries=None, version=None):
+def assess_scope(meta, count, duplicates=0, invalid=0, *, entries=None, version=None, payload=None):
     """Return a safe, independent description of a stored snapshot's coverage."""
     if not isinstance(meta, dict):
         meta = {"scope": None}
@@ -803,9 +874,16 @@ def assess_scope(meta, count, duplicates=0, invalid=0, *, entries=None, version=
         reasons = list(scope["reasons"])
         duplicates = max(duplicates, scope.get("duplicates") or 0)
         invalid = max(invalid, scope.get("invalid") or 0)
-        if unverified_filter(scope, version):
+        if unverified_empty_world(scope, version):
+            reasons.append("legacy_dimensions_unverified")
+        if unverified_filter(scope, version, entries):
             reasons.append("legacy_filter_unverified")
-        if not _consistent_header(meta, scope, count):
+        # Older files can have a single writer stamp. With neither stamp
+        # we cannot know which lossy capture rules apply to a saved row.
+        if payload is not None and not any(isinstance(v, str) and v.strip()
+                                           for v in (payload.get("tool_version"), scope.get("tool_version"))):
+            reasons.append("scope_conflict")
+        if not _consistent_header(meta, scope, count) or not _consistent_page(payload, scope, count):
             reasons.append("scope_conflict")
         if entries is not None and not _consistent_rows(scope, entries):
             reasons.append("scope_conflict")
@@ -833,6 +911,9 @@ def assess_scope(meta, count, duplicates=0, invalid=0, *, entries=None, version=
             reasons.append("ambiguous_profile")
         if not scope["dims"] and scope["kind"] == "offline":
             reasons.append("missing_dims")
+        if (scope["kind"] == "offline" and not scope["selection"]["candidates"]
+                and not known_machine(scope["machine"], scope["profile"], plugins=scope.get("plugins", ()))):
+            reasons.append("unknown_machine")
         missing = set(scope.get("missing_fields", ()))
         gaps = set(scope.get("invalid_fields", ()))
         for key in ("selection", "projection", "until_selection"):
@@ -891,10 +972,12 @@ def _shared_projection(left, right):
 
 
 def compare_scopes(a_meta, b_meta, *, counts, one_sided, duplicates, invalid, allow_partial,
-                   rows=(None, None), versions=(None, None)):
+                   rows=(None, None), versions=(None, None), payloads=(None, None)):
     """Decide if absence from a result set can be reported as addition/removal."""
-    left = assess_scope(a_meta, counts[0], duplicates["a"], invalid["a"], entries=rows[0], version=versions[0])
-    right = assess_scope(b_meta, counts[1], duplicates["b"], invalid["b"], entries=rows[1], version=versions[1])
+    left = assess_scope(a_meta, counts[0], duplicates["a"], invalid["a"], entries=rows[0],
+                        version=versions[0], payload=payloads[0])
+    right = assess_scope(b_meta, counts[1], duplicates["b"], invalid["b"], entries=rows[1],
+                         version=versions[1], payload=payloads[1])
     reasons = left["reasons"] + right["reasons"]
     unknown = "unknown" in (left["status"], right["status"])
     selectors = (_selectors(left), _selectors(right))

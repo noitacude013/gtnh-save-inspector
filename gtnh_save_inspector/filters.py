@@ -13,7 +13,11 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, Optional, Tuple
 
-from .core.preview import ambiguous_metadata, ambiguous_path, has_preview_marker
+from .core.byte_values import ByteArrayView
+from .core.preview import (
+    SHADOWABLE_METADATA, PreviewHashes, ambiguous_metadata, ambiguous_path, encoded_path,
+    has_preview_marker, mask_path,
+)
 from .measurements import INVALID_READING, large_integral_reading as _large_integral_reading, reading
 
 OPERATORS = ("<=", ">=", "!=", "==", "=", "<", ">")
@@ -24,6 +28,11 @@ def _coerce(text: str):
     lowered = text.lower()
     if lowered in ("true", "false"):
         return lowered == "true"
+    # Decimal silently discards even misplaced underscores ("1e_2",
+    # "1__0", "10_"). Keep ordinary names intact and require numeric
+    # strings containing separators to be quoted explicitly.
+    if "_" in text and re.fullmatch(r"[+\-\d.eE_]+", text) and any(c.isdecimal() for c in text):
+        raise ValueError("invalid number %r (quote text or remove underscores)" % text)
     try:
         return int(text)
     except ValueError:
@@ -31,7 +40,10 @@ def _coerce(text: str):
     try:
         return Decimal(text)
     except InvalidOperation:
-        pass
+        # A broken exponent would otherwise become text, so a numeric
+        # reading could satisfy e.g. "progress!=1e+" by type alone.
+        if re.fullmatch(r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+\-\d.eE]*", text):
+            raise ValueError("invalid exponent in %r (quote text or correct the number)" % text) from None
     return text
 
 
@@ -66,14 +78,18 @@ def parse_filters(expressions: Optional[Iterable[str]]) -> List[Tuple[str, str, 
 def normalize_measurements(entry):
     """Preserve gaps and preview metadata, including in saved evidence."""
     missing = set(entry.get("invalid_fields") or ())
+    byte_paths = []
 
     def clean(value, path):
         if value is INVALID_READING:
-            missing.add(path)
+            missing.add(encoded_path(path))
             return None
+        if isinstance(value, (bytes, bytearray, memoryview, ByteArrayView)):
+            byte_paths.append(list(path))
+            return dict(value) if isinstance(value, ByteArrayView) else dict(ByteArrayView(value))
         if type(value) is float:
             if not math.isfinite(value):
-                missing.add(path)
+                missing.add(encoded_path(path))
                 return None
             if _large_integral_reading(value):
                 # Emit the same exact digits as TAG_Long and let --safe-integers
@@ -86,9 +102,10 @@ def normalize_measurements(entry):
             result = value
             data = value.items() if isinstance(value, dict) else enumerate(value)
             for key, child in data:
-                if type(child) not in (float, dict, list, tuple) and child is not INVALID_READING:
+                if (type(child) not in (float, dict, list, tuple, bytes, bytearray, memoryview, ByteArrayView)
+                        and child is not INVALID_READING):
                     continue
-                fixed = clean(child, ("%s.%s" % (path, key)) if path else str(key))
+                fixed = clean(child, path + (key,))
                 if fixed is not child:
                     if result is value:
                         result = value.copy() if isinstance(value, dict) else list(value)
@@ -100,13 +117,19 @@ def normalize_measurements(entry):
     if fields:
         if isinstance(fields.get("_preview_hashes"), dict):
             fields = fields.copy()
-            entry["preview_hashes"] = fields.pop("_preview_hashes")
+            hashes = fields.pop("_preview_hashes")
+            if isinstance(hashes, PreviewHashes):
+                entry["preview_kinds"] = hashes.kinds
+            entry["preview_hashes"] = dict(hashes)
             # New captures preserve dotted-key precedence before truncating.
             # Keep a count separate from the map so a partially stripped
             # snapshot cannot pass a strict comparison.
             entry["preview_count"] = len(entry["preview_hashes"])
             missing.update(fields.pop("_preview_invalid", ()))
-        entry["fields"] = clean(fields, "")
+        entry["fields"] = clean(fields, ())
+    if byte_paths:
+        entry["byte_paths"] = byte_paths
+        entry["byte_count"] = len(byte_paths)
     if missing:
         entry["invalid_fields"] = sorted(missing)
     return entry
@@ -114,16 +137,7 @@ def normalize_measurements(entry):
 
 def field_path(fields, field):
     """Find the actual keys, including GT keys with dots inside a container."""
-    path = []
-    while isinstance(fields, dict):
-        if field in fields:
-            return tuple(path + [field])
-        part, dot, field = field.partition(".")
-        if not dot or part not in fields:
-            break
-        path.append(part)
-        fields = fields[part]
-    return None
+    return mask_path(fields, field, arrays=False)
 
 
 def payload_path(entry, field):
@@ -138,8 +152,7 @@ def resolve_field(entry: dict, field: str):
     value = entry.get("fields") or {}
     # These keys were added to rows after plugins could already define them.
     # Historical row selectors (machine, dim, pos, ...) still win by default.
-    if field in entry and not (field in ("extractor", "source_identity", "preview_count")
-                               and field in value):
+    if field in entry and not (field in SHADOWABLE_METADATA and field in value):
         return None if ambiguous_metadata(entry, field) else entry[field]
     if field in value and not field.startswith("fields."):
         return value[field]

@@ -12,6 +12,7 @@ import time
 import zipfile
 import zlib
 from contextlib import suppress
+from functools import wraps
 from pathlib import Path
 
 from .checks import cmd_check
@@ -25,12 +26,14 @@ from .protocol import (
     configure_stdio, prepare_outputs,
 )
 from ..live.attach import probe_integer, probe_paths, session_stop_path, stop_session
-from ..live.convert import agent_filter, live_candidates, multiblocks_only, selects_all
+from ..live.convert import live_candidates, multiblocks_only, probe_filter, selects_all
 from ..live.findgame import process_alive
 from ..machines import get_active_profile
+from ..measurements import valid_inventory_summary
 from .. import __version__
 from ..core import nbt
 from ..core.nbt import NbtError
+from ..core.preview import selected_invalid_fields
 from ..core.region import RegionError
 from ..core.snapshot import Snapshot
 from ..core.world import (
@@ -79,7 +82,7 @@ def _point_query(args, *, raw):
 
     pos = parse_pos(args.pos)
     world = open_world(args.world)
-    ambiguous = ambiguous_dimensions(args.dim or (), world.dims())
+    ambiguous = ambiguous_dimensions(args.dim or (), world.dimension_choices(args.dim))
     if ambiguous:
         return _error(args, "multiple dimension folders for %s, specify the folder name" %
                       ", ".join(ambiguous), 3, reason="ambiguous_dims")
@@ -114,6 +117,9 @@ def _point_query(args, *, raw):
     if verification and verification.parse_errors:
         return _error(args, "position coverage incomplete: %d invalid or misplaced records" %
                       verification.parse_errors, 3, reason="parse_errors")
+    if verification and verification.invalid_positions:
+        return _error(args, "position coverage incomplete: %d possible matches lack valid coordinates" %
+                      verification.invalid_positions, 3, reason="invalid_positions")
     if not found:
         return _error(args, "no tile entity at %s in %s" % (list(pos), ", ".join(dims)),
                       reason="no_match")
@@ -122,11 +128,7 @@ def _point_query(args, *, raw):
         payload = {"dim": dim, "pos": list(pos), "nbt": nbt.squash(item, max_items=args.max_items)}
     else:
         names = _parse_field_selection(args.fields)
-        requested = [name.removeprefix("fields.") for name in names or ()]
-        invalid = [field for field in entry.get("invalid_fields", ())
-                   if not names or "fields" in names or any(
-                       field == name or field.startswith((name + ".", name + "["))
-                       or name.startswith((field + ".", field + "[")) for name in requested)]
+        invalid = selected_invalid_fields(entry, names)
         if invalid:
             warning = "invalid fields unavailable: %s" % ", ".join(invalid)
             if args.strict:
@@ -216,8 +218,21 @@ class _SingleValue(argparse._StoreAction):
         super().__call__(parser, namespace, values, option_string)
 
 
+def _number_type(converter):
+    """Keep Python's source-code digit separators out of CLI numbers."""
+    @wraps(converter, updated=())
+    def parse(text):
+        if "_" in text:
+            raise argparse.ArgumentTypeError("unexpected underscore in number %r" % text)
+        return converter(text)
+
+    return parse
+
+
 class _JsonArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that emits JSON usage errors when the caller asked for JSON."""
+
+    _number_types = {kind: _number_type(kind) for kind in (int, float)}
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("allow_abbrev", False)
@@ -225,6 +240,8 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         self.register("action", "parsers", _DescribedCommands)
         self.register("action", None, _SingleValue)
         self.register("action", "store", _SingleValue)
+        for kind, parse in self._number_types.items():
+            self.register("type", kind, parse)
 
     def parse_known_args(self, args=None, namespace=None):
         self._seen_values = set()
@@ -261,11 +278,6 @@ def _wait_for_mode(out, mode, timeout, *, session=None, offset=0, pid=None):
         if sample.get("mode") == mode or sample.get("status"):
             return sample
     return None
-
-
-def _probe_java_filter(machine):
-    """Translate machine selectors before the Java sampler applies its cap."""
-    return agent_filter(machine, get_active_profile())
 
 
 def _probe_multiblocks_only(args) -> bool:
@@ -324,7 +336,7 @@ def _sampling_options(args, out, stop):
         options += ";timeoutNanos=%d" % max(1, int(timeout * 1_000_000_000))
     if args.out:
         options += ";session=" + stop.name
-    machine_filter = _probe_java_filter(args.machine)
+    machine_filter, args.class_id_prefilter = probe_filter(args.machine, get_active_profile())
     if machine_filter:
         options += ";filter=" + machine_filter
     if args.dim:
@@ -371,13 +383,16 @@ def _dim_label_map(world_path):
 
 
 def _live_metadata(args, world_name, sample, candidates, entries, role):
-    return services.live_metadata(
+    meta = services.live_metadata(
         sample=sample, dims=args.dim, machine=args.machine,
         where=args.where if role != "history" else None, include_fallback=args.all,
         max_machines=args.max or 500, candidates=candidates, entries=entries, pid=args.pid,
         world=world_name or None, role=role,
         until=getattr(args, "until", None) if role != "history" else None,
     )
+    if getattr(args, "class_id_prefilter", False):
+        meta["scope"]["class_id_prefilter"] = True
+    return meta
 
 
 def _save_live_snapshot(args, entries, world_name, meta):
@@ -765,7 +780,7 @@ def _inspect_probe(args, mode, parameters=""):
             print(_json_text(args, summary))
         return None, _error(args, "could not read all loaded dimensions", 3, reason="incomplete_sample")
     inventory = summary.get("inventory")
-    if mode == "te" and isinstance(inventory, dict) and inventory.get("incomplete"):
+    if mode == "te" and inventory is not None and not valid_inventory_summary(inventory):
         if args.json:
             print(_json_text(args, summary))
         return None, _error(args, "could not read all inventory counts", 3, reason="invalid_fields")

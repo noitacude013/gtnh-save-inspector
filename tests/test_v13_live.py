@@ -171,6 +171,10 @@ class LiveContractTest(unittest.TestCase):
         self.assertEqual(rc, 3, err)
         self.assertTrue(json.loads(out)["inventory"]["incomplete"])
         self.assertEqual(json.loads(err)["reason"], "invalid_fields")
+        self.records = [{"mode": "te", "inventory": {"slots": 2, "slotsUsed": 1, "itemCount": 0}}]
+        rc, _, err = self.invoke("te", "--dim", 180, "--pos", "1,49,1", "--json", "--timeout", 1)
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(json.loads(err)["reason"], "invalid_fields")
 
     def test_sample_exhaustion_requires_an_explicit_assertion_to_fail(self):
         self.records = [sample(21, 4), sample(22, 5)]

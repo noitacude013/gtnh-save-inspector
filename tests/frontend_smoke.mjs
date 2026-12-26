@@ -659,6 +659,13 @@ try {
   changes[0].fields.counter = { before: digits, after: digits };
   changes[1].fields.extra = { before: [digits], after: [digits] };
   changes[2].fields.text = { before: digits, after: "1152921504606846977" };
+  Object.assign(changes[4].fields, {
+    chance: { before: 1e-17, after: 1, delta: null },
+    noDelta: { before: 1, after: 2, delta: null },
+    decimals: { before: { value: 0.1 }, after: { value: 0.3 } },
+    overflow: { before: -1e308, after: 1e308 },
+    exact: { before: 0.25, after: 0.75, delta: 0.5 },
+  });
   const integerPaths = changes.flatMap((_, index) => ["before", "after"].map((side) =>
     ["changes", index, "fields", "stored", side, "fluid.hydrogen"]));
   integerPaths.push(["changes", 0, "fields", "counter", "before"],
@@ -723,6 +730,14 @@ try {
   check("nested 64-bit deltas keep every digit",
     rowsIn("snap")[0].textContent.includes("stored.fluid.hydrogen 1152921504606846977 → 1152921504606846978 (+1)") &&
     !rowsIn("snap")[0].textContent.includes("unchanged"));
+  const readings = rowsIn("snap")[4].textContent;
+  check("an explicit null delta keeps the values without an estimate",
+    readings.includes("chance 1e-17 → 1") && !readings.includes("chance 1e-17 → 1 (") &&
+    readings.includes("noDelta 1 → 2") && !readings.includes("noDelta 1 → 2 ("));
+  check("fractional changes use only finite deltas supplied by the backend",
+    readings.includes("decimals.value 0.1 → 0.3") && !readings.includes("0.3 (") &&
+    readings.includes("overflow ") && !readings.includes("Infinity") &&
+    readings.includes("exact 0.25 → 0.75 (+0.5)"));
   check("numeric and textual readings with identical digits stay distinct",
     rowsIn("snap")[0].textContent.includes('counter ' + digits + ' → "' + digits + '"') &&
     rowsIn("snap")[1].textContent.includes('extra[0] "' + digits + '" → ' + digits));

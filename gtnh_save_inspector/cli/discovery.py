@@ -249,14 +249,19 @@ def describe_cli(args, parser):
                      "offline": "check --world and uncapped scan with --strict, --report or --out "
                                 "verify all chunks in the selected dimensions. Skipped chunks can "
                                 "invalidate both positive and zero counts",
-                     "point": "show and dump with --strict verify uniqueness across the selected dimensions",
+                     "point": "show and dump with --strict verify uniqueness across the selected dimensions. "
+                              "Incomplete coordinates can also prevent a unique match",
+                     "dimensions": "0 is the root, ./overworld is the literal child folder. "
+                                   "Request nested folders explicitly and use exact spelling for collisions",
                      "targets": "use --machine ID or --all for non-multiblocks. Keep the original "
                                 "filters when narrowing a snapshot",
                      "comparison": "use --max-changes 0 for no changes. A change in --machine membership "
                                    "sets selection_changed and cannot be ignored by field masks",
-                     "legacy": "recapture for preview_unverified, legacy_filter_unverified or "
-                               "legacy_inventory_unverified. Prefer numeric IDs for old live snapshots",
+                     "legacy": "recapture for preview_unverified, legacy_filter_unverified, "
+                               "legacy_inventory_unverified, legacy_dimensions_unverified, "
+                               "legacy_bytes_unverified or legacy_number_unverified",
                      "live": "runtime_class and runtime_full_class preserve JVM matching. "
+                             "An ID may cover only part of a class. Recapture the class or all machines. "
                              "Unreadable inventory counts set invalid_fields",
                      "single_value": "a non-repeatable value option can occur only once, including aliases"},
         "formats": {"json": "single document, probe watch emits one object for one frame or an array otherwise",
@@ -266,7 +271,14 @@ def describe_cli(args, parser):
                                      "document root, each JSONL row, watch frame or probe dump machine",
                     "field_paths": "fields.level selects level. Use fields.fields.level for the literal "
                                    "key fields.level. Literal keys win over nested paths and array masks",
-                    "numbers": "integral doubles in signed long range compare as exact integers. "
+                    "byte_paths": "byte arrays use a hex view. Paths start at each row's fields or "
+                                  "each check example's values. Group paths start with value. "
+                                  "Ordinary objects can also have a hex key",
+                    "preview_kinds": "identifies the type at each truncated path. Generated size hints "
+                                     "are unavailable as field values",
+                    "numbers": "omit underscores in numbers, coordinates and numeric options. "
+                               "Use complete exponents such as 1e+3. Quote numeric-looking text. "
+                               "Integral doubles in signed long range compare as exact integers. "
                                "Other doubles use their displayed decimal value. An unavailable delta is null",
                     "required_without_defaults": "at least one of the listed flags is required without saved defaults",
                     "variant_precedence": "first matching flag selects the JSON shape"},

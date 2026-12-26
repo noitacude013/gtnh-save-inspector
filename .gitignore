@@ -11,7 +11,7 @@ gtnh_save_inspector/live/agent/live-probe.jar
 gtnh_save_inspector/live/agent/live-probe-2.jar
 .venv/
 
-# stale live-probe artifacts held by a running game; only -18 is shipped
+# stale live-probe artifacts held by a running game; only -19 is shipped
 gtnh_save_inspector/live/agent/live-probe-3.jar
 gtnh_save_inspector/live/agent/live-probe-4.jar
 gtnh_save_inspector/live/agent/live-probe-8.jar
@@ -22,6 +22,7 @@ gtnh_save_inspector/live/agent/live-probe-14.jar
 gtnh_save_inspector/live/agent/live-probe-15.jar
 gtnh_save_inspector/live/agent/live-probe-16.jar
 gtnh_save_inspector/live/agent/live-probe-17.jar
+gtnh_save_inspector/live/agent/live-probe-18.jar
 agents/java/LiveProbeAgent3.java
 
 # frontend test dev dependencies

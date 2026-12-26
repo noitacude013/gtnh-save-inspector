@@ -10,6 +10,15 @@ from decimal import Decimal, localcontext
 INVALID_READING = object()
 
 
+def valid_inventory_summary(summary):
+    """A used slot represents at least one item in the GT counters."""
+    if not isinstance(summary, dict) or summary.get("incomplete"):
+        return False
+    slots, used, count = (summary.get(k) for k in ("slots", "slotsUsed", "itemCount"))
+    return (all(type(n) is int and n >= 0 for n in (slots, used, count))
+            and used <= slots and used <= count and bool(used) == bool(count))
+
+
 def large_integral_reading(value):
     """Java long counters serialized as doubles may have rounded decimal spellings."""
     return value.is_integer() and abs(value) >= (1 << 53) and -(1 << 63) <= value < (1 << 63)
