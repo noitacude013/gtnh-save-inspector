@@ -350,7 +350,7 @@ class GuiReviewTests(unittest.TestCase):
                 self.call("probe/connect", {
                     "pid": os.getpid(), "all": True, "dims": ["PERSONAL_DIM_180"],
                     "machine": "15410",
-                    "where": ["raw.mUpdate>0"], "until": ["raw.mUpdate>10"], "max": 1,
+                    "where": ["extra.mUpdate>0"], "until": ["extra.mUpdate>10"], "max": 1,
                 })
                 deadline = time.monotonic() + 5
                 state = self.call("probe/state")

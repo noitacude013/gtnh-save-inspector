@@ -51,6 +51,8 @@ def fake_attach(pid, args, java=None, acknowledge=True):
                 }
             ],
         }
+        if params.get("filter") == "#15410":
+            payload["machines"][0].update({"class": "MTEEyeOfHarmony", "mID": 15410})
     with open(out, "a", encoding="utf-8") as handle:
         payload["_session"] = Path(params["stop"]).name
         handle.write(json.dumps(payload) + "\n")

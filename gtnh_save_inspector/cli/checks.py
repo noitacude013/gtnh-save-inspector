@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import services
 from ..core.preview import preview_unknown
-from ..core.scope import covers_snapshot_query, missing_fields, selection_summary, unchecked_chunks
+from ..core.scope import covers_snapshot_query, missing_fields, selection_summary
 from ..core.snapshot import changed_paths, remaining_fields
 from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
 from ..field_catalog import unverified_fields
@@ -41,12 +41,14 @@ def _snapshot_selection(args, rules):
             entries = [entry for entry in entries if dimension_key(entry.get("dim")) in dims]
         else:
             captured = set(scope.get("dims") or ())
-            folders = captured | set(scope.get("dimension_aliases") or ())
+            inputs = scope.get("dimension_inputs", {})
+            folders = captured | set(scope.get("dimension_aliases") or ()) | set(inputs)
             ambiguous = ambiguous_dimensions(args.dim, folders)
             if ambiguous:
                 reasons.append("ambiguous_dims")
                 scope["ambiguous_dims"] = ambiguous
             selected = {resolve_dim(dim, folders) for dim in args.dim if dim not in ambiguous}
+            selected = {inputs.get(dim, dim) for dim in selected}
             if not selected.issubset(captured):
                 reasons.append("missing_dims")
             aliases = set(scope.get("dimension_aliases") or ())
@@ -60,13 +62,18 @@ def _snapshot_selection(args, rules):
         entries = [entry for entry in entries if _within(entry.get("pos"), bounds)]
     if args.mte:
         entries = [entry for entry in entries if services.matches_machine(
-            entry, args.mte, profile=scope.get("profile"))]
+            entry, args.mte, profile=scope.get("profile"), live=scope["kind"] == "live")]
     selector_seen = bool(args.mte and entries)
     if rules:
         selection = selection_summary(entries, (key for key, _, _ in rules), rules)
         scope["query_selection"] = selection
         missing = (missing_fields(selection) if entries else
                    unverified_fields(selection["available"], args.mte or scope.get("machine"), scope.get("profile")))
+        if not entries and missing:
+            # A filter can intentionally leave no rows. Preserve evidence
+            # that the saved scan actually observed a plugin-only field.
+            seen = scope.get("selection", {}).get("available", {})
+            missing = [name for name in missing if not seen.get(name)]
         if missing:
             scope["missing_fields"] = sorted(set(scope["missing_fields"]) | set(missing))
             reasons.append("missing_fields")
@@ -75,8 +82,6 @@ def _snapshot_selection(args, rules):
                                  spatial=bool(bounds or args.dim), found=bool(entries),
                                  selector_seen=selector_seen):
         reasons.append("target_not_covered")
-    if not entries and unchecked_chunks(scope):
-        reasons.append("unverified_chunks")
     if reasons:
         scope["reasons"] = list(dict.fromkeys(reasons))
         if scope.get("status") == "complete":

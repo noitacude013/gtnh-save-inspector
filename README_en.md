@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.1
+# GTNH Save Inspector v1.3.2
 
 Read machine state from **GT New Horizons** saves, ZIP backups or a running game. Supports Minecraft 1.7.10 with bundled GTNH 2.8.4 and 2.9.0 profiles. The inspector leaves game saves unchanged.
 
@@ -35,10 +35,11 @@ Browsing leaves saved defaults unchanged. Use **Settings** to save a default wor
 
 Under **Machines**, enter `overworld` in **Dims** and `progress>0` in **Filter**. Click **Scan**. The example has three multiblocks.
 
-- Select a row for details. **Raw NBT** reads the saved block entity.
+- Select a row for details. **Raw NBT** previews one chunk. Use `show --strict` to verify a unique position.
 - Search by name, numeric ID, field path or coordinates. Try `15410` or `stored.fluid.hydrogen`. Click **PROGRESS** or **TOTALRUN** to sort the results.
 - Check **Include machines/hatches/buses** to include single blocks and pipes.
 - Click **Capture snapshot** for a later comparison. **Copy scan command** gives you a PowerShell command to share with an AI.
+- If some chunks were skipped, turn off **Fast scan** and scan again before saving. Skipped chunks can affect positive counts too.
 
 ![Three machines with progress and shutdown details for the Eye of Harmony](docs/images/gui-scan-en.png)
 
@@ -90,10 +91,12 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - Select targets with `--where`. Test every target with `--expect`. Filtering on the expected value hides failing rows.
 - For a bounded area use `--box "1,49,1,3,64,3"`. Use `--pos="-5,67,101"` for negative coordinates.
 - Use `--count` or `--summary` for short replies. Start paging with `--offset 0 --limit 20` and follow `page.next_offset`. If `page.restart_offset` is present, discard the early result and restart at offset zero.
-- To assert absence, use `check --world` with `--machine ID` or `--all`. For `target_not_covered` or `unverified_chunks`, recapture with `scan --strict --out`.
+- To check counts, use `check --world` with `--machine ID` or `--all`. For `target_not_covered` or `unverified_chunks`, recapture the target with `scan --strict --out`.
 - Browsing can skip chunks. Offline assertions and scans with `--strict`, `--report` or `--out` disable the GT marker prefilter and check placement across the selected dimensions. Caps still apply.
-- Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. In JavaScript, use `--safe-integers` for large decimal strings. Snapshots retain full integers.
+- Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. Full scan JSON and diff results with `--safe-integers` use `integer_paths` to identify integers converted to decimal strings. Snapshots saved with `--out` retain full integers.
+- If `comparison.preview_unverified` is positive, zero changes cannot prove equality. Recapture both snapshots with the same current version.
 - Use distinct paths outside the game save for each run. A parse error may leave an earlier report in place. Read `status`, `reason`, `scope` or `comparison`, and `evidence`. Return the snapshot and report paths for human review.
+- Wait for the process to exit. For assertions, require both exit 0 and a `PASS` verdict. A pipe can fail after stdout has delivered the verdict.
 
 | Exit | Verdict | Action |
 |---|---|---|

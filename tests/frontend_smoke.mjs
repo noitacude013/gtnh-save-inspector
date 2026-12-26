@@ -4,6 +4,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 
@@ -168,6 +169,7 @@ window.fetch = async (input, options) => {
       machine: "MTEEyeOfHarmony",
       fields: { progress: 12345 },
       raw: { mID: 790 },
+      position_scope: "chunk",
     });
   }
   if (route === "/api/workspace/clean") return response({ removed: 0, kept: 0 });
@@ -552,16 +554,18 @@ try {
   fixtures.set("/api/jobs/job-1", () => ({
     ...doneJob, result: {
       entries: many, profile: "2.9.0",
-      scope: { status: "partial", reasons: ["missing_fields"], missing_fields: ["typo"] },
+      scope: { status: "partial", reasons: ["missing_fields", "unverified_chunks"], missing_fields: ["typo"] },
     },
   }));
   window.document.querySelector('[data-tab="browse"]').click();
   fire("browse-mte", "O'Brien");
-  fire("browse-where", 'progress>1,active=1,machine!="a,b"');
+  fire("browse-where", 'progress>1,active=1,machine!="a,b",extra.path=C:\\Game Dir\\');
   el("browse-all").checked = true;
   el("browse-scan").click();
   await wait(0);
   check("scope warning names missing scan fields", el("browse-scope").textContent.includes("typo"));
+  check("nonempty partial scan warns about skipped chunks",
+    el("browse-scope").classList.contains("warn") && el("browse-scope").textContent.includes("Rescan"));
   check("browse paginates all 616 records", rowsIn("browse").length === 50 &&
     el("browse-range").textContent.includes("/ 616"));
   check("quoted commas survive the scan parser",
@@ -573,6 +577,26 @@ try {
     lastCopy().includes("--where 'progress>1' --where 'active=1'") &&
     lastCopy().includes("--where 'machine!=''a,b'''") &&
     lastCopy().includes("--all --fast --jobs 1") && lastCopy().endsWith("--json --stats"));
+  check("PowerShell 5 preserves trailing backslashes on paths with spaces",
+    lastCopy().includes("PSVersion.Major -eq 5") && lastCopy().includes('"extra.path=C:\\Game Dir\\\\"') &&
+    lastCopy().includes("'extra.path=C:\\Game Dir\\'"));
+  if (process.platform === "win32") {
+    // Exercise native argument binding without running the inspector against
+    // any files. In 5.1 a single final backslash used to swallow --json.
+    const script = "& $env:GTNH_TEST_NODE -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- " +
+      lastCopy().slice("gtnh-inspect ".length);
+    const input = Buffer.from(script, "utf16le").toString("base64");
+    for (const shell of ["powershell.exe", "pwsh.exe"]) {
+      const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", input], {
+        env: { ...process.env, GTNH_TEST_NODE: process.execPath }, encoding: "utf8",
+        windowsHide: true, timeout: 15000,
+      });
+      if (run.error?.code === "ENOENT") continue;
+      const args = run.status === 0 ? JSON.parse(run.stdout) : [];
+      check(shell + " preserves the filter and all following arguments",
+        args.includes("extra.path=C:\\Game Dir\\") && args.slice(-4).join(" ") === "--profile 2.9.0 --json --stats");
+    }
+  }
   el("browse-last").click();
   check("last page reaches all records after 500", rowsIn("browse").length === 16);
   for (const value of ["15410", "stored.fluid.hydrogen"]) {
@@ -614,6 +638,14 @@ try {
   Object.assign(changes[2], replacement);
   changes[1].fields.mID = { before: 160, after: 161 };
   changes[2].fields.raw = { before: { mID: 160 }, after: { mID: 161 } };
+  const digits = "1152921504606846976";
+  changes[0].fields.counter = { before: digits, after: digits };
+  changes[1].fields.extra = { before: [digits], after: [digits] };
+  changes[2].fields.text = { before: digits, after: "1152921504606846977" };
+  const integerPaths = changes.flatMap((_, index) => ["before", "after"].map((side) =>
+    ["changes", index, "fields", "stored", side, "fluid.hydrogen"]));
+  integerPaths.push(["changes", 0, "fields", "counter", "before"],
+    ["changes", 1, "fields", "extra", "after", 0]);
   const comparison = {
     status: "partial", reasons: ["sample_limit", "source_mismatch"],
     unobserved: { a_only: 4, b_only: 5 }, compared: 614, unobserved_fields: 8,
@@ -624,9 +656,13 @@ try {
     { path: "/tmp/b.json", revision: "22", captured: "2026-01-02", entries: 615, managed: false },
   ];
   fixtures.set("/api/snapshots", () => ({ snapshots: snapshots.map((snapshot) => ({ ...snapshot })) }));
-  fixtures.set("/api/diff", () => ({ changes, comparison, revisions: { a: "11", b: "22" } }));
+  fixtures.set("/api/diff", () => ({
+    changes: JSON.parse(JSON.stringify(changes)), comparison, revisions: { a: "11", b: "22" },
+    integer_paths: integerPaths,
+  }));
   fixtures.set("/api/snapshots/entry", (url) => ({
     entry: { source: url.searchParams.get("path"), amount: "1152921504606846977" },
+    integer_paths: url.searchParams.get("path") === "/tmp/a.json" ? [["entry", "amount"]] : [],
   }));
   snapTab.click();
   await wait(0);
@@ -659,6 +695,12 @@ try {
   check("nested 64-bit deltas keep every digit",
     rowsIn("snap")[0].textContent.includes("stored.fluid.hydrogen 1152921504606846977 → 1152921504606846978 (+1)") &&
     !rowsIn("snap")[0].textContent.includes("unchanged"));
+  check("numeric and textual readings with identical digits stay distinct",
+    rowsIn("snap")[0].textContent.includes('counter ' + digits + ' → "' + digits + '"') &&
+    rowsIn("snap")[1].textContent.includes('extra[0] "' + digits + '" → ' + digits));
+  check("decimal string changes do not invent a numeric delta",
+    rowsIn("snap")[2].textContent.includes('text "' + digits + '" → "1152921504606846977"') &&
+    !rowsIn("snap")[2].textContent.includes('"1152921504606846977" (+1)'));
   check("machine replacements show the ID once even when mID was ignored",
     rowsIn("snap").slice(0, 3).every((row) => row.textContent.match(/mID 160 → 161/g)?.length === 1));
   check("legacy preview warning explains omitted values",
@@ -676,6 +718,9 @@ try {
     el("snap-before").textContent.includes("/tmp/a.json") && el("snap-after").textContent.includes("/tmp/b.json") &&
     requests.filter((r) => r.route === "/api/snapshots/entry").slice(-2)
       .map((r) => r.query.get("revision")).join(",") === "11,22");
+  check("history details distinguish an integer and a string",
+    !el("snap-before").textContent.includes('"1152921504606846977"') &&
+    el("snap-after").textContent.includes('"1152921504606846977"'));
   el("snap-copy-summary").click();
   check("diff summary retains scope and selected location",
     lastCopy().includes("ReviewMachine615") && lastCopy().includes("Sample limit"));
@@ -683,6 +728,7 @@ try {
   await wait(0);
   check("current NBT stays distinct from historical values",
     el("snap-current-result").textContent.includes("790") &&
+    el("snap-current-result").textContent.includes("Current chunk only") &&
     el("snap-before").textContent.includes("1152921504606846977") &&
     el("snap-current-world").textContent === worlds[2].path);
   const priorAttaches = requests.filter((r) => r.route.startsWith("/api/probe/")).length;

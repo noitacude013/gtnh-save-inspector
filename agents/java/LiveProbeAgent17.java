@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Live probe agent for gtnh-save-inspector (protocol version 17).
+ * Live probe agent for gtnh-save-inspector (protocol version 18).
  *
  * Attached to a running GTNH client/server JVM, it periodically writes one JSON line
  * describing every GregTech meta tile entity it can find:
@@ -31,6 +31,8 @@ import java.util.TreeSet;
  *  "dim":180,"x":..,"y":..,"z":..,"chunk":[cx,cz],"chunkModified":true,
  *  "fields":{...},"inventory":{...}}]}
  *
+ * Version 18 isolates tile reflection failures and enforces the sampling window
+ * in the agent even when the attach helper takes time to return.
  * Version 17 marks position conflicts even across filters and machine caps.
  * Version 16 reports incomplete dimensions, verifies cached chunk coordinates
  * and accumulates inventory totals in a long.
@@ -48,10 +50,10 @@ import java.util.TreeSet;
  *     multiblocks that keep their state in a delegate object are readable live
  *
  * Configuration args are a semicolon-separated list:
- * out=PATH;stop=PATH;session=ID;interval=1000;filter=A,B;samples=1;log=PATH;maxfields=400
+ * out=PATH;stop=PATH;session=ID;interval=1000;filter=A,B;samples=1;timeoutNanos=0;log=PATH;maxfields=400
  * mbonly=true;delegates=false;mode=machines|worlds|chunk|te;max=500
  */
-public class LiveProbeAgent16 {
+public class LiveProbeAgent17 {
 
     /** Parse the filter once per attach, even for multi-ID pipe families. */
     static final class MachineFilter {
@@ -112,6 +114,16 @@ public class LiveProbeAgent16 {
         volatile boolean closed = false;
         int samples = 0;
         long lastStatus = 0L;
+        long timeoutNanos;
+        long startedNanos;
+        boolean timedOut;
+
+        boolean expired() {
+            if (timeoutNanos > 0 && System.nanoTime() - startedNanos >= timeoutNanos) {
+                timedOut = true;
+            }
+            return timedOut;
+        }
 
         Session(long generation, PrintStream out, PrintStream log, String stopPath, String sessionTag,
                 String filter, String mode, int maxMachines, int maxFields,
@@ -186,6 +198,7 @@ public class LiveProbeAgent16 {
         int maxFields = 400;
         int samplesLeft = 1 << 30;
         long intervalMs = 1000L;
+        long timeoutNanos = 0L;
         Set<Integer> dimFilter = null;
         int targetX = 0;
         int targetY = 0;
@@ -218,6 +231,8 @@ public class LiveProbeAgent16 {
                         intervalMs = Math.max(100L, Long.parseLong(value));
                     } else if (key.equals("samples")) {
                         samplesLeft = Math.max(1, Integer.parseInt(value));
+                    } else if (key.equals("timeoutNanos")) {
+                        timeoutNanos = Math.max(0L, Long.parseLong(value));
                     } else if (key.equals("log")) {
                         logPath = value;
                     } else if (key.equals("mode")) {
@@ -286,14 +301,15 @@ public class LiveProbeAgent16 {
         // Changing current invalidates the previous sampler. Only its own
         // thread may close the streams, after notifying its reader of exit.
         Session session;
-        synchronized (LiveProbeAgent16.class) {
+        synchronized (LiveProbeAgent17.class) {
             generationCounter++;
             session = new Session(generationCounter, out, log, stopPath, sessionTag, filter, mode,
                     maxMachines, maxFields, dimFilter, targetX, targetY, targetZ,
                     intervalMs, samplesLeft, multiblocksOnly, expandDelegates);
+            session.timeoutNanos = timeoutNanos;
             current = session;
         }
-        logline(session, "live probe 16 attached (protocol=17, generation=" + session.generation
+        logline(session, "live probe 17 attached (protocol=18, generation=" + session.generation
                 + ", interval=" + intervalMs + "ms, filter=" + filter
                 + ", mbonly=" + multiblocksOnly + ")");
         retirePreviousAgent(session);
@@ -302,15 +318,19 @@ public class LiveProbeAgent16 {
             public void run() {
                 boolean completed = false;
                 try {
+                    // The attach helper can return long after sampling began.
+                    // Bound the actual producer even before Python can poll.
+                    session.startedNanos = System.nanoTime();
                     completed = loop(session);
                 } finally {
                     // A CLI attach can supersede a GUI watch (or vice versa)
                     // before its client has requested a stop. Leave a durable
                     // terminal record for that client as well.
                     writeLine(session, "{\"status\":\"" + (completed ? "done" : "stopped")
-                            + "\",\"time\":" + System.currentTimeMillis() + "}");
+                            + "\"" + (session.timedOut ? ",\"timedOut\":true" : "")
+                            + ",\"time\":" + System.currentTimeMillis() + "}");
                     closeQuietly(session);
-                    synchronized (LiveProbeAgent16.class) {
+                    synchronized (LiveProbeAgent17.class) {
                         if (current == session) current = null;
                     }
                     if (session.stopPath != null && session.stopPath.contains(".stop.")) {
@@ -344,8 +364,9 @@ public class LiveProbeAgent16 {
         if (inst == null) return;
         for (Class<?> prior : inst.getAllLoadedClasses()) {
             String name = prior.getName();
-            if (!"LiveProbeAgent14".equals(name) && !"LiveProbeAgent15".equals(name)) continue;
-            if (prior.getClassLoader() != LiveProbeAgent16.class.getClassLoader()) continue;
+            if (!"LiveProbeAgent14".equals(name) && !"LiveProbeAgent15".equals(name)
+                    && !"LiveProbeAgent16".equals(name)) continue;
+            if (prior.getClassLoader() != LiveProbeAgent17.class.getClassLoader()) continue;
             try {
                 Field currentField = prior.getDeclaredField("current");
                 if (!(name + "$Session").equals(currentField.getType().getName())) continue;
@@ -654,14 +675,14 @@ public class LiveProbeAgent16 {
     }
 
     static boolean loop(Session session) {
-        while (!stale(session)) {
+        while (!stale(session) && !session.expired()) {
             try {
                 if (stopRequested(session)) {
                     logline(session, "stop requested");
                     return false;
                 }
                 Object server = findServer();
-                if (stale(session)) return false;
+                if (stale(session) || session.expired()) return false;
                 if (server == null) {
                     long now = System.currentTimeMillis();
                     if (now - session.lastStatus > 5000L) {
@@ -686,7 +707,7 @@ public class LiveProbeAgent16 {
                 } else {
                     String line = sample(session, server);
                     if (line != null) {
-                        if (stale(session) || stopRequested(session)) return false;
+                        if (stale(session) || stopRequested(session) || session.expired()) return false;
                         writeLine(session, line);
                         session.samples++;
                         if (session.samples >= session.samplesLeft) {
@@ -699,8 +720,12 @@ public class LiveProbeAgent16 {
             }
             try {
                 long remaining = session.intervalMs;
-                while (remaining > 0 && !stale(session) && !stopRequested(session)) {
+                while (remaining > 0 && !stale(session) && !session.expired() && !stopRequested(session)) {
                     long wait = Math.min(100L, remaining);
+                    if (session.timeoutNanos > 0) {
+                        long left = session.timeoutNanos - (System.nanoTime() - session.startedNanos);
+                        wait = Math.min(wait, Math.max(1L, left / 1000000L));
+                    }
                     Thread.sleep(wait);
                     remaining -= wait;
                 }
@@ -741,32 +766,30 @@ public class LiveProbeAgent16 {
                 if (stale(session)) return null;
                 long now = System.nanoTime();
                 if (now - lastStopCheck >= 100000000L) {
-                    if (stopRequested(session)) return null;
+                    if (stopRequested(session) || session.expired()) return null;
                     lastStopCheck = now;
                 }
                 // Census positions independently of the output budget. A later
                 // filtered tile may conflict with a machine already serialized.
                 if (tileEntity == null) continue;
-                BlockPosition position = positionOf(tileEntity, dimension);
-                if (position != null) {
-                    BlockPosition first = seen.putIfAbsent(position, position);
-                    if (first != null) {
-                        first.duplicate = true;
-                        position = first;
-                    }
-                }
-                if (rows.size() >= session.maxMachines || !isGregTechTile(tileEntity)) continue;
-                Object mte = mteOf(tileEntity);
-                if (mte == null) {
-                    continue;
-                }
-                if (session.multiblocksOnly && !isMultiblockClass(mte)) {
-                    continue;
-                }
-                if (session.filter != null && !session.filter.matches(tileEntity, mte)) {
-                    continue;
-                }
                 try {
+                    PositionFields access = POSITION_FIELDS.get(tileEntity.getClass());
+                    BlockPosition position = positionOf(tileEntity, dimension, access.fields);
+                    if (position != null) {
+                        BlockPosition first = seen.putIfAbsent(position, position);
+                        if (first != null) {
+                            first.duplicate = true;
+                            position = first;
+                        }
+                    } else if (access.failure != null && failedDims.add(dimension)) {
+                        logline(session, "position unavailable in dimension " + dimension
+                                + " for " + tileEntity.getClass().getName() + ": " + access.failure);
+                    }
+                    if (rows.size() >= session.maxMachines || !isGregTechTile(tileEntity)) continue;
+                    Object mte = mteOf(tileEntity);
+                    if (mte == null) continue;
+                    if (session.multiblocksOnly && !isMultiblockClass(mte)) continue;
+                    if (session.filter != null && !session.filter.matches(tileEntity, mte)) continue;
                     String json = position == null ? null : machineJson(session, mte, tileEntity, world, position);
                     if (json != null) {
                         rows.add(json);
@@ -774,8 +797,9 @@ public class LiveProbeAgent16 {
                     } else {
                         failedDims.add(dimension);
                     }
-                } catch (Throwable error) {
-                    if (failedDims.add(dimension)) logline(session, "machine snapshot failed: " + error);
+                } catch (RuntimeException | LinkageError error) {
+                    if (failedDims.add(dimension)) logline(session, "tile snapshot failed in dimension "
+                            + dimension + " for " + tileEntity.getClass().getName() + ": " + error);
                 }
             }
         }
@@ -790,6 +814,8 @@ public class LiveProbeAgent16 {
             }
         }
         return "{\"time\":" + System.currentTimeMillis()
+            + (session.timeoutNanos > 0 ? ",\"elapsedMs\":"
+                + ((System.nanoTime() - session.startedNanos) / 1000000L) : "")
             + ",\"tick\":" + tick
             + ",\"failedDims\":" + failedDims
             + ",\"missingDims\":" + missingDims
@@ -1106,22 +1132,47 @@ public class LiveProbeAgent16 {
         }
     }
 
-    // Vanilla coordinates are public int fields inherited by all tiles.
-    // Avoid three reflective hierarchy searches per loaded tile per sample.
-    static final ClassValue<Field[]> POSITION_FIELDS = new ClassValue<Field[]>() {
-        protected Field[] computeValue(Class<?> type) {
-            for (String[] names : new String[][] {{"xCoord", "yCoord", "zCoord"},
-                                                  {"field_145851_c", "field_145848_d", "field_145849_e"}}) {
+    static final class PositionFields {
+        final Field[] fields;
+        final String failure;
+
+        PositionFields(Field[] fields, String failure) {
+            this.fields = fields;
+            this.failure = failure;
+        }
+    }
+
+    // getField may resolve every field type on a mod's subclass. If an
+    // optional dependency is missing, the vanilla parent may still provide
+    // all coordinates. Cache failures too, once per class rather than per tile.
+    static final ClassValue<PositionFields> POSITION_FIELDS = new ClassValue<PositionFields>() {
+        protected PositionFields computeValue(Class<?> type) {
+            String failure = null;
+            for (Class<?> owner = type; owner != null; owner = owner.getSuperclass()) {
                 try {
-                    return new Field[] {type.getField(names[0]), type.getField(names[1]), type.getField(names[2])};
-                } catch (NoSuchFieldException | SecurityException ignored) {}
+                    for (String[] names : new String[][] {{"xCoord", "yCoord", "zCoord"},
+                            {"field_145851_c", "field_145848_d", "field_145849_e"}}) {
+                        try {
+                            Field[] fields = {owner.getField(names[0]), owner.getField(names[1]),
+                                              owner.getField(names[2])};
+                            for (Field field : fields) {
+                                if (!Modifier.isPublic(field.getDeclaringClass().getModifiers())) {
+                                    field.setAccessible(true);
+                                }
+                            }
+                            return new PositionFields(fields, null);
+                        } catch (NoSuchFieldException ignored) {}
+                    }
+                    break; // getField already searched the entire hierarchy.
+                } catch (LinkageError | SecurityException error) {
+                    failure = error.toString();
+                }
             }
-            return new Field[0];
+            return new PositionFields(new Field[0], failure);
         }
     };
 
-    static BlockPosition positionOf(Object tileEntity, int dimension) {
-        Field[] fields = POSITION_FIELDS.get(tileEntity.getClass());
+    static BlockPosition positionOf(Object tileEntity, int dimension, Field[] fields) {
         if (fields.length == 3) {
             try {
                 return new BlockPosition(dimension, fields[0].getInt(tileEntity),

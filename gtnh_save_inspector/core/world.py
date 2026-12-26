@@ -14,7 +14,7 @@ from typing import Dict, Iterable, List, Optional, Tuple, Union
 from . import nbt
 from .region import RegionFile, level_of, tile_entities_of
 
-REGION_DIR_RE = re.compile(r"(?:(?P<dir>.+)/)?region/")
+REGION_DIR_RE = re.compile(r"(?:(?P<dir>.+)/)?region/", re.IGNORECASE | re.ASCII)
 REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca", re.IGNORECASE | re.ASCII)
 ChunkNeedle = Union[bytes, Tuple[bytes, ...]]
 
@@ -152,6 +152,10 @@ class WorldSource:
         """List (relpath, region_x, region_z) for a dimension."""
         raise NotImplementedError
 
+    def physical_dimension(self, dim: str) -> str:
+        """Return a stable label for the actual dimension directory."""
+        return dim
+
     def _dimension_belongs_here(self, dim: str) -> bool:
         """A child save owns its region files, including its own dimensions."""
         if dim == "overworld":
@@ -204,30 +208,59 @@ class DirectoryWorld(WorldSource):
                 found.append(os.path.relpath(full, self.path).replace(os.sep, "/"))
         return found
 
+    def _region_folder(self, dim):
+        if not self._dimension_belongs_here(dim):
+            return None
+        prefix = "" if dim == "overworld" else dim + "/"
+        folder = self._abs(prefix)
+        if not os.path.isdir(folder):
+            return None
+        # Keep the original spelling on case-sensitive filesystems.
+        with os.scandir(folder) as entries:
+            matches = [item.name for item in entries
+                       if item.name.casefold() == "region" and item.is_dir()]
+        if len(matches) > 1:
+            raise WorldError("multiple region directories for %s" % dim)
+        return prefix + matches[0] if matches else None
+
+    @cached_property
+    def _folders(self):
+        folders, physical = {}, {}
+        for dim in ["overworld"] + sorted(name for name in os.listdir(self.path) if name != "overworld"):
+            path = self._region_folder(dim)
+            if not path:
+                continue
+            identity = os.path.realpath(self._abs(path))
+            if identity not in physical:
+                physical[identity] = dim
+                folders[dim] = path
+        return folders, physical
+
+    def physical_dimension(self, dim):
+        folders, physical = self._folders
+        if dim in folders:
+            return dim
+        path = self._region_folder(dim)
+        if path is None:
+            return dim
+        # On NTFS the long, short and differently cased spellings can all
+        # open the same region directory. Never let it vote or count twice.
+        return physical.setdefault(os.path.realpath(self._abs(path)), dim)
+
     def dims(self) -> Dict[str, str]:
-        result = {}
-        if os.path.isdir(os.path.join(self.path, "region")):
-            result["overworld"] = ""
-        for name in sorted(os.listdir(self.path)):
-            sub = os.path.join(self.path, name)
-            if (name != "overworld" and os.path.isdir(os.path.join(sub, "region"))
-                    and self._dimension_belongs_here(name)):
-                result[name] = name
-        return result
+        return {dim: "" if dim == "overworld" else dim for dim in self._folders[0]}
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
-        if not self._dimension_belongs_here(dim):
+        path = self._folders[0].get(dim) or self._region_folder(dim)
+        if not path:
             return []
-        prefix = "" if dim == "overworld" else dim + "/"
-        region_dir = os.path.join(self.path, prefix, "region")
-        if not os.path.isdir(region_dir):
-            return []
+        region_dir = self._abs(path)
         found = []
         for filename in sorted(os.listdir(region_dir)):
             match = REGION_FILE_RE.fullmatch(filename)
             if match:
                 found.append(
-                    (prefix + "region/" + filename, int(match.group(1)), int(match.group(2)))
+                    (path + "/" + filename, int(match.group(1)), int(match.group(2)))
                 )
         return found
 
@@ -286,12 +319,15 @@ class ZipWorld(WorldSource):
     def _regions(self) -> Dict[str, List[Tuple[str, int, int]]]:
         # Archive member order must not change the version vote or --limit.
         # Index once and visit each dimension in the same order as a directory.
-        groups = {}
+        groups, spellings = {}, {}
         for rest in self.entries():
             folder = REGION_DIR_RE.match(rest)
             if not folder or folder["dir"] == "overworld":
                 continue
-            regions = groups.setdefault(folder["dir"] or "overworld", [])
+            dim = folder["dir"] or "overworld"
+            if spellings.setdefault(dim, folder[0]) != folder[0]:
+                raise WorldError("multiple region directories for %s" % dim)
+            regions = groups.setdefault(dim, [])
             match = REGION_FILE_RE.fullmatch(rest, folder.end())
             if match:
                 regions.append((rest, int(match[1]), int(match[2])))
@@ -308,6 +344,7 @@ class ZipWorld(WorldSource):
 
 def open_world(path: str) -> WorldSource:
     """Open a save directory or a GTNH backup zip."""
+    path = os.path.expanduser(path)
     if os.path.isdir(path):
         return DirectoryWorld(path)
     if os.path.isfile(path) and path.lower().endswith(".zip"):
@@ -317,6 +354,7 @@ def open_world(path: str) -> WorldSource:
 
 def discover_worlds(path: str) -> List[WorldSource]:
     """Discover save directories below *path* (a save, a saves folder, or an instance)."""
+    path = os.path.expanduser(path)
     if os.path.isdir(path):
         if os.path.isfile(os.path.join(path, "level.dat")):
             return [DirectoryWorld(path)]
@@ -356,9 +394,21 @@ def _regions_by_position(world, dim):
         yield path, rx, rz
 
 
-def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int]):
-    """Strict point queries must notice duplicate records in the same chunk."""
+def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int], *,
+                          verify=None, check_header=False, observe_vote=None):
+    """A strict lookup checks every slot that could contain a misplaced record.
+
+    Browsing only opens the addressed chunk. Passing a ScanStats collector
+    requests complete coverage and lets callers distinguish damage from absence.
+    """
     if not world._dimension_belongs_here(dim):
+        return
+    if verify is not None:
+        for (_, _, _, te), eligible in iter_scan_rows(world, [dim], stats=verify):
+            if eligible and observe_vote is not None:
+                observe_vote(te)
+            if _block_position(te) == pos:
+                yield te
         return
     x, y, z = pos
     chunk_x, chunk_z = x >> 4, z >> 4
@@ -371,8 +421,12 @@ def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int
     chunk = region.read_chunk_nbt(chunk_x, chunk_z)
     if chunk is None:
         return
+    if check_header:
+        level = level_of(chunk)
+        if (level.get("xPos"), level.get("zPos")) != (chunk_x, chunk_z):
+            raise WorldError("chunk header does not match physical slot in %s" % dim)
     for te in tile_entities_of(chunk):
-        if (te.get("x"), te.get("y"), te.get("z")) == pos:
+        if _block_position(te) == pos:
             yield te
 
 
@@ -409,6 +463,9 @@ def _block_position(te):
         x, y, z = te.get("x"), te.get("y"), te.get("z")
         if type(x) is type(y) is type(z) is int:
             return x, y, z
+        # Use the same coordinate equality as offline and snapshot indexes.
+        if all(type(v) is int or type(v) is float and v.is_integer() for v in (x, y, z)):
+            return int(x), int(y), int(z)
     return None
 
 
@@ -474,14 +531,12 @@ def _iter_region(
                 if stats is not None:
                     stats.add(parse_errors=1)
                 continue
+            pos = _block_position(te)
             if stats is not None:
                 stats.add(tile_entities=1)
-                if region_pos is not None and any(
-                    type(te.get(axis)) is int and te[axis] >> 4 != index
-                    for axis, index in zip(("x", "z"), expected)
-                ):
+                if (region_pos is not None and pos is not None
+                        and (pos[0] >> 4, pos[2] >> 4) != expected):
                     stats.add(parse_errors=1)
-            pos = _block_position(te)
             unique = (aligned and pos is not None and (pos[0] >> 4, pos[2] >> 4) == expected
                       and (counts is None or counts[pos] == 1))
             yield (dim, chunk_x, chunk_z, te), unique

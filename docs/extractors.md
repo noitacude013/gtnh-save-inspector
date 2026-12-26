@@ -167,14 +167,17 @@ The merged catalog exposes `ids_by_pack`. A numeric lookup, a schema query or
 `--group-by pack` uses each version's registrations. Exact class spelling matters
 when two labels differ only in case. Category keywords compare the stored category.
 
-Long values use bounded previews. New snapshots put a fingerprint of the hidden
-part in `preview_hashes`. A change to that part appears as `.__omitted__` in a diff.
-For older snapshots check `comparison.preview_unverified` before relying on a
-zero-change result. Use `dump` with an appropriate `--max-items` to inspect raw values.
+Long values use bounded previews. `preview_hashes` identifies omitted content.
+From 1.3.2, `preview_count` records how many fingerprints to expect. A change
+to hidden data appears as `.__omitted__` in a diff. Missing or incompatible
+fingerprints increase `comparison.preview_unverified` and block a strict pass.
+Recapture both sides with the same version when older data cannot be verified.
+Use `dump` with an appropriate `--max-items` to inspect raw values.
 
 From 1.3.1, compound keys are ordered before taking a preview. Lists retain
 their original order. Literal `%`, `.`, `[`, `]` and `,` in a key become `%25`,
 `%2E`, `%5B`, `%5D` and `%2C` in its fingerprint path. Thus `box%2Esub`
 is distinct from `box.sub`. Field selectors still prefer the actual literal
-key. Ignoring a parent includes its list descendants. A 1.3 fingerprint
+key. If a hidden literal key could shadow a nested field, the selector
+returns an unknown value. Ignoring a parent includes its list descendants. A 1.3 fingerprint
 shared by two visible preview paths is ambiguous and cannot prove equality.

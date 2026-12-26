@@ -137,6 +137,8 @@ class WatchResult:
         if not args.require_match:
             if "incomplete_sample" in self.reasons:
                 return "INCONCLUSIVE", "incomplete_sample"
+            if "identity_conflict" in self.reasons:
+                return "INCONCLUSIVE", "identity_conflict"
             if end == "process_exit" or not self.samples or self.samples < args.samples:
                 return "FAIL", end
             return "PASS", end
@@ -147,7 +149,7 @@ class WatchResult:
         if self.all_unloaded and not self.with_targets and self.reasons == {"missing_dims"}:
             return "INCONCLUSIVE", "no_target"
         if self.reasons:
-            for reason in ("incomplete_sample", "missing_dims", "duplicate_positions",
+            for reason in ("incomplete_sample", "identity_conflict", "missing_dims", "duplicate_positions",
                            "invalid_positions", "sample_limit", "missing_fields"):
                 if reason in self.reasons:
                     return "INCONCLUSIVE", reason
@@ -170,6 +172,8 @@ class WatchResult:
                     self.samples, args.samples)
             elif reason == "incomplete_sample":
                 message = "probe did not read the entire sample"
+            elif reason == "identity_conflict":
+                message = "conflicting live machine IDs; check the selected --profile"
             elif reason in ("stopped_or_superseded", "agent_done", "interrupted"):
                 message = "probe ended early after %d sample(s): %s" % (self.samples, reason)
             elif status == "FAIL":

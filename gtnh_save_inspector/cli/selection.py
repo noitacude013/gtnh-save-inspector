@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from .. import services
-from ..filters import field_path, parse_filters, resolve_field
+from ..filters import parse_filters, payload_path, resolve_field
 from .protocol import _json_text
 
 
@@ -55,7 +55,7 @@ def _select_fields(entry, names):
     selected = {}
     # Literal keys such as "shutDownReason.key" take precedence over a
     # traversal. Build new intermediate dictionaries, never edit saved rows.
-    paths = {field_path(fields, name) for name in names}
+    paths = {payload_path(entry, name) for name in names}
     paths.discard(None)
     for path in sorted(paths):
         source, target = fields, selected

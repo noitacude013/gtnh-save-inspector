@@ -127,7 +127,10 @@ class CaptureScopeTest(unittest.TestCase):
                 jobs=jobs, fast=True, with_stats=True, progress=lambda ratio, *_: progress.append(ratio),
             )
             self.assertEqual(result["profile_source"], "detected")
-            self.assertEqual(result["scope"]["status"], "complete")
+            # The three visited chunks are readable, but a fast spatial
+            # preview cannot certify records in the unvisited regions.
+            self.assertEqual(result["scope"]["status"], "partial")
+            self.assertEqual(result["scope"]["reasons"], ["unverified_chunks"])
             self.assertEqual(result["stats"]["regions"], 3)
             self.assertEqual(result["stats"]["chunks"], 3)
             self.assertEqual(result["stats"]["parse_errors"], 0)

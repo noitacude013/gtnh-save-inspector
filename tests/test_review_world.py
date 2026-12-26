@@ -192,14 +192,17 @@ class WorldReviewTest(CommandTest):
     def test_older_previews_produce_explicit_warning_without_false_content_change(self):
         a = self.capture_preview("a.json", 100)
         legacy = services.load_snapshot(str(a))
+        legacy["tool_version"] = "1.2"
         legacy["entries"][0].pop("preview_hashes")
+        legacy["entries"][0].pop("preview_count")
         b = self.root / "legacy.json"
         b.write_text(json.dumps(legacy), encoding="utf8")
         report = self.result("diff", "--a", a, "--b", b, "--strict", rc=3)
         self.assertEqual(report["comparison"]["preview_unverified"], 3)
         self.assertEqual(report["changes"], [])
-        report = self.result("diff", "--a", b, "--b", b, "--strict")
+        report = self.result("diff", "--a", b, "--b", b, "--strict", rc=3)
         self.assertTrue(report["comparison"]["preview_warning"])
+        self.assertEqual(self.result("diff", "--a", b, "--b", b)["status"], "PARTIAL")
 
     def test_fingerprints_are_order_independent_for_compounds_and_type_aware(self):
         self.assertEqual(fingerprint({"k": 1, "x": b"z"}), fingerprint({"x": b"z", "k": 1}))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 
 from .. import services
 from ..core.scope import missing_fields, selection_summary
@@ -115,6 +116,41 @@ def cmd_scan(args):
         status = "INCONCLUSIVE" if args.strict or args.report else "PARTIAL"
     evidence = {key: absolute(value) for key, value in (
         ("snapshot", args.out), ("csv", args.csv)) if value}
+    data = {
+        "status": status, "reason": reason, "exit_code": QUERY_CODES[status],
+        "count": len(entries), "page": page, "evidence": dict(evidence), **grouped,
+        "option_sources": args.option_sources,
+        "profile": result["profile"], "profile_source": result["profile_source"],
+        "profile_votes": result["profile_votes"], "ambiguous": result["ambiguous"],
+    }
+    if args.report:
+        data["evidence"]["report"] = absolute(args.report)
+    if result["stats"] is not None:
+        data["stats"] = result["stats"]
+    # Validate the response before publishing a successful verdict. A report
+    # includes only a summary and can otherwise encode when a full row cannot.
+    if args.json and summarize(args):
+        if args.count:
+            data = {key: data[key] for key in ("count", "status", "reason", "exit_code", "page", "evidence")}
+            data.update(complete=not reasons, reasons=reasons)
+            if args.stats:
+                data["stats"] = result["stats"]
+        else:
+            data.update(source=snapshot.source, scope=display)
+    else:
+        if names:
+            rows = [_select_fields(row, names) for row in rows]
+        if args.json or args.jsonl:
+            view = replace(snapshot, entries=rows, meta=dict(snapshot.meta, scope=display))
+            payload = view.to_dict(compact=args.compact)
+            if args.jsonl:
+                rows = payload["entries"]
+                if args.report:
+                    for row in rows:
+                        _json_text(args, row)  # Keep JSONL memory bounded.
+            else:
+                data = dict(payload, **data)
+    encoded = _json_text(args, data) if args.json else None
     with scan_destinations(args) as paths:
         if args.csv:
             services.export_csv(entries, paths["csv"])
@@ -127,7 +163,6 @@ def cmd_scan(args):
                     "count": len(entries), "missing_fields": display["missing_fields"], **grouped},
                 "evidence": evidence,
             }, destination=paths["report"])
-            evidence["report"] = absolute(args.report)
     if isinstance(snapshot.meta.get("user"), dict):
         message = ("conflicting --meta keys saved under snapshot.meta.user: %s"
                    % ", ".join(sorted(snapshot.meta["user"])))
@@ -135,42 +170,14 @@ def cmd_scan(args):
             print(json.dumps({"warning": message}, ensure_ascii=False), file=sys.stderr)
         else:
             print("warning: " + message, file=sys.stderr)
-    data = {
-        "status": status, "reason": reason, "exit_code": QUERY_CODES[status],
-        "count": len(entries), "page": page, "evidence": evidence, **grouped,
-        "option_sources": args.option_sources,
-        "profile": result["profile"], "profile_source": result["profile_source"],
-        "profile_votes": result["profile_votes"], "ambiguous": result["ambiguous"],
-    }
-    if result["stats"] is not None:
-        data["stats"] = result["stats"]
-    if args.json and summarize(args):
-        if args.count:
-            data = {key: data[key] for key in ("count", "status", "reason", "exit_code", "page", "evidence")}
-            data.update(complete=not reasons, reasons=reasons)
-            if args.stats:
-                data["stats"] = result["stats"]
-        else:
-            data.update(source=snapshot.source, scope=display)
-        print(_json_text(args, data))
+    if args.json:
+        print(encoded)
+    elif args.jsonl:
+        print_rows(args, rows)
+        if reasons:
+            print(_json_text(args, {"status": status, "reason": reason, "scope": display}), file=sys.stderr)
     else:
-        if names:
-            rows = [_select_fields(row, names) for row in rows]
-        if args.json or args.jsonl:
-            # Replace the header and rows only on the output snapshot. The
-            # independently saved evidence retains unprojected fields.
-            snapshot.entries = rows
-            snapshot.meta = dict(snapshot.meta, scope=display)
-            payload = snapshot.to_dict(compact=args.compact)
-            if args.jsonl:
-                print_rows(args, payload["entries"])
-                if reasons:
-                    print(_json_text(args, {"status": status, "reason": reason, "scope": display}),
-                          file=sys.stderr)
-            else:
-                print(_json_text(args, dict(payload, **data)))
-        else:
-            _print_scan(args, result, data, rows)
+        _print_scan(args, result, data, rows)
     return QUERY_CODES[status]
 
 
@@ -207,7 +214,9 @@ def _print_diff(args, result, data, rows):
             for name, values in change.get("fields", {}).items():
                 delta = values.get("delta")
                 suffix = "  (%+d)" % delta if isinstance(delta, int) else ""
-                print("  %-14s : %s -> %s%s" % (name, values["before"], values["after"], suffix))
+                before, after = (json.dumps(values[key], ensure_ascii=False, default=str)
+                                 for key in ("before", "after"))
+                print("  %-14s : %s -> %s%s" % (name, before, after, suffix))
         if data["next_offset"] is not None:
             print("... continue with --offset %d" % data["next_offset"])
     if args.strict or args.report or args.max_changes is not None or args.allow_field:

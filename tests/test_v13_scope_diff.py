@@ -61,6 +61,8 @@ class ComparisonScopeTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 b = copy.deepcopy(self.b)
                 scope(b)[key] = value
+                if key == "kind":
+                    scope(b).pop("selector_exceptions", None)  # Offline-only capture metadata.
                 result = diff(self.a, b)
                 self.assertEqual(result["changes"], [])
                 self.assertEqual(result["comparison"]["status"], "partial")

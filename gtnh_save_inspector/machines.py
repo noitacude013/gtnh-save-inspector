@@ -37,6 +37,7 @@ the machine category being reported.
 from __future__ import annotations
 
 import json
+import math
 import os
 import zipfile
 import zlib
@@ -1039,6 +1040,10 @@ def normalize_value(spec: FieldSpec, value):
         return None
     if spec.kind == "bool":
         if isinstance(value, bool):
+            return value
+        if isinstance(value, float) and not math.isfinite(value):
+            # Keep the invalid reading until normalize_measurements records
+            # both the underlying field and any public aliases.
             return value
         if isinstance(value, (int, float)):
             return bool(value)

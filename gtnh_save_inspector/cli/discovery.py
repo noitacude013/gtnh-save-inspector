@@ -246,13 +246,20 @@ def describe_cli(args, parser):
         "verdict_codes": EXIT_CODES, "encoding": "UTF-8",
         "coverage": {"queries": "scan and diff may return PARTIAL with exit 0",
                      "strict": "use --strict, --report, or an assertion to require complete coverage",
-                     "offline": "check --world and scan with --strict, --report or --out inspect all "
-                                "chunks in the selected dimensions before asserting absence",
-                     "targets": "use --machine ID or --all for non-multiblocks. An unverified zero "
-                                "match requires a new capture",
+                     "offline": "check --world and uncapped scan with --strict, --report or --out "
+                                "verify all chunks in the selected dimensions. Skipped chunks can "
+                                "invalidate both positive and zero counts",
+                     "point": "show and dump with --strict verify uniqueness across the selected dimensions",
+                     "targets": "use --machine ID or --all for non-multiblocks. Keep the original "
+                                "filters when narrowing a snapshot",
+                     "comparison": "recapture both sides if preview_unverified prevents a strict verdict",
                      "single_value": "a non-repeatable value option can occur only once, including aliases"},
         "formats": {"json": "single document, probe watch emits one object for one frame or an array otherwise",
                     "jsonl": "one record per line", "errors": "stderr JSON with error and code",
+                    "integer_paths": "full scan JSON and diff with --safe-integers mark converted values "
+                                     "relative to the document or each diff JSONL row",
+                    "field_paths": "literal keys take precedence. Use fields.extractor and "
+                                   "fields.source_identity for plugin fields with those names",
                     "required_without_defaults": "at least one of the listed flags is required without saved defaults",
                     "variant_precedence": "first matching flag selects the JSON shape"},
         "operators": list(OPERATORS), "global_options": root["options"],

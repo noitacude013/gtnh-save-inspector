@@ -4,7 +4,7 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-**v1.3.1** uses Agent 16 and protocol 17. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+**v1.3.2** uses Agent 17 and protocol 18. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
 
 ## Sampling budget and what gets sampled
 
@@ -18,10 +18,18 @@ The six category names work with `probe dump` and `probe watch`. For example,
 `--machine "hatch,15410"` accepts hatches or the specified ID. Use `--all`,
 `--machine all` or `--machine "*"` to select every category.
 
-Agent 16 checks positions before filtering and capping emitted rows. It marks
-conflicting positions with `duplicatePosition`. A saved entry carries
-`duplicate_position`. Such rows cannot prove a hit. Older agents cannot report
-conflicts already hidden by their filters.
+Agent 17 checks positions before filtering and capping emitted rows. It marks
+conflicts with `duplicatePosition`. A saved entry carries `duplicate_position`.
+These positions cannot prove a hit or a change. If a tile references an
+unavailable optional class, the agent tries its inherited coordinates. If
+those cannot be read, it logs the failure, marks the dimension incomplete
+and continues with the other tiles.
+
+If the tile ID, reflected ID or registered ID list disagree, the command
+reports `identity_conflict`. Check the selected `--profile` and the raw sample.
+The conflicting row cannot trigger a watch. A dump or a watch with no valid
+witness returns 3 for this conflict. A valid witness can still prove a hit
+elsewhere in a partial sample.
 
 Each attach creates its own session inside the agent. Attaching again (a reconnect, or `probe te` /
 `probe chunk` while a watch is running) invalidates the previous session, so a slow old sampler can
@@ -129,11 +137,19 @@ separate file paths. `--jsonl` includes frames with zero changes.
 
 Without `--require-match`, `--until` controls when to stop. A timeout or external stop
 with no frames or fewer than requested returns 1. An observed data gap can return 3.
-`--timeout 0` disables the time limit. With a deadline, the reader freezes the
-byte range available at expiry and requests a stop even during a slow save.
+`--timeout 0` disables the watch time limit. The watch window starts when
+the JVM sampler thread begins. It uses a monotonic clock, so a slow attach
+helper cannot extend the window. With a deadline, the reader also freezes
+the byte range available at expiry and requests a stop even during a slow save.
 Complete frames written inside the window can still be processed afterwards.
 Finishing a file write may delay command exit without extending the window.
 An explicit stop and a newer session can both produce `stopped_or_superseded`.
+
+Protocol 18 accepts an optional `timeoutNanos` budget. Bounded machine
+samples include `elapsedMs` in the raw stream and `scope.elapsed_ms` in the
+CLI. On expiry the agent sends `{"status":"stopped","timedOut":true}`.
+For older agents, the reader can only compare the timestamps of received
+records and enforce its own deadline.
 
 The probe sees loaded chunks only. Use an offline scan to verify absence.
 The agent reports unloaded requested dimensions in `missingDims` and failed
@@ -167,7 +183,7 @@ schema extractor, so a live sample and a save scan produce identical field names
 
 ## How it works
 
-1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-16.jar`) and attach helper
+1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-17.jar`) and attach helper
    (`live/agent/attach/AttachMain.class`).
 2. It runs `java --add-modules jdk.attach -cp <attach dir> AttachMain <pid> <agent.jar> <args>`.
    Long or non-ASCII options travel in a temporary UTF-8 file. The `file64=`
@@ -198,7 +214,7 @@ inherit a previous `--machine`/`--samples` filter.
 Agent arguments are a semicolon-separated list:
 
 ```text
-out=<jsonl path>;stop=<stop flag path>;interval=<ms>;filter=<class>[,<class>...];samples=<n>;log=<path>;maxfields=<n>
+out=<jsonl path>;stop=<stop flag path>;interval=<ms>;timeoutNanos=<ns>;filter=<class>[,<class>...];samples=<n>;log=<path>;maxfields=<n>
 ```
 
 ## Safety
@@ -226,7 +242,7 @@ out=<jsonl path>;stop=<stop flag path>;interval=<ms>;filter=<class>[,<class>...]
 
 ## Agent class versioning
 
-The agent class and jar are versioned (`LiveProbeAgent16` / `live-probe-16.jar`). A running
+The agent class and jar are versioned (`LiveProbeAgent17` / `live-probe-17.jar`). A running
 game keeps the first class it loaded, so bumping the version is what lets a fixed agent load
 without restarting Minecraft. Bump both names in `agents/java/`, `agents/build.ps1`,
 `agents/build.sh` and `gtnh_save_inspector/live/attach.py` when changing the agent.

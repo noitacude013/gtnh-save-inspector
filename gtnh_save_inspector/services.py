@@ -45,7 +45,7 @@ from .extractors import find_extractor
 from .extractors.plugins import plugin_signature
 from .filters import normalize_measurements, parse_filters, resolve_field
 from .machines import (
-    get_active_profile, gt_identity, infer_scan_profile,
+    finish_profile_detection, get_active_profile, gt_identity, infer_scan_profile, prepare_scan_profile,
     registry as machine_registry,
     resolve_machine,
     scan_report,
@@ -109,6 +109,9 @@ def validate_snapshot(payload, label="snapshot") -> dict:
                 not isinstance(name, str) or not name or not isinstance(value, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", value) for name, value in previews.items()):
             raise ValueError("%s entry %d invalid preview hashes" % (label, index))
+        if "preview_count" in entry and (type(entry["preview_count"]) is not int
+                                         or entry["preview_count"] < 0):
+            raise ValueError("%s entry %d invalid preview count" % (label, index))
         gaps = entry.get("invalid_fields", [])
         if not isinstance(gaps, list) or any(not isinstance(name, str) or not name for name in gaps):
             raise ValueError("%s entry %d invalid field metadata" % (label, index))
@@ -116,6 +119,8 @@ def validate_snapshot(payload, label="snapshot") -> dict:
             raise ValueError("%s entry %d dim is not a string" % (label, index))
         if "machine" in entry and not isinstance(entry["machine"], str):
             raise ValueError("%s entry %d machine is not a string" % (label, index))
+        if "duplicate_position" in entry and type(entry["duplicate_position"]) is not bool:
+            raise ValueError("%s entry %d has invalid duplicate_position" % (label, index))
         for key in ("machine_alias", "extractor"):
             if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
                 raise ValueError("%s entry %d has invalid %s" % (label, index, key))
@@ -139,16 +144,29 @@ def validate_snapshot(payload, label="snapshot") -> dict:
     return payload
 
 
-def dims_of(world: WorldSource, requested: Optional[Iterable[str]]) -> List[str]:
+def _dimension_selection(world: WorldSource, requested: Optional[Iterable[str]]):
     folders = list(world.dims().keys())
     requested = _as_list(requested)
     if requested:
-        return list(dict.fromkeys(resolve_dim(name, folders) for name in requested))
+        selected, aliases = {}, {}
+        for name in requested:
+            logical = resolve_dim(name, folders)
+            physical = world.physical_dimension(logical)
+            selected[physical] = None
+            # An NTFS short name cannot be resolved after moving a snapshot.
+            # Store just the observed mapping, never consult the source on replay.
+            if physical != logical and dimension_key(logical)[0] == "label":
+                aliases[logical] = physical
+        return list(selected), aliases
     ordered = []
     if "overworld" in folders:
         ordered.append("overworld")
     ordered.extend(name for name in folders if name != "overworld")
-    return ordered
+    return ordered, {}
+
+
+def dims_of(world: WorldSource, requested: Optional[Iterable[str]]) -> List[str]:
+    return _dimension_selection(world, requested)[0]
 
 
 def world_summary(world: WorldSource) -> dict:
@@ -231,7 +249,7 @@ def scan(
     requested_dims = _as_list(dims)
     folders = list(world.dims())
     ambiguous_dims = ambiguous_dimensions(requested_dims, folders)
-    selected = dims_of(world, requested_dims)
+    selected, dimension_inputs = _dimension_selection(world, requested_dims)
     # A numeric alias with multiple physical folders cannot choose one by
     # iteration order. Return the matching evidence and explicitly flag it.
     for name in ambiguous_dims:
@@ -319,6 +337,7 @@ def scan(
         plugins=plugins, fast_requested=bool(fast),
         position_pruned=report.get("position_pruned", False),
         identity_observed=report["identity_observed"],
+        selector_exceptions=report["selector_exceptions"],
         ambiguous_dims=ambiguous_dims, unverified_world=not has_header,
         all_dimensions=not requested_dims,
         world_fingerprint=source_id,
@@ -327,6 +346,8 @@ def scan(
         ambiguous=report.get("ambiguous") or 0, ambiguous_ids=report["ambiguous_ids"],
         level_name=summary["level_name"], duplicates=report["duplicates"], invalid=report["invalid"],
     )
+    if dimension_inputs:
+        scope["dimension_inputs"] = dimension_inputs
     return {
         "world": summary,
         "dims": selected,
@@ -341,53 +362,85 @@ def scan(
 
 
 def entry_detail(world_path: str, dim: str, pos, *, scan_dims=None, infer_profile=True,
-                 strict=False) -> Optional[dict]:
+                 strict=False, local_preview=False) -> Optional[dict]:
     world = open_world(world_path)
     if ambiguous_dimensions([dim], world.dims()):
         raise ValueError("ambiguous dimension %s, specify an exact folder" % dim)
-    dim = resolve_dim(dim, list(world.dims().keys()))
+    dim = world.physical_dimension(resolve_dim(dim, world.dims()))
     point = tuple(int(value) for value in pos)
     if strict:
-        matches = iter_tile_entities_at(world, dim, point)
+        stats = None if local_preview else ScanStats()
+        matches = iter_tile_entities_at(world, dim, point, verify=stats, check_header=True)
         te = next(matches, None)
         if te is not None and next(matches, None) is not None:
             raise ValueError("duplicate position %s in %s" % (list(point), dim))
+        if stats and stats.parse_errors:
+            raise WorldError("could not verify position in %s: invalid or misplaced chunks" % dim)
     else:
         te = read_tile_entity(world, dim, point)
     if te is None:
         return None
     entry = describe_tile_entity(world, dim, point, te, scan_dims=scan_dims, infer_profile=infer_profile)
     entry["raw"] = _squash(te)
+    if local_preview:
+        entry["position_scope"] = "chunk"
     return entry
 
 
+def verify_position(world, dims, pos, *, raw):
+    """Use one pass for uniqueness, physical placement and profile votes."""
+    found, stats = [], ScanStats()
+    with scan_scope():
+        detecting = not raw and prepare_scan_profile(world)
+
+        def vote(te):
+            nonlocal detecting
+            if detecting and type(te.get("mID")) is int:
+                resolve_machine(te)
+                detecting = not finish_profile_detection()
+
+        for dim in dims:
+            for te in iter_tile_entities_at(world, dim, pos, verify=stats, observe_vote=vote):
+                found.append((dim, te))
+                if len(found) == 2:
+                    return found, stats, None
+        entry = None
+        if found and not raw:
+            entry = _decode_tile(found[0][0], pos, found[0][1])
+        return found, stats, entry
+
+
 def describe_tile_entity(world, dim, pos, te, *, scan_dims=None, infer_profile=True):
-    """Decode the same immutable observation that passed the position check."""
+    """Decode an observation read outside a full verification pass."""
     with scan_scope():
         if infer_profile and type(te.get("mID")) is int and gt_identity(te):
             infer_scan_profile(world, scan_dims or dims_of(world, None))
-        before = scan_report()["ambiguous"]
-        # The inference walk already counted eligible blocks, including this one.
-        machine, profile = resolve_machine(te, vote=False)
-        report = scan_report()
-        ambiguous = []
-        mid = te.get("mID")
-        if (not get_active_profile() and not report["profile"]
-                and report["ambiguous"] > before and type(mid) is int):
-            variants = {(m.class_name, m.label) for pack in machine_registry().profiles
-                        if (m := pack.machine_for_id(mid)) is not None}
-            if len(variants) > 1:
-                ambiguous.append(mid)
-        extractor = find_extractor(te, machine, profile)
-        if extractor is not None:
-            fields = extractor.extract_resolved(te, machine, profile)
-            if fields is None:
-                fields = extractor.extract(te)
-            fields = preserve_machine_identity(fields, te, machine, extractor)
-            label = (machine.label if machine is not None and getattr(extractor, "builtin", False)
-                     else extractor.name)
-        else:
-            fields, label = {"raw": _squash(te)}, "unknown"
+        return _decode_tile(dim, pos, te)
+
+
+def _decode_tile(dim, pos, te):
+    before = scan_report()["ambiguous"]
+    # The inference walk already counted eligible blocks, including this one.
+    machine, profile = resolve_machine(te, vote=False)
+    report = scan_report()
+    ambiguous = []
+    mid = te.get("mID")
+    if (not get_active_profile() and not report["profile"]
+            and report["ambiguous"] > before and type(mid) is int):
+        variants = {(m.class_name, m.label) for pack in machine_registry().profiles
+                    if (m := pack.machine_for_id(mid)) is not None}
+        if len(variants) > 1:
+            ambiguous.append(mid)
+    extractor = find_extractor(te, machine, profile)
+    if extractor is not None:
+        fields = extractor.extract_resolved(te, machine, profile)
+        if fields is None:
+            fields = extractor.extract(te)
+        fields = preserve_machine_identity(fields, te, machine, extractor)
+        label = (machine.label if machine is not None and getattr(extractor, "builtin", False)
+                 else extractor.name)
+    else:
+        fields, label = {"raw": _squash(te)}, "unknown"
     entry = normalize_measurements({
         "dim": dim,
         "chunk": [int(pos[0]) >> 4, int(pos[2]) >> 4],
@@ -530,7 +583,8 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
     until_selection = selection_summary(tested, (rule[0] for rule in until_rules), until_rules)
     # A filtered result or trigger can hide one half of a duplicate position.
     # Preserve the evidence from the candidate set in every derived snapshot.
-    from .live.evidence import position_counts
+    from .live.convert import selects_all
+    from .live.evidence import live_identity_conflict, position_counts
     positions = position_counts(candidates)
     invalid = positions.pop(None, 0)
     duplicates = sum(n > 1 for n in positions.values())
@@ -543,13 +597,21 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
         kind="live", profile=meta["profile"], profile_source=meta["profile_source"],
         missing_dims=missing_dims,
         dims=[str(dim) for dim in _as_list(dims)], machine=machine, where=expressions,
-        include_fallback=include_fallback, count=len(entries), selection=selection,
+        include_fallback=include_fallback or selects_all(machine), count=len(entries), selection=selection,
         truncated=bool(max_machines and max(raw_count, len(machines)) >= max_machines),
         raw_count=raw_count, max_machines=max_machines, pid=pid, world=world,
         tick=sample.get("tick"), time=sample.get("time"), role=role,
         until=conditions, until_selection=until_selection,
         level_name=level_name, duplicates=duplicates, invalid=invalid,
     )
+    conflicts = sum(live_identity_conflict(entry, meta["profile"]) for entry in candidates)
+    if conflicts:
+        scope = meta["scope"]
+        scope["identity_conflicts"] = conflicts
+        scope["status"] = "partial"
+        scope["reasons"].append("identity_conflict")
+    if type(sample.get("elapsedMs")) is int:
+        meta["scope"]["elapsed_ms"] = sample["elapsedMs"]
     failed = sample.get("failedDims", [])
     count_mismatch = ("count" in sample and
                       (type(sample["count"]) is not int or sample["count"] != len(machines)))
@@ -611,7 +673,19 @@ def save_snapshot(snapshot: Snapshot, path: str, compact: bool = False) -> str:
 
 def load_snapshot(path: str) -> dict:
     path = os.path.expanduser(str(path))
-    return validate_snapshot(load_snapshot_file(path), str(path))
+    data = validate_snapshot(load_snapshot_file(path), str(path))
+    scope = (data.get("snapshot", {}).get("meta") or {}).get("scope")
+    if (data.get("tool_version") in ("1.3", "1.3.1") and isinstance(scope, dict)
+            and scope.get("kind") == "offline" and not scope.get("plugins")):
+        # Older NBT reads replaced each Java surrogate pair with six U+FFFD
+        # characters. Those snapshots cannot attest to the original string.
+        from .core.nbt import legacy_text_gaps
+        for row in data["entries"]:
+            if not row.get("extractor"):
+                gaps = set(legacy_text_gaps(row.get("fields", {})))
+                if gaps:
+                    row["invalid_fields"] = sorted(gaps.union(row.get("invalid_fields", ())))
+    return data
 
 
 def diff_files(

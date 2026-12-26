@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,11 +27,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import __version__, config as config_module, services
-from ..core.snapshot import JS_SAFE_INTEGER, Snapshot, now_iso
+from ..core.snapshot import Snapshot, now_iso
 from ..core.nbt import NbtError
 from ..core.region import RegionError
 from ..core.world import WorldError, ensure_output_target, inside_world, open_world, validate_output_name
 from ..dimensions import dimension_id_of
+from ..json_wire import wire_numbers
 from ..machines import (
     get_active_profile,
     global_profile,
@@ -116,6 +116,7 @@ class GuiServer:
         self.workspace = os.path.abspath(workspace)
         if inside_world(self.workspace):
             raise ValueError("Workspace must be outside Minecraft world directories")
+        config_module.guard_output_directory(self.workspace)
         os.makedirs(self.workspace, exist_ok=True)
         self._jobs = {}
         self._job_lock = threading.Lock()
@@ -290,8 +291,9 @@ class GuiServer:
         if inside_world(directory):
             raise ApiError("Choose an export directory outside Minecraft worlds")
         try:
+            config_module.guard_output_directory(directory)
             os.makedirs(directory, exist_ok=True)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise ApiError("cannot create export directory: %s" % exc)
         if not os.path.isdir(directory):
             raise ApiError("export path is not a directory: %s" % directory)
@@ -802,7 +804,7 @@ class GuiServer:
                 if not isinstance(body, dict):
                     raise ApiError("config body must be an object")
                 with self._config_lock:
-                    config = config_module.load()
+                    updates = {}
                     for key in ("world", "saves", "pid", "java", "language", "theme",
                                 "snapshot_dir", "csv_dir", "profile"):
                         if key not in body:
@@ -823,9 +825,9 @@ class GuiServer:
                                 raise ApiError("unknown pack profile %r" % value)
                         if key in ("world", "saves", "csv_dir", "snapshot_dir") and value:
                             value = os.path.abspath(os.path.expanduser(value))
-                        config[key] = value
-                    config_module.save(config)
-                    return 200, {"config": config_module.load()}
+                        updates[key] = value
+                    _, config = config_module.update(updates)
+                    return 200, {"config": config}
             raise ApiError("method not allowed", 405)
         if path == "/api/machines" and method == "GET":
             registry = machine_registry()
@@ -908,7 +910,7 @@ class GuiServer:
             set_active_profile(profile)
             try:
                 detail = services.entry_detail(world, value("dim") or "overworld", pos,
-                                               infer_profile=not unresolved, strict=True)
+                                               infer_profile=not unresolved, strict=True, local_preview=True)
             except (WorldError, RegionError, NbtError, OSError, ValueError,
                     zipfile.BadZipFile, zlib.error, EOFError) as exc:
                 raise ApiError(str(exc))
@@ -1138,6 +1140,7 @@ def _clean_name(name: str) -> str:
 def _export_candidates(workspace: str, name: str):
     validate_output_name(workspace)
     validate_output_name(name)
+    config_module.guard_output_directory(workspace)
     if inside_world(workspace):
         raise ApiError("Choose an export directory outside Minecraft worlds")
     if name.lower().endswith(".json.gz"):
@@ -1553,16 +1556,8 @@ class LiveSession:
 
 
 def _browser_numbers(value):
-    """JSON numbers outside the safe JS integer range must travel as decimal text."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, int) and abs(value) > JS_SAFE_INTEGER:
-        return str(value)
-    if isinstance(value, dict):
-        return {key: _browser_numbers(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_browser_numbers(item) for item in value]
-    return value
+    return wire_numbers(value, safe_integers=True,
+                        integer_roots=("entry", "changes", "meta_diff", "raw", "result", "entries"))
 
 
 class _GuiHandler(BaseHTTPRequestHandler):

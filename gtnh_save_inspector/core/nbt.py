@@ -44,6 +44,26 @@ class NbtError(ValueError):
     """Raised when a payload cannot be parsed as NBT."""
 
 
+def legacy_text_loss(value):
+    """Old UTF-8 replacement decoding lost all six bytes of a Java surrogate pair."""
+    return isinstance(value, str) and "\ufffd" * 6 in value
+
+
+def legacy_text_gaps(value, path=""):
+    """Locate ambiguous, lossy readings from the old Java string decoder."""
+    if legacy_text_loss(value):
+        yield path
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            name = path + "." + key if path else key
+            if legacy_text_loss(key):
+                yield name
+            yield from legacy_text_gaps(child, name)
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from legacy_text_gaps(child, "%s[%d]" % (path, index))
+
+
 class _Reader:
     __slots__ = ("buf", "pos", "end")
 
@@ -108,7 +128,19 @@ class _Reader:
 
     def string(self) -> str:
         length = self.i16() & 0xffff
-        return self.raw(length).decode("utf-8", "replace")
+        raw = self.raw(length)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # DataOutputStream.writeUTF writes NUL as C0 80 and supplementary
+            # characters as two UTF-8 encoded UTF-16 surrogate code units.
+            # Keep ordinary four-byte UTF-8 from non-Java tools valid too.
+            try:
+                units = raw.replace(b"\xc0\x80", b"\0").decode("utf-8", "surrogatepass")
+                return units.encode("utf-16-be", "surrogatepass").decode("utf-16-be")
+            except UnicodeError as exc:
+                # Lossy replacement could merge distinct keys or readings.
+                raise NbtError("invalid NBT string at offset %d" % (self.pos - length)) from exc
 
     def advance(self, count: int) -> None:
         self._need(count)

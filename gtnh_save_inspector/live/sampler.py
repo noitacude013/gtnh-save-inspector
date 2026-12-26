@@ -108,15 +108,17 @@ def follow_samples(
         timer.start()
     try:
         yield from _follow(target, max_machine_samples, offset, session, is_alive,
-                           deadline, cutoff_ms, lambda: boundary)
+                           deadline, cutoff_ms, timeout_s * 1000, lambda: boundary)
     finally:
         if timer is not None:
             timer.cancel()
             timer.join()
 
 
-def _follow(target, max_machine_samples, offset, session, is_alive, deadline, cutoff_ms, boundary):
+def _follow(target, max_machine_samples, offset, session, is_alive, deadline, cutoff_ms,
+            window_ms, boundary):
     seen_machines = 0
+    first_stamp = None
     while True:
         exited = is_alive is not None and not is_alive()
         limit = boundary()
@@ -132,6 +134,18 @@ def _follow(target, max_machine_samples, offset, session, is_alive, deadline, cu
                 stamp = sample.get("time")
                 if closing and type(stamp) is int and stamp > cutoff_ms:
                     return
+                # A slow attach helper can leave multiple records queued before
+                # this generator starts. Protocol 18 uses the agent's monotonic
+                # elapsed time. Older agents provide only host timestamps.
+                if window_ms and sample.get("status") not in ("stopped", "done"):
+                    if first_stamp is None and type(stamp) is int:
+                        first_stamp = stamp
+                    elapsed = sample.get("elapsedMs")
+                    if type(elapsed) is int:
+                        if elapsed > window_ms:
+                            return
+                    elif type(stamp) is int and stamp - first_stamp > window_ms:
+                        return
                 yield sample
                 if "machines" in sample:
                     seen_machines += 1

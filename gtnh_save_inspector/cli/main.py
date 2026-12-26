@@ -11,6 +11,7 @@ import tempfile
 import time
 import zipfile
 import zlib
+from contextlib import suppress
 from pathlib import Path
 
 from .checks import cmd_check
@@ -34,7 +35,6 @@ from ..core.region import RegionError
 from ..core.snapshot import Snapshot
 from ..core.world import (
     WorldError,
-    iter_tile_entities_at,
     open_world,
     read_tile_entity,
 )
@@ -84,43 +84,43 @@ def _point_query(args, *, raw):
         return _error(args, "multiple dimension folders for %s, specify the folder name" %
                       ", ".join(ambiguous), 3, reason="ambiguous_dims")
     dims = services.dims_of(world, args.dim)
+    found, verification, entry = [], None, None
     if args.strict:
         missing = [dim for dim in dims if dim not in world.dims() and not world.region_entries(dim)]
         if missing or not dims:
             return _error(args, "missing dimension(s): %s" % ", ".join(missing),
                           3, reason="missing_dims")
-    found = []
-    for dim in dims:
+        found, verification, entry = services.verify_position(world, dims, pos, raw=raw)
+    else:
+        for dim in dims:
+            item = read_tile_entity(world, dim, pos)
+            if item is not None:
+                found.append((dim, item))
+                if not raw:
+                    entry = services.describe_tile_entity(world, dim, pos, item, scan_dims=dims)
+                break
+    if len(found) > 1:
+        if found[0][0] == found[1][0]:
+            return _error(args, "duplicate position %s in %s" % (list(pos), found[0][0]),
+                          3, reason="duplicate_positions")
+        return _error(args, "position matches %s, specify a single --dim" %
+                      ", ".join(dim for dim, _ in found), 3, reason="ambiguous_position")
+    if entry and entry.get("ambiguous_ids"):
+        warning = "ambiguous machine ID %s, specify --profile" % entry["ambiguous_ids"][0]
         if args.strict:
-            iterator = iter_tile_entities_at(world, dim, pos)
-            first = next(iterator, None)
-            if first is not None:
-                if next(iterator, None) is not None:
-                    return _error(args, "duplicate position %s in %s" % (list(pos), dim),
-                                  3, reason="duplicate_positions")
-                found.append((dim, first))
-            continue
-        item = read_tile_entity(world, dim, pos)
-        if item is not None:
-            found.append((dim, item))
-            break
+            return _error(args, warning, 3, reason="ambiguous_profile")
+        if not args.json:
+            print("warning: " + warning, file=sys.stderr)
+    if verification and verification.parse_errors:
+        return _error(args, "position coverage incomplete: %d invalid or misplaced records" %
+                      verification.parse_errors, 3, reason="parse_errors")
     if not found:
         return _error(args, "no tile entity at %s in %s" % (list(pos), ", ".join(dims)),
                       reason="no_match")
-    if len(found) > 1:
-        return _error(args, "position matches %s, specify a single --dim" %
-                      ", ".join(dim for dim, _ in found), 3, reason="ambiguous_position")
     dim, item = found[0]
     if raw:
         payload = {"dim": dim, "pos": list(pos), "nbt": nbt.squash(item, max_items=args.max_items)}
     else:
-        entry = services.describe_tile_entity(world, dim, pos, item, scan_dims=dims)
-        if entry.get("ambiguous_ids"):
-            warning = "ambiguous machine ID %s, specify --profile" % entry["ambiguous_ids"][0]
-            if args.strict:
-                return _error(args, warning, 3, reason="ambiguous_profile")
-            if not args.json:
-                print("warning: " + warning, file=sys.stderr)
         names = _parse_field_selection(args.fields)
         invalid = [field for field in entry.get("invalid_fields", ())
                    if not names or "fields" in names or any(
@@ -316,6 +316,11 @@ def _probe_destination(args):
 def _sampling_options(args, out, stop):
     interval = max(100, getattr(args, "interval", 500))
     options = probe_paths(out, stop) + ";interval=%d" % interval
+    # The sampler starts inside the target JVM before attach_agent returns.
+    # Pass its own monotonic budget as well as bounding the Python reader.
+    timeout = getattr(args, "timeout", 0)
+    if 0 < timeout < (1 << 63) / 1_000_000_000:
+        options += ";timeoutNanos=%d" % max(1, int(timeout * 1_000_000_000))
     if args.out:
         options += ";session=" + stop.name
     machine_filter = _probe_java_filter(args.machine)
@@ -445,6 +450,9 @@ def cmd_probe_dump(args) -> int:
                 out, timeout_s=args.timeout, offset=offset, session=stop.name,
                 is_alive=lambda: process_alive(args.pid),
             ):
+                if item.get("status") == "stopped" and item.get("timedOut") is True:
+                    finished = True
+                    break
                 status = item.get("status")
                 if status == "incomplete_sample":
                     break
@@ -491,6 +499,10 @@ def cmd_probe_dump(args) -> int:
     if incomplete:
         reason = "incomplete_sample"
         empty_message = "probe did not read the entire sample"
+    elif "identity_conflict" in scope["reasons"]:
+        incomplete = True
+        reason = "identity_conflict"
+        empty_message = "conflicting live machine IDs; check the selected --profile"
     elif scope["missing_dims"] and set(scope["dims"]) != set(scope["missing_dims"]):
         # Keep the established no_target exit for a wholly unloaded request.
         # A mixed result must not look like a complete multi-world capture.
@@ -598,6 +610,11 @@ def cmd_probe_watch(args) -> int:
             ):
                 status = sample.get("status")
                 if status:
+                    if status == "stopped" and sample.get("timedOut") is True:
+                        # Preserve the last meaningful status (e.g. no-server).
+                        finished = True
+                        end = "timeout"
+                        break
                     result.note_status(status)
                     if status == "no-server":
                         # A server reload can reuse coordinates in a new world.
@@ -913,7 +930,8 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--world", help="world save directory or backup .zip")
     show.add_argument("--dim", action="append", help="dimension name (repeatable, default: all)")
     show.add_argument("--pos", required=True, help="block position x,y,z")
-    show.add_argument("--strict", action="store_true", help="require a unique position and available fields")
+    show.add_argument("--strict", action="store_true",
+                      help="check all selected chunks for a unique position and require available fields")
     show.add_argument("--json", action="store_true")
     show.add_argument("--fields", help="comma separated field names to display")
     show.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0 (default: auto)")
@@ -925,7 +943,8 @@ def build_parser() -> argparse.ArgumentParser:
     dump.add_argument("--world")
     dump.add_argument("--dim", action="append")
     dump.add_argument("--pos", required=True)
-    dump.add_argument("--strict", action="store_true", help="require a unique position")
+    dump.add_argument("--strict", action="store_true",
+                      help="check all selected chunks for a unique position")
     dump.add_argument("--json", action="store_true")
     dump.add_argument("--max-items", type=int, default=64, help="truncate long arrays to this many entries")
     dump.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0 (default: auto)")
@@ -1096,6 +1115,14 @@ def _validate_probe_options(args):
                 probe_integer(number, "--" + name)
 
 
+def _stop_shutdown_retry(stream, original, native):
+    # Python retries a failed buffered write on shutdown and exits with 120.
+    # Only close a native stream, never a caller's redirected file or buffer.
+    if native and stream is not None and stream is original:
+        with suppress(OSError, ValueError):
+            stream.close()
+
+
 def main(argv=None) -> int:
     if argv is None:
         configure_stdio()
@@ -1106,7 +1133,41 @@ def main(argv=None) -> int:
         value = tokens[index + 1]
         if tokens[index] in ("--pos", "--box") and value.startswith("-") and "," in value:
             tokens[index:index + 2] = [tokens[index] + "=" + value]
-    args = parser.parse_args(tokens)
+    native = argv is None
+    try:
+        args = parser.parse_args(tokens)
+    except OSError:
+        # A JSON usage diagnostic can hit a closed stderr before args exist.
+        _stop_shutdown_retry(sys.stderr, sys.__stderr__, native)
+        return 2
+    try:
+        code = _run_command(args)
+    except (OSError, ValueError) as exc:
+        # _run_command handles execution errors. Its own diagnostic can
+        # also fail if the caller has already closed the stderr pipe.
+        if not getattr(args, "_error_emitted", False):
+            raise
+        _stop_shutdown_retry(sys.stderr, sys.__stderr__, native)
+        code = _error(args, str(exc), emit=False)
+    try:
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()
+        except (OSError, ValueError) as exc:
+            _stop_shutdown_retry(sys.stdout, sys.__stdout__, native)
+            code = _error(args, str(exc), emit=not getattr(args, "_error_emitted", False))
+        log = getattr(args, "_plugin_log", None)
+        if log and log.tell() and not getattr(args, "_error_emitted", False):
+            print(json.dumps({"warning": "plugin output", "text": log.getvalue()}), file=sys.stderr)
+        if sys.stderr is not None and not getattr(sys.stderr, "closed", False):
+            sys.stderr.flush()
+    except (OSError, ValueError) as exc:
+        _stop_shutdown_retry(sys.stderr, sys.__stderr__, native)
+        return _error(args, str(exc), emit=False)
+    return code
+
+
+def _run_command(args):
     from ..extractors import EXTRACTORS
     initial_extractors = EXTRACTORS.copy()
     try:
@@ -1202,9 +1263,6 @@ def main(argv=None) -> int:
         return _error(args, "%s: %s" % (type(exc).__name__, exc), reason="execution_error")
     finally:
         EXTRACTORS[:] = initial_extractors
-        log = getattr(args, "_plugin_log", None)
-        if log and log.tell() and not getattr(args, "_error_emitted", False):
-            print(json.dumps({"warning": "plugin output", "text": log.getvalue()}), file=sys.stderr)
 
 
 if __name__ == "__main__":  # pragma: no cover

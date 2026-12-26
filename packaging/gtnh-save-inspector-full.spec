@@ -18,7 +18,7 @@ if not os.path.isdir(RUNTIME):
 datas = []
 datas += collect_data_files("gtnh_save_inspector", includes=[
     "gui/static/*", "data/profiles/*.json",
-    "live/agent/live-probe-16.jar", "live/agent/attach/*.class",
+    "live/agent/live-probe-17.jar", "live/agent/attach/*.class",
 ])
 datas += collect_data_files("webview", include_py_files=False)
 for package in ("pythonnet", "clr_loader", "cffi", "bottle", "proxy_tools"):

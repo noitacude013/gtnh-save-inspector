@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.1
+# GTNH Save Inspector v1.3.2
 
 只读检查 **GT New Horizons** 存档和运行中的机器。支持 Minecraft 1.7.10，内置 GTNH 2.8.4、2.9.0 机器配置包。
 
@@ -35,10 +35,11 @@ Windows 可双击 `launch-gui.cmd`。其他环境运行 `gtnh-inspect gui`。安
 
 打开「机器浏览」，维度填 `overworld`，过滤填 `progress>0`，点「扫描」。示例会列出 3 台机器。
 
-- 点一行看详情。需要核对原始值时，点「原始 NBT」。
+- 点一行看详情。「原始 NBT」只预览当前区块。要确认坐标唯一，用 `show --strict`。
 - 搜索框支持坐标、机器名、数字 ID 和字段路径。试试 `15410` 或 `stored.fluid.hydrogen`。点 `PROGRESS` 或 `TOTALRUN` 排序。
 - 默认查多方块控制器。找单方块、仓、总线或管线时勾选「包含单方块/仓室/总线」。
 - 点「保存快照」留作对比。点「复制扫描命令」可在 Windows PowerShell 5.1 或 PowerShell 7 中重放查询。
+- 如果提示有区块未核实，先关闭「快速扫描」并重新扫描，再保存快照。即使已找到机器，漏读的区块也可能影响总数。
 
 ![浏览三台机器，右侧显示鸿蒙之眼的进度和停机原因](docs/images/gui-scan.png)
 
@@ -89,8 +90,9 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - 用 `capabilities` 查参数依赖和冲突。自动验收建议指定 `--no-config`、存档绝对路径、版本和数字 ID。需要自动选版时用 `--profile auto`。
 - 用参数数组调用 CLI。单值选项只传一次，`--machine` 与 `--mte` 算同一项。`--where`、`--dim`、`--expect` 可以重复。
 - 只看数量用 `--count`，只看摘要用 `--summary`。分页从 `--offset 0 --limit 20` 开始，按 `page.next_offset` 续读。若看到 `page.restart_offset`，丢弃早停结果，从第 0 条重读。
-- 断言不存在时，优先用 `check --world` 加 `--machine ID`。跨类别查找需加 `--all`。遇到 `target_not_covered` 或 `unverified_chunks`，请用 `scan --strict --out` 重新采集。
+- 核对数量时，优先用 `check --world` 加 `--machine ID`。跨类别查找需加 `--all`。遇到 `target_not_covered` 或 `unverified_chunks`，按目标范围用 `scan --strict --out` 重新采集。
 - 每次测试使用独立的文件名。`before.json` 是快照，`check.json` 是判定报告。给人复核时附上这两个路径。
+- 等进程结束再下结论。断言要求退出码为 0 且判定为 `PASS`。如果管道中断，即使先读到了 `PASS`，也要按最终退出码处理。
 - 按 UTF-8 分开读取标准输出和标准错误。`--json` 输出一个 JSON 文档，`--jsonl` 每行一条。JavaScript 调用方可加 `--safe-integers`，超大整数将以十进制字符串输出。
 
 ### 判断测试结果
@@ -111,7 +113,7 @@ gtnh-inspect --no-config scan --world tests/fixtures/world --profile 2.8.4 --sum
 gtnh-inspect diff --a before.json --b after.json --allow-field progress,totalRun --max-changes 2 --summary --report diff.json --json
 ```
 
-先看 `comparison.status` 和 `reasons`。单边未确认的记录计入 `unobserved`。若有 `preview_warning`，旧快照的部分长字段无法完整核对。判断回档时还要核对运行时间、配方和停机原因。
+先看 `comparison.status` 和 `reasons`。单边未确认的记录计入 `unobserved`。若有 `preview_unverified`，即使变化数为 0 也无法确认相同。请用同一新版工具重采两份快照。判断回档时还要核对运行时间、配方和停机原因。
 
 **等待在线条件。** 先用 `probe find --json` 确认目标。`auto` 只接受唯一候选。收到 `ambiguous_pid` 时，核对 `candidate_pids` 和实例名，再传入明确的 PID。
 

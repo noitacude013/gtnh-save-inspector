@@ -30,6 +30,7 @@ from ..machines import (
 )
 from ..machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, apply_decoders, decoder_name,
+    split_stack,
 )
 from ..core.preview import PreviewHashes, child_path, fingerprint
 
@@ -113,6 +114,7 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         return {"raw": _scalars(te)}
     fields: dict = {}
     previews = PreviewHashes()
+    stack_details = {}
     consumed: set = set()
 
     specs = profile.schema(machine)
@@ -122,7 +124,7 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         if spec.dynamic:
             matched = {}
             skipped = {}
-            for key in sorted(te, key=_preview_order):
+            for key in _ordered_keys(te):
                 value = te[key]
                 name = str(key)
                 if spec.dynamic == "suffix":
@@ -137,12 +139,13 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
                 if len(matched) >= DYNAMIC_LIMIT:
                     skipped[name] = value
                     continue
-                matched[name] = _compact(normalize_value(spec, value), previews, child_path(spec.name, name))
+                matched[name] = _compact(normalize_value(spec, value), previews,
+                                         child_path(child_path("", spec.name), name))
             if matched:
                 fields[spec.name] = matched
                 if skipped:
                     fields[spec.name].setdefault("...", "%d more" % len(skipped))
-                    previews.record(spec.name, skipped)
+                    previews.record(child_path("", spec.name), skipped)
             continue
         value = read_spec(te, spec, live=live)
         if live and value is None and spec.java_field:
@@ -156,13 +159,24 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         if spec.java_field:
             consumed.add(spec.java_field)
         if spec.kind in ("tag", "list"):
-            value = _compact(value, previews, spec.name)
-            fields[spec.name] = value
-            if isinstance(value, dict) and len(value) <= CONTAINER_LIMIT:
-                for child_key, child in value.items():
-                    if isinstance(child, (dict, list)):
-                        continue
-                    fields["%s.%s" % (spec.name, child_key)] = child
+            path = child_path("", spec.name)
+            # Derive these aliases from the source, even if numbered
+            # parameters occupy all eight slots in the displayed preview.
+            if spec.name in ("shutDownReason", "checkRecipeResult"):
+                alias = "shutdown" if spec.name == "shutDownReason" else "checkRecipe"
+                key = reason_key(value)
+                fields[alias] = key if isinstance(key, str) else None
+            # Preserve scalar aliases even when the stack decoder only
+            # displays its ID, count and damage.
+            if isinstance(value, dict):
+                if len(value) <= CONTAINER_LIMIT:
+                    for child_key, child in value.items():
+                        if type(child) in (str, int, float, bool):
+                            fields["%s.%s" % (spec.name, child_key)] = child
+                value, omitted = split_stack(spec.name, value)
+                if omitted:
+                    stack_details[spec.name] = omitted
+            fields[spec.name] = _compact(value, previews, path)
         else:
             fields[spec.name] = value
 
@@ -174,12 +188,6 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
     idle = idle_since_stop(fields.get("totalRun"), fields.get("lastWorkingTick"))
     if idle is not None:
         fields["idleSinceStop"] = idle
-    shutdown = fields.get("shutDownReason")
-    if shutdown is not None:
-        fields["shutdown"] = reason_key(shutdown)
-    check = fields.get("checkRecipeResult")
-    if check is not None:
-        fields["checkRecipe"] = reason_key(check)
     if fields.get("mActive") is not None:
         fields["active"] = fields["mActive"]
     if fields.get("mWorks") is not None:
@@ -207,6 +215,16 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         fields["stored"] = stored
 
     apply_decoders(fields, te, machine, profile, live=live)
+
+    # Some decoders also remove scalar aliases. Fingerprint exactly what
+    # the final public fields no longer expose, independent of preview order.
+    for name, details in stack_details.items():
+        if len(details) <= CONTAINER_LIMIT:
+            for key in list(details):
+                if "%s.%s" % (name, key) in fields:
+                    del details[key]
+        if details:
+            previews.record(child_path("", name), details)
 
     fields["machineName"] = machine.label
     if machine.display:
@@ -258,13 +276,22 @@ def _decoded_paths(previews, family):
             for name, parts in grouped.items()}
 
 
-def _preview_order(key):
-    # Preserve the leading slots of numbered series (slot2 before slot10).
-    name = str(key)
-    base = name.rstrip("0123456789")
-    digits = name[len(base):]
-    # Never let a display marker impersonate a real "..." key in the tail.
-    return (name != "...", not digits, base, len(digits), digits)
+def _ordered_keys(values):
+    """Keep a literal 'box.sub' ahead of the 'box' it could shadow.
+
+    With many such pairs it is fine to omit both keys. Keeping only the
+    shorter one would silently redirect the public selector into a subtree.
+    """
+    def order(key):
+        name = str(key)
+        # Preserve the leading slots of numbered series (slot2 before slot10).
+        base = name.rstrip("0123456789")
+        digits = name[len(base):]
+        shadows = "." in name and name.partition(".")[0] in values
+        # Never let a display marker impersonate a real "..." key in the tail.
+        return (name != "...", not shadows, not digits, base, len(digits), digits)
+
+    return sorted(values, key=order)
 
 
 def _compact(value, previews, path):
@@ -276,7 +303,7 @@ def _compact(value, previews, path):
         return {"hex": raw[:32].hex(), "length": len(raw)}
     if isinstance(value, dict):
         preview = {}
-        keys = sorted(value, key=_preview_order) if len(value) > CONTAINER_LIMIT else value
+        keys = _ordered_keys(value) if len(value) > CONTAINER_LIMIT else value
         if len(keys) > CONTAINER_LIMIT:
             previews.record(path, {k: value[k] for k in keys[CONTAINER_LIMIT:]})
             keys = keys[:CONTAINER_LIMIT]
@@ -298,7 +325,7 @@ def _compact(value, previews, path):
 def _extra_fields(te: dict, observed, previews) -> dict:
     extra = {}
     skipped = {}
-    for key in sorted(te, key=_preview_order) if len(te) > EXTRA_LIMIT else te:
+    for key in _ordered_keys(te) if len(te) > EXTRA_LIMIT else te:
         value = te[key]
         name = str(key)
         if name in observed or name in BOOKKEEPING_KEYS:

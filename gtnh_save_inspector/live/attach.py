@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-AGENT_JAR_NAME = "live-probe-16.jar"
+AGENT_JAR_NAME = "live-probe-17.jar"
 
 
 class AttachError(RuntimeError):
@@ -41,7 +41,7 @@ def _agents_root() -> Path:
     """Repository-level ``agents/`` directory (source checkout only)."""
     here = Path(__file__).resolve()
     for parent in here.parents:
-        candidate = parent / "agents" / "java" / "LiveProbeAgent16.java"
+        candidate = parent / "agents" / "java" / "LiveProbeAgent17.java"
         if candidate.is_file():
             return parent / "agents"
     return here.parent / "agent"
@@ -119,14 +119,14 @@ def _build(path: Path) -> None:
             "live-probe.jar is missing and javac/jar are not available; "
             "build it with agents/build.ps1 or agents/build.sh"
         )
-    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-16"
+    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-17"
     cache.mkdir(parents=True, exist_ok=True)
-    sources = [str(root / "java" / "LiveProbeAgent16.java"), str(root / "java" / "AttachMain.java")]
+    sources = [str(root / "java" / "LiveProbeAgent17.java"), str(root / "java" / "AttachMain.java")]
     subprocess.run([javac, "--release", "8", "-d", str(cache / "agent")] + [sources[0]], check=True)
     subprocess.run([javac, "--release", "11", "-d", str(cache / "attach")] + [sources[1]], check=True)
     manifest = cache / "manifest.txt"
     manifest.write_text(
-        "Agent-Class: LiveProbeAgent16\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
+        "Agent-Class: LiveProbeAgent17\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
         encoding="ascii",
     )
     path.parent.mkdir(parents=True, exist_ok=True)

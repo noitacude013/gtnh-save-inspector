@@ -248,7 +248,9 @@ def unverified_fields(names, machine=None, profile=None):
     """Check spelling against a known schema when no rows are available."""
     from .machines import registry
 
-    names = set(names) - {"fields", "machine", "pos", "dim", "chunk", "mID"}
+    originals = {name: name.removeprefix("fields.") for name in names
+                 if name not in ("fields", "machine", "pos", "dim", "chunk")}
+    names = set(originals.values()) - {"mID"}
     if not names:
         return []
     target = str(machine or "").strip()
@@ -263,4 +265,4 @@ def unverified_fields(names, machine=None, profile=None):
             names.difference_update(item["name"] for item in describe_fields(pack, resolved, names))
     if not recognized:
         names.difference_update(_DETAILS, _ALIASES, FIELD_GROUPS)
-    return sorted(names)
+    return sorted(original for original, name in originals.items() if name in names)

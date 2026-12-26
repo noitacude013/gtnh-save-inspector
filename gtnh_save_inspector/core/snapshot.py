@@ -52,18 +52,28 @@ def identity_changed(change):
                 change.get("machine_before") != change.get("machine_after"))
 
 
-def _without_paths(value, names):
-    """Copy just the branches being masked, including literal dotted keys."""
+def _same_value(left, right):
+    """Numeric readings compare by value. JSON booleans are never numbers."""
+    if left is right:
+        return True
+    if isinstance(left, dict):
+        return (isinstance(right, dict) and left.keys() == right.keys()
+                and all(_same_value(value, right[key]) for key, value in left.items()))
+    if isinstance(left, (list, tuple)):
+        return (type(left) is type(right) and len(left) == len(right)
+                and all(_same_value(a, b) for a, b in zip(left, right)))
+    return (type(left) is bool) == (type(right) is bool) and left == right
+
+
+def _without_paths(value, paths):
+    """Copy just the branches being masked, using already resolved keys."""
     if not isinstance(value, dict):
         return value
     result = value.copy()
-    for name in names:
-        path = field_path(value, name)
-        if not path:
-            continue
+    for path in paths:
         node = result
         for key in path[:-1]:
-            if key not in node:
+            if not isinstance(node.get(key), dict):
                 break  # an earlier path already masked the parent
             node[key] = node[key].copy()
             node = node[key]
@@ -76,7 +86,7 @@ def _has_compound(entry, pack, name):
     """Only the schema extractor flattens scalar compound children into aliases."""
     from ..machines import registry
 
-    if entry.get("machine") != (entry.get("fields") or {}).get("machineName"):
+    if entry.get("extractor") or entry.get("machine") != (entry.get("fields") or {}).get("machineName"):
         return False
     catalog = registry()
     profile = catalog.profile_named(pack) if isinstance(pack, str) else None
@@ -101,23 +111,66 @@ def _mirrored_child(parent, child, key):
     return True
 
 
+class _FieldChanges(dict):
+    """Keep the original lookup context out of the serialized diff.
+
+    A literal key can shadow a nested value even if it did not change, or
+    was already removed by --ignore before --allow-field is evaluated.
+    """
+
+    __slots__ = ("sources",)
+
+    def __init__(self, changes, sources):
+        super().__init__(changes)
+        self.sources = sources
+
+
+def _mask_path(fields, key):
+    path = field_path(fields, key)
+    if path:
+        return path
+    # A compound can itself have a dotted name, e.g. gt.covers.
+    parent = key.rpartition(".")[0]
+    while "." in parent:
+        path = field_path(fields.get(parent), key[len(parent) + 1:])
+        if path:
+            return (parent,) + path
+        parent = parent.rpartition(".")[0]
+    return None
+
+
 def remaining_fields(changes, ignored):
     """Apply the same field masks to diff display and allow-list assertions."""
-    result = {}
+    ignored = {key.removeprefix("fields.") for key in ignored}
+    if isinstance(changes, _FieldChanges):
+        sources = changes.sources
+    else:
+        sources = tuple({key: item.get(side) for key, item in changes.items()}
+                        for side in ("before", "after"))
+    nested = {}
+    for key in ignored:
+        if "." not in key:
+            continue
+        alias = changes.get(key, {}).get("alias_of")
+        if alias:
+            nested.setdefault(alias, []).append((key[len(alias) + 1:],))
+            continue
+        paths = {_mask_path(source, key) for source in sources}
+        paths.discard(None)
+        # A single selector must never authorize two different addresses.
+        if len(paths) == 1:
+            path = paths.pop()
+            if len(path) > 1:
+                nested.setdefault(path[0], []).append(path[1:])
+    result = _FieldChanges({}, sources)
     for name, values in changes.items():
         if (name in ignored or values.get("alias_of") in ignored
                 or any(path in ignored for path in values.get("preview_masks", ()))):
             continue
-        nested = []
-        for key in ignored:
-            if key.startswith(name + "."):
-                child = key[len(name) + 1:]
-                if key not in changes or changes[key].get("alias_of") == name:
-                    nested.append(child)
-        if nested:
-            old = _without_paths(values.get("before"), nested)
-            new = _without_paths(values.get("after"), nested)
-            if old == new:
+        if name in nested:
+            old = _without_paths(values.get("before"), nested[name])
+            new = _without_paths(values.get("after"), nested[name])
+            if _same_value(old, new):
                 continue
             values = dict(values, before=old, after=new)
         result[name] = values
@@ -132,7 +185,7 @@ def changed_paths(fields):
                 path = name + "." + key
                 if key not in old or key not in new:
                     yield path
-                elif old[key] != new[key]:
+                elif not _same_value(old[key], new[key]):
                     yield from walk(path, old[key], new[key])
         else:
             yield name
@@ -339,7 +392,7 @@ def snapshot_entry(payload, dim, pos):
     match = None
     for entry in payload.get("entries", ()):
         if _entry_key(entry, physical) == key:
-            if match is not None:
+            if match is not None or entry.get("duplicate_position"):
                 raise ValueError("duplicate snapshot position: %s %s" % (dim, pos))
             match = entry
     return match
@@ -353,10 +406,12 @@ def _index_entries(entries, physical=()):
         key = _entry_key(entry, physical)
         if key is None:
             invalid += 1
-        elif key in index:
-            duplicate.add(key)
         else:
-            index[key] = entry
+            # A live selector may have removed the other record at this
+            # coordinate. Do not reinstate it as a unique point on replay.
+            if key in index or entry.get("duplicate_position"):
+                duplicate.add(key)
+            index.setdefault(key, entry)
     return index, duplicate, invalid
 
 
@@ -374,7 +429,8 @@ def position_issues(entries, *, ordered=False, physical=()):
         if key is None:
             invalid += 1
         elif key != previous:
-            previous, repeated = key, False
+            previous, repeated = key, bool(entry.get("duplicate_position"))
+            duplicates += int(repeated)
         elif not repeated:
             duplicates += 1
             repeated = True
@@ -432,9 +488,13 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
     positions = amap.keys() | bmap.keys()
     positions.difference_update(a_duplicates, b_duplicates)
     if machine:
+        def selected(row, meta):
+            scope = meta.get("scope")
+            live = isinstance(scope, dict) and scope.get("kind") == "live"
+            return matches_machine(row, machine, meta.get("profile"), live=live)
+
         keys = sorted(key for key in positions
-                      if (matches_machine(amap.get(key), machine, a_meta.get("profile"))
-                          or matches_machine(bmap.get(key), machine, b_meta.get("profile"))))
+                      if selected(amap.get(key), a_meta) or selected(bmap.get(key), b_meta))
     else:
         keys = sorted(positions)
     del positions
@@ -497,22 +557,32 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
             names = before_fields.keys() & after_fields.keys()
             comparison["unobserved_fields"] += len(before_fields.keys() ^ after_fields.keys())
         else:
-            names = before_fields.keys() | after_fields.keys()
-            field_changes.update(preview_changes(
+            field_changes, before_fields, after_fields = preview_changes(
                 before, after, comparison,
-                legacy=(a.get("tool_version") == "1.3", b.get("tool_version") == "1.3"),
-            ))
+                versions=(a.get("tool_version"), b.get("tool_version")),
+            )
+            # A real NBT key can be named "__omitted__". Keep its selector
+            # independent from a synthetic change to the hidden parent data.
+            for name in tuple(field_changes):
+                candidate = name
+                while ((candidate != name and candidate in field_changes)
+                       or _mask_path(before_fields, candidate) or _mask_path(after_fields, candidate)):
+                    candidate += ".__omitted__"
+                if candidate != name:
+                    field_changes[candidate] = field_changes.pop(name)
+            names = before_fields.keys() | after_fields.keys()
         for name in sorted(names):
             if projected is None:
                 old = before_fields.get(name)
                 new = after_fields.get(name)
             else:
-                old = resolve_field({"fields": before_fields}, name)
-                new = resolve_field({"fields": after_fields}, name)
+                selector = name if name.startswith("fields.") else "fields." + name
+                old = resolve_field(before, selector)
+                new = resolve_field(after, selector)
                 if old is None or new is None:
                     comparison["unobserved_fields"] += int(old != new)
                     continue
-            if old == new and isinstance(old, bool) == isinstance(new, bool):
+            if _same_value(old, new):
                 continue
             delta = None
             if type(old) in (int, float) and type(new) in (int, float):
@@ -541,6 +611,12 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
         if field_changes or machine_changed:
             record["status"] = "changed"
             record["machine"] = after.get("machine")
+            # Most rows have no competing roots. In those cases changed
+            # fields alone suffice to resolve every mask.
+            if any("." in name for name in names) and any(
+                    isinstance(value[side], dict) for value in field_changes.values()
+                    for side in ("before", "after")):
+                field_changes = _FieldChanges(field_changes, (before_fields, after_fields))
             record["fields"] = field_changes
             if machine_changed:
                 record["identity_changed"] = True
@@ -581,21 +657,56 @@ def preserve_machine_identity(fields, te, machine, extractor):
     return fields
 
 
-def _legacy_alias(machine, te):
+def _legacy_alias(te):
     """A custom name must not impersonate a different registered machine."""
     name = te.get("machineName")
     if not isinstance(name, str) or not name.strip():
         return None
-    if machine is not None:
-        from ..machines import registry
-        if name.casefold() in registry().exact_names:
-            return None
+    from ..machines import registry
+    if name.strip().casefold() in registry().exact_names:
+        return None
     return name
 
 
 def _registered_aliases(machine):
     return (machine.label, machine.class_name, machine.class_name.rsplit(".", 1)[-1],
             machine.category, machine.display, machine.display_zh)
+
+
+class _SelectorExceptions:
+    """Remember when the catalog alone cannot describe the excluded machines.
+
+    A pipe host can reuse a controller's ID, and signature matching can find
+    a known controller under a new ID. Never export custom names or NBT from
+    the filtered-out records. A compact overflow flag blocks further inference.
+    """
+
+    def __init__(self):
+        self.excluded = set()
+        self.custom_aliases = False
+        self.overflow = False
+
+    def observe(self, te, machine, profile):
+        if self.overflow:
+            return
+        if _legacy_alias(te):
+            self.custom_aliases = True
+        mid = te.get("mID")
+        if machine is not None and profile is not None and profile.machine_for_id(mid) is machine:
+            return
+        if type(mid) is int:
+            self.excluded.add(str(mid))
+        if machine is not None:
+            self.excluded.update(name.casefold() for name in _registered_aliases(machine) if name)
+        self.custom_aliases = True
+        if len(self.excluded) > 256:
+            self.overflow = True
+
+    def summary(self, pending):
+        names = self.excluded | pending.excluded
+        overflow = self.overflow or pending.overflow or len(names) > 256
+        return {"excluded": [] if overflow else sorted(names), "overflow": overflow,
+                "custom_aliases": self.custom_aliases or pending.custom_aliases}
 
 
 def remember_selector(entry, te, machine, extractor):
@@ -609,19 +720,15 @@ def remember_selector(entry, te, machine, extractor):
         source = {}
         if type(te.get("mID")) is int:
             source["mID"] = te["mID"]
-        alias = _legacy_alias(machine, te)
+        alias = _legacy_alias(te)
         if alias:
             source["machineName"] = alias
         if machine is not None:
             source["aliases"] = list(dict.fromkeys(a for a in _registered_aliases(machine) if a))
             source["machineCategory"] = machine.category
-        else:
-            for name in ("machineCategory", "machineClass"):
-                if isinstance(te.get(name), str):
-                    source[name] = te[name]
         entry["source_identity"] = source
     else:
-        alias = _legacy_alias(machine, te)
+        alias = _legacy_alias(te)
         if alias and alias != entry["fields"].get("machineName"):
             entry["machine_alias"] = alias
     if invalid_gt_id(te):
@@ -629,7 +736,8 @@ def remember_selector(entry, te, machine, extractor):
     return entry
 
 
-def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, aliases=(), *, plugin=False) -> bool:
+def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, aliases=(), *,
+                            plugin=False, raw_tile=False) -> bool:
     from ..machines import canonical_machine_name, registry
     wanted = canonical_machine_name(text)
     if not wanted or wanted in ("all", "*"):
@@ -641,6 +749,9 @@ def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, a
     if wanted.removeprefix("-").isdecimal():
         return type(te.get("mID")) is int and te["mID"] == int(wanted)
     if wanted in ("multiblock", "machine", "hatch", "pipe", "storage", "other"):
+        if machine is None and (raw_tile or (plugin and not aliases)):
+            # NBT can contain arbitrary keys named like registration metadata.
+            return False
         category = machine.category if machine is not None else te.get("machineCategory")
         return category == wanted
     # A registered selector always means that machine, even when a plugin
@@ -653,12 +764,12 @@ def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, a
             return wanted in (machine.label, machine.class_name, machine.class_name.rsplit(".", 1)[-1])
         if plugin:
             return wanted in aliases
-        return wanted in (extractor_name, te.get("machineClass"), te.get("machineName"))
+        return wanted == extractor_name or (not raw_tile and wanted == te.get("machineClass"))
     candidates = {extractor_name.casefold()}
     candidates.update(alias.casefold() for alias in aliases if isinstance(alias, str))
     if machine is not None:
         candidates.update(name.casefold() for name in _registered_aliases(machine) if name)
-    legacy = _legacy_alias(machine, te)
+    legacy = _legacy_alias(te)
     if legacy and not (plugin and registered):
         candidates.add(legacy.casefold())
     mte_id = te.get("mID")
@@ -676,10 +787,13 @@ def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, a
     return any(needle in normalise(candidate) for candidate in candidates)
 
 
-def matches_machine(entry, wanted, profile=None):
+def matches_machine(entry, wanted, profile=None, *, live=False):
     """Apply scan's ID, label, class, translation and short-name matching to a saved row."""
     if not entry:
         return False
+    if live and "," in (wanted or ""):
+        from ..live.convert import machine_tokens
+        return any(matches_machine(entry, name, profile) for name in machine_tokens(wanted))
     fields = entry.get("fields") or {}
     label = entry.get("machine") or ""
     identity = entry.get("source_identity")
@@ -725,7 +839,7 @@ def matches_machine(entry, wanted, profile=None):
     if not alias and isinstance(fields.get("extra"), dict):
         alias = fields["extra"].get("machineName")
     if isinstance(alias, str):
-        aliases.append(_legacy_alias(resolved, {"machineName": alias}))
+        aliases.append(_legacy_alias({"machineName": alias}))
     return _matches_machine_filter(wanted, resolved, label, fields, aliases)
 
 
@@ -770,6 +884,8 @@ def collect(
     tentative_ids = set()
     positions = _CandidatePositions()
     pending_positions = _CandidatePositions()
+    exceptions = _SelectorExceptions()
+    pending_exceptions = _SelectorExceptions()
     # An explicit --mte/--machine filter is the user saying "I want this one",
     # so it overrides the default multiblocks-only gate (otherwise asking for a
     # hatch silently returns nothing).
@@ -813,7 +929,7 @@ def collect(
             # Third-party callable that only accepts the tile entity.
             extractor = extractor_for(te)
         target = extractor is not None and (
-            not wanted or _matches_machine_filter(wanted, machine, extractor.name, te,
+            not wanted or _matches_machine_filter(wanted, machine, extractor.name, te, raw_tile=True,
                                                   plugin=not getattr(extractor, "builtin", False)))
         if target and not include_fallback and not explicit:
             if machine is not None and machine.category != "multiblock":
@@ -825,6 +941,8 @@ def collect(
         elif bounds is not None:
             valid = _valid_position(dim, (te.get("x"), te.get("y"), te.get("z")))
         if not target:
+            if report is not None and extractor is not None:
+                (pending_exceptions if replayable else exceptions).observe(te, machine, profile)
             return None
         if bounds is not None and not valid:
             return None
@@ -872,6 +990,7 @@ def collect(
                     # Keep non-GT plugin observations, discard provisional GT ones.
                     provisional = Selection(names, filter_rules)
                     pending_positions = _CandidatePositions()
+                    pending_exceptions = _SelectorExceptions()
                     history.seek(0)
                     for item in pending:
                         if cancel is not None and cancel.is_set():
@@ -906,6 +1025,7 @@ def collect(
             report.update(scan_report())
             report["selection"] = selection.summary(provisional)
             report["identity_observed"] = selection.identity_observed or provisional.identity_observed
+            report["selector_exceptions"] = exceptions.summary(pending_exceptions)
             # An ID common to several versions need not be ambiguous: only
             # different identities make a tie consequential for selection.
             ambiguous_ids = []

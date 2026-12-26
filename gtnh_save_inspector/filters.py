@@ -13,6 +13,8 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, Optional, Tuple
 
+from .core.preview import ambiguous_path, has_preview_marker
+
 OPERATORS = ("<=", ">=", "!=", "==", "=", "<", ">")
 _OPERATOR = re.compile("|".join(map(re.escape, OPERATORS)))
 
@@ -79,6 +81,9 @@ def normalize_measurements(entry):
                 # preserve them across JavaScript and snapshot round trips.
                 return int(value)
         if isinstance(value, (dict, list, tuple)):
+            if "preview_count" not in entry and has_preview_marker(value):
+                # Mark real, user-supplied data shaped like a size marker.
+                entry["preview_count"] = 0
             result = value
             data = value.items() if isinstance(value, dict) else enumerate(value)
             for key, child in data:
@@ -97,6 +102,10 @@ def normalize_measurements(entry):
         if isinstance(fields.get("_preview_hashes"), dict):
             fields = fields.copy()
             entry["preview_hashes"] = fields.pop("_preview_hashes")
+            # New captures preserve dotted-key precedence before truncating.
+            # Keep a count separate from the map so a partially stripped
+            # snapshot cannot pass a strict comparison.
+            entry["preview_count"] = len(entry["preview_hashes"])
             missing.update(fields.pop("_preview_invalid", ()))
         entry["fields"] = clean(fields, "")
     if missing:
@@ -118,13 +127,24 @@ def field_path(fields, field):
     return None
 
 
+def payload_path(entry, field):
+    """Resolve a selector against business fields, independent of row metadata."""
+    path = field_path(entry.get("fields") or {}, field.removeprefix("fields."))
+    if path and not ambiguous_path(entry, path):
+        return path
+    return None
+
+
 def resolve_field(entry: dict, field: str):
-    if field in entry:
-        return entry[field]
     value = entry.get("fields") or {}
-    if field in value:
+    # These keys were added to rows after plugins could already define them.
+    # Historical row selectors (machine, dim, pos, ...) still win by default.
+    if field in entry and not (field in ("extractor", "source_identity", "preview_count")
+                               and field in value):
+        return entry[field]
+    if field in value and not field.startswith("fields."):
         return value[field]
-    path = field_path(value, field)
+    path = payload_path(entry, field)
     if not path:
         return None
     for part in path:

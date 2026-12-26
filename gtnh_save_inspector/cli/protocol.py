@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import math
 import os
 import shutil
 import stat
@@ -13,9 +13,10 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .. import __version__
-from ..config import config_path
-from ..core.snapshot import JS_SAFE_INTEGER, now_iso
+from ..config import config_path, guard_output_directory
+from ..core.snapshot import now_iso
 from ..core.world import ensure_output_target, validate_output_name
+from ..json_wire import wire_numbers
 
 REPORT_FORMAT = 1
 EXIT_CODES = {"PASS": 0, "FAIL": 1, "ERROR": 2, "INCONCLUSIVE": 3}
@@ -29,31 +30,13 @@ def configure_stdio():
 
 
 def _safe_payload(args, payload):
-    """Prepare a JSON value without changing data kept for exact comparisons."""
-    safe_ints = getattr(args, "safe_integers", False)
-    annotate = (safe_ints and isinstance(payload, dict) and "entries" in payload
-                and "snapshot" in payload and "format" in payload)
-    integer_paths = []
-
-    def convert(value, path=None):
-        if isinstance(value, int) and safe_ints and abs(value) > JS_SAFE_INTEGER:
-            if path and path[0] in ("snapshot", "entries"):
-                integer_paths.append(path)
-            return str(value)
-        if isinstance(value, float) and not math.isfinite(value):
-            return None
-        if isinstance(value, (tuple, list)):
-            return [convert(item, path + [i] if path is not None else None)
-                    for i, item in enumerate(value)]
-        if isinstance(value, dict):
-            return {key: convert(item, path + [key] if path is not None else None)
-                    for key, item in value.items()}
-        return value
-
-    result = convert(payload, [] if annotate else None)
-    if integer_paths:
-        result["integer_paths"] = integer_paths
-    return result
+    roots = ()
+    if isinstance(payload, dict) and {"format", "snapshot", "entries"} <= payload.keys():
+        roots = ("snapshot", "entries")  # Also validated by the snapshot loader.
+    elif getattr(args, "command", None) == "diff":
+        roots = ("changes", "meta_diff", "fields", "evidence")  # JSON, JSONL and reports.
+    return wire_numbers(payload, safe_integers=getattr(args, "safe_integers", False),
+                        integer_roots=roots)
 
 
 def _json_text(args, payload):
@@ -104,6 +87,7 @@ def prepare_outputs(args):
     for name, value in outputs.items():
         validate_output_name(value)
         path = Path(value)
+        guard_output_directory(path.parent)
         parent = path.absolute().parent
         while not parent.exists() and parent != parent.parent:
             parent = parent.parent
@@ -153,7 +137,9 @@ def scan_destinations(args):
         for key, path in targets.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             folder = Path(tempfile.mkdtemp(prefix=".gtnh-scan-", dir=path.parent))
-            staged[key] = folder / ("new.gz" if path.suffix.lower() == ".gz" else "new")
+            # Snapshot.save detects compression by the final characters,
+            # including a file named exactly ".gz" (whose Path.suffix is "").
+            staged[key] = folder / ("new.gz" if path.name.lower().endswith(".gz") else "new")
         yield {key: str(path) for key, path in staged.items()}
         # The world scan can be long. Recheck aliases after staging.
         prepare_outputs(args)
@@ -172,7 +158,7 @@ def scan_destinations(args):
             if os.name == "nt":
                 # Publishing can allocate a DOS alias for an output that was
                 # absent during staging. Recheck while rollback is still possible.
-                _check_output_paths(**targets)
+                _check_output_paths(**targets, config=config_path())
     except BaseException as exc:
         args._report_allowed = False
         failed = []
@@ -214,22 +200,43 @@ def report_document(args, payload):
     }
 
 
+def _unchanged_report(target, receipt):
+    """Never correct a verdict that a different caller replaced or edited."""
+    previous, digest = receipt
+    if not target.is_file():
+        return False
+    with target.open("rb") as handle:
+        current = os.fstat(handle.fileno())
+        return (os.path.samestat(previous, current) and current.st_nlink == 1
+                and current.st_size == previous.st_size and current.st_mtime_ns == previous.st_mtime_ns
+                and hashlib.sha256(handle.read(previous.st_size + 1)).digest() == digest)
+
+
 def _write_report(args, payload, *, destination=None):
     """Return the report even when only stdout was requested."""
     doc = report_document(args, payload)
     path = getattr(args, "report", None)
-    if not path or getattr(args, "_report_written", False):
+    # Printing or flushing stdout can fail after a successful file commit.
+    # Only correct a verdict still owned by this invocation.
+    correction = getattr(args, "_verdict_receipt", None) if doc.get("status") == "ERROR" else None
+    if not path or (getattr(args, "_report_written", False) and not correction):
         return doc
     target = Path(destination or path).expanduser()
     ensure_output_target(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if not correction:
+        target.parent.mkdir(parents=True, exist_ok=True)
     fd, staged = tempfile.mkstemp(prefix=".report-", suffix=".tmp", dir=target.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(_json_text(args, doc) + "\n")
+        with os.fdopen(fd, "wb") as stream:
+            data = (_json_text(args, doc) + "\n").encode("utf-8")
+            stream.write(data)
+        receipt = (os.stat(staged), hashlib.sha256(data).digest()) if doc.get("status") != "ERROR" else None
         ensure_output_target(target)
+        if correction and not _unchanged_report(target, correction):
+            return doc
         os.replace(staged, target)
         args._report_written = True
+        args._verdict_receipt = receipt
     finally:
         try:
             os.unlink(staged)
@@ -238,7 +245,7 @@ def _write_report(args, payload, *, destination=None):
     return doc
 
 
-def _error(args, message, code=2, *, reason=None, candidate_pids=None):
+def _error(args, message, code=2, *, reason=None, candidate_pids=None, emit=True):
     payload = {"error": str(message), "code": code}
     args._error_emitted = True
     log = getattr(args, "_plugin_log", None)
@@ -249,7 +256,8 @@ def _error(args, message, code=2, *, reason=None, candidate_pids=None):
     if reason:
         payload["reason"] = reason
     if (getattr(args, "report", None) and getattr(args, "_report_allowed", False)
-            and not getattr(args, "_report_written", False)):
+            and (not getattr(args, "_report_written", False) or
+                 (code == 2 and getattr(args, "_verdict_receipt", None)))):
         try:
             status = {v: k for k, v in EXIT_CODES.items()}[code]
             _write_report(args, {
@@ -261,6 +269,8 @@ def _error(args, message, code=2, *, reason=None, candidate_pids=None):
             payload.update(error="%s (report: %s)" % (message, exc), code=2,
                            reason="report_write_error")
             code = 2
+    if not emit:
+        return code  # The diagnostic stream itself failed, or already reported this error.
     if getattr(args, "json", False) or getattr(args, "jsonl", False):
         print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
     else:

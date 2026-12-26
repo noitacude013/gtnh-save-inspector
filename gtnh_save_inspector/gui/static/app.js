@@ -130,7 +130,26 @@
       const message = payload && payload.error ? payload.error : "HTTP " + response.status;
       throw new Error(message);
     }
+    // Only restore numbers explicitly marked by the server. Decimal strings
+    // in machine fields may contain the very same digits as an integer.
+    for (const keys of payload?.integer_paths || []) {
+      let node = payload;
+      for (const key of keys.slice(0, -1)) {
+        if (!Object.prototype.hasOwnProperty.call(node, key)) throw new Error(t("app.invalidJson"));
+        node = node[key];
+      }
+      const last = keys[keys.length - 1];
+      if (!Object.prototype.hasOwnProperty.call(node, last)) throw new Error(t("app.invalidJson"));
+      node[last] = BigInt(node[last]);
+    }
     return payload;
+  }
+
+  function evidenceText(value, indent) {
+    return JSON.stringify(value, (_, item) => {
+      if (typeof item !== "bigint") return item;
+      return JSON.rawJSON ? JSON.rawJSON(String(item)) : String(item) + "n";
+    }, indent);
   }
 
   function triggerDownload(url, name) {
@@ -242,7 +261,7 @@
 
   function displayValue(value) {
     if (value === undefined) return "—";
-    return typeof value === "object" ? JSON.stringify(value) : String(value);
+    return typeof value === "object" ? evidenceText(value) : String(value);
   }
 
   function dimId(label) {
@@ -289,16 +308,16 @@
 
   function psArgument(text) {
     if (/^[a-zA-Z0-9._-]+$/.test(text)) return text;
-    if (!text.includes('"')) return psLiteral(text);
-    // Windows PowerShell rebuilds the native command line. With whitespace it
-    // supplies outer quotes, so a doubled quote is a literal CRT quote. Without
-    // whitespace a literal quote instead needs a backslash. Preserve runs of
-    // backslashes immediately before quotes in either form.
-    const quoted = /\s/.test(text);
-    const legacy = text.replace(/(\\*)"/g, (_, slashes) =>
-      slashes.repeat(2) + (quoted ? '""' : '\\"'));
-    return "$(if ($PSVersionTable.PSVersion -lt [version]'7.3' -or " +
-      "$PSNativeCommandArgumentPassing -eq 'Legacy') { " + psLiteral(legacy) +
+    if (!text.includes('"') && !(/\s/.test(text) && text.endsWith("\\"))) return psLiteral(text);
+    // Both legacy binders rebuild a native command line. Supply outer quotes
+    // ourselves and double backslashes before each quote, including the last.
+    // 5.1 counts doubled quotes in pairs. PowerShell 7 Legacy skips \".
+    const native = (quote) => psLiteral('"' + text
+      .replace(/(\\*)"/g, (_, slashes) => slashes.repeat(2) + quote)
+      .replace(/\\+$/, (slashes) => slashes.repeat(2)) + '"');
+    return "$(if ($PSVersionTable.PSVersion.Major -eq 5) { " + native('""') +
+      " } elseif ($PSVersionTable.PSVersion -lt [version]'7.3' -or " +
+      "$PSNativeCommandArgumentPassing -eq 'Legacy') { " + native('\\"') +
       " } else { " + psLiteral(text) + " })";
   }
 
@@ -794,6 +813,7 @@
 
   function sortValue(entry, key) {
     const value = field(entry, key);
+    if (typeof value === "bigint") return value;
     if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
     return typeof value === "number" && Number.isFinite(value) ? value : null;
   }
@@ -920,7 +940,7 @@
       .map(
         (key) =>
           '<div class="k">' + esc(key) + '</div><div class="v">' +
-          esc(typeof fields[key] === "string" && /^-?\d{16,}$/.test(fields[key]) ? fields[key] : JSON.stringify(fields[key])) + "</div>"
+          esc(evidenceText(fields[key])) + "</div>"
       )
       .join("");
     const omitted = Object.keys(entry.preview_hashes || {});
@@ -945,7 +965,7 @@
       );
       if (request !== state.detailRequest) return;
       const box = $("detail-raw-box");
-      box.textContent = JSON.stringify(detail.raw, null, 2);
+      box.textContent = rawPreview(detail);
       box.classList.toggle("hidden");
     } catch (error) {
       if (request !== state.detailRequest) return;
@@ -1163,10 +1183,7 @@
   }
 
   function numericDelta(before, after) {
-    // Large NBT integers arrive as text. Do not lose their low digits while
-    // expanding nested field changes into human-readable paths.
-    const integer = (value) => Number.isSafeInteger(value) ||
-      (typeof value === "string" && /^-?\d{16,}$/.test(value));
+    const integer = (value) => Number.isSafeInteger(value) || typeof value === "bigint";
     if (integer(before) && integer(after)) return BigInt(after) - BigInt(before);
     if (typeof before === "number" && typeof after === "number") return after - before;
     return null;
@@ -1191,7 +1208,8 @@
     }
     const difference = delta ?? numericDelta(before, after);
     const suffix = difference == null ? "" : " (" + (difference > 0 ? "+" : "") + difference + ")";
-    lines.push(path + " " + displayValue(before) + " → " + displayValue(after) + suffix);
+    const label = (value) => typeof value === "string" ? JSON.stringify(value) : displayValue(value);
+    lines.push(path + " " + label(before) + " → " + label(after) + suffix);
   }
 
   function changeText(change) {
@@ -1262,7 +1280,7 @@
     $("snap-scope").textContent = comparisonText(result.comparison, changes);
     const metaDiff = result.meta_diff || {};
     $("snap-meta").classList.toggle("hidden", !Object.keys(metaDiff).length);
-    $("snap-meta-body").textContent = JSON.stringify(metaDiff, null, 2);
+    $("snap-meta-body").textContent = evidenceText(metaDiff, 2);
     const rows = tablePage("snap", changes, true);
     if (state.diffEntry && !rows.includes(state.diffEntry)) closeHistory();
     changeRows($("snap-table"), rows, (entry) => entry === state.diffEntry, showHistory);
@@ -1309,12 +1327,17 @@
       });
       api("/api/snapshots/entry?" + params).then((data) => {
         if (request !== state.historyRequest) return;
-        box.textContent = data.entry ? JSON.stringify(data.entry, null, 2) : t("snap.absent");
+        box.textContent = data.entry ? evidenceText(data.entry, 2) : t("snap.absent");
       }).catch((error) => {
         if (request === state.historyRequest) box.textContent = t("app.error") + " · " + error.message;
       });
     }
     $("snap-detail").scrollIntoView?.({ block: "nearest" });
+  }
+
+  function rawPreview(detail) {
+    const note = detail.position_scope === "chunk" ? t("browse.chunkPreview") + "\n\n" : "";
+    return note + evidenceText(detail.raw, 2);
   }
 
   async function readCurrent() {
@@ -1328,7 +1351,7 @@
     box.textContent = t("app.loading");
     try {
       const result = await api("/api/entry?" + params);
-      if (request === state.currentRequest) box.textContent = JSON.stringify(result.raw, null, 2);
+      if (request === state.currentRequest) box.textContent = rawPreview(result);
     } catch (error) {
       if (request === state.currentRequest) box.textContent = t("app.error") + " · " + error.message;
     }
@@ -1593,7 +1616,7 @@
     $("inspect-result").textContent = t("app.loading");
     try {
       const result = await api("/api/probe/" + kind, { method: "POST", body });
-      if (request === state.inspectRequest) $("inspect-result").textContent = JSON.stringify(result, null, 2);
+      if (request === state.inspectRequest) $("inspect-result").textContent = evidenceText(result, 2);
       if (result.watch_resumed) toast(t("live.watchResumed"));
       else if (result.watch_stopped) toast(t("live.watchStopped"), true);
     } catch (error) {

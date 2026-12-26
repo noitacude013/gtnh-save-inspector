@@ -52,6 +52,11 @@ returns only custom fields.
 
 - `matches(te)` is called for every TileEntity, so keep it cheap and reliable.
 - Return a dictionary with nonempty string keys and JSON-serialisable values.
+  Reserve `_preview_hashes` and `_preview_invalid` for the built-in extractors.
+  Use `fields.extractor` or `fields.source_identity` to select plugin fields
+  with the same names as metadata. Use string keys in nested objects too.
+  Numeric keys become JSON strings before filtering. Mixed numeric and
+  string keys in one object are rejected.
   Use `None` for missing fields. A plugin exception produces exit code 2 with
   `reason=plugin_error`. In JSON mode incidental plugin output is captured as a
   bounded diagnostic on stderr.

@@ -91,7 +91,7 @@ DECODER_RENAMES = {
 # --------------------------------------------------------------------------- #
 # shared value shapes
 # --------------------------------------------------------------------------- #
-def fluid_from_tag(tag):
+def fluid_from_tag(tag, *, used=None):
     """Forge 1.7.10 ``FluidStack.writeToNBT`` uses ``FluidName``/``Amount``.
 
     Also accepts the already-normalised ``{"name", "amount"}`` shape so a
@@ -99,13 +99,15 @@ def fluid_from_tag(tag):
     """
     if not isinstance(tag, dict):
         return None
-    name = tag.get("FluidName") or tag.get("fluid") or tag.get("Fluid")
-    amount = tag.get("Amount", tag.get("amount"))
-    if name is None and "name" in tag and "amount" in tag and "count" not in tag:
-        name = tag.get("name")
-    if name is None:
+    name = next((key for key in ("FluidName", "fluid") if tag.get(key)), "Fluid")
+    amount = "Amount" if "Amount" in tag else "amount"
+    if tag.get(name) is None and "amount" in tag and "count" not in tag:
+        name = "name"
+    if tag.get(name) is None:
         return None
-    return {"name": name, "amount": amount}
+    if used is not None:
+        used.update((name, amount))
+    return {"name": tag[name], "amount": tag.get(amount)}
 
 
 def _drop_children(fields, prefix):
@@ -137,27 +139,45 @@ def _coordinates(fields, container, target):
         fields[target] = coordinates
 
 
-def item_from_tag(tag):
+def item_from_tag(tag, *, used=None):
     if not isinstance(tag, dict):
         return None
     if "id" not in tag and "Item" not in tag:
         return None
-    item_id = tag.get("id")
-    if item_id is None:
-        item_id = tag.get("Item")
-    if not isinstance(item_id, (str, int)):
+    item_id = "id" if tag.get("id") is not None else "Item"
+    if not isinstance(tag.get(item_id), (str, int)):
         return None
+    damage = "Damage" if "Damage" in tag else "damage"
+    count = "Count" if "Count" in tag else "count"
+    if used is not None:
+        used.update((item_id, damage, count))
     return {
-        "id": item_id,
-        "damage": tag.get("Damage", tag.get("damage", 0)),
-        "count": tag.get("Count", tag.get("count", 1)),
+        "id": tag[item_id],
+        "damage": tag.get(damage, 0),
+        "count": tag.get(count, 1),
     }
+
+
+# A cover or result can have an 'id' without being an inventory stack.
+_NON_STACK_TAGS = frozenset(("gt.covers", "shutDownReason", "checkRecipeResult"))
+
+
+def split_stack(name, tag):
+    """Separate the raw fields a Forge stack decoder displays from those it drops."""
+    if name in _NON_STACK_TAGS:
+        return tag, None
+    used = set()
+    if fluid_from_tag(tag, used=used) is None and item_from_tag(tag, used=used) is None:
+        return tag, None
+    visible = {key: value for key, value in tag.items() if key in used}
+    omitted = {key: value for key, value in tag.items() if key not in used}
+    return visible, omitted
 
 
 def _normalise_tags(fields):
     """Replace raw Forge compound shapes with compact dicts."""
     for key, value in list(fields.items()):
-        if isinstance(value, dict):
+        if isinstance(value, dict) and key not in _NON_STACK_TAGS:
             fluid = fluid_from_tag(value)
             if fluid is not None:
                 fields[key] = fluid

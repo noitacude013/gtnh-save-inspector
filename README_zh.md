@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.1 命令手册
+# GTNH Save Inspector v1.3.2 命令手册
 
 [返回首页](README.md) · [GUI 图解](README.md#gui) · [AI 调用指南](README.md#ai) · [English](README_en.md)
 
@@ -64,7 +64,7 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 
 普通浏览可按位置跳过无关区块。`check --world` 和带 `--strict`、`--report` 或 `--out` 的扫描会核对所选维度内的区块，防止漏掉放错位置的记录。`--limit`、`--top` 的早停规则仍生效。
 
-条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。支持 `stored.fluid.hydrogen` 这样的路径，实际带点的键优先。
+条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。支持 `stored.fluid.hydrogen` 这样的路径，实际带点的键优先。预览截断导致路径有歧义时，字段按不可用处理。用 `fields.extractor` 或 `fields.source_identity` 明确选择插件的同名字段。
 
 大整数和十进制阈值按数值比较。双精度读数恰好表示 64 位有符号大整数时，按其精确整数值输出和比较。布尔值用 `true` 或 `false`。`NaN` 和无穷大会标为不可用，包括预览省略的部分。
 
@@ -83,7 +83,9 @@ gtnh-inspect show --world tests/fixtures/world --dim 0 --pos "1,49,1" --fields p
 gtnh-inspect dump --world tests/fixtures/world --dim 0 --pos "1,49,1" --max-items 32 --json
 ```
 
-`show` 查看提取后的字段。`dump` 查看原始 NBT 预览，`--max-items` 默认 64。两者都支持 `--profile`。省略维度时默认取首个命中。`--strict` 要求坐标唯一。`show --strict` 还会核对字段可用性和机型版本歧义。遇到 `ambiguous_profile` 时指定 `--profile`。单点未找到返回 2。要断言不存在，用 `check --expect-count 0`。
+`show` 查看提取后的字段。`dump` 查看原始 NBT 预览，`--max-items` 默认 64。两者都支持 `--profile`。省略维度时默认取首个命中。
+
+`--strict` 会检查所选维度的所有区块，确认坐标唯一。遇到重复、错位或区块读取失败时返回 3。大存档建议指定 `--dim`。`show --strict` 还会核对字段和机型版本。遇到 `ambiguous_profile` 时指定 `--profile`。单点未找到返回 2。要断言不存在，用 `check --expect-count 0`。
 
 ## 5. 批量扫描与分页
 
@@ -130,13 +132,15 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 
 只写 `check --snapshot 文件` 会检查已保存的记录。指定新目标时，必须能证明新范围没有扩大。比如原快照筛选了 `progress>100`，复验 `progress>200` 有效。改成 `progress>0` 需要重扫。新增机型、维度或坐标时，请一并保留原筛选条件。
 
+按机型筛过的旧快照可能缺少 `scope.selector_exceptions`。改用新 ID 或别名时，如果无法排除其他同名、同 ID 机器，工具会返回 3。可以按原条件复验，或用 `scan --all --strict --out` 重采。
+
 遇到 `unknown_machine`，先用 `machines --query` 核对机型拼写。遇到 `target_not_covered`，请直接扫描目标，或用 `scan --all` 重新采集。`missing_fields` 表示缺少判断所需的字段。
 
 | 其他原因 | 处理 |
 |---|---|
-| `scope_conflict` | 记录与声明的数量、位置或筛选条件矛盾。用原始存档重新生成快照 |
+| `scope_conflict` | 记录与声明的数量、位置、机型或筛选条件矛盾。核对 ID、类别和版本，再重新采集 |
 | `unverified_world` | 世界头无效或缺失。核对路径和 `level.dat` |
-| `unverified_chunks` | 有区块未核实，不能据此断言不存在。改用 `check --world`，或用 `scan --strict --out` 重新采集 |
+| `unverified_chunks` | 有区块未核实，零命中和非零数量都无法确认。改用 `check --world`，或用 `scan --strict --out` 重新采集 |
 | `ambiguous_dims` | 数字 ID 对应多个维度目录。改用明确目录名 |
 | `invalid_fields` | 存在无效读数。查看 `invalid_fields` 中的路径 |
 | `plugins_mismatch` | 两次采集的插件不同。使用相同插件重新采集 |
@@ -168,7 +172,9 @@ gtnh-inspect diff --a baseline.json --b after.json --ignore idleSinceStop --allo
 
 比较按维度和方块坐标对齐。`comparison.status` 为 `comparable`、`partial` 或 `unknown`。先检查 `reasons`、`duplicates`、`unobserved` 和 `unobserved_fields`，再看 `changes` 中的 `before`、`after`、`delta`。断言在忽略指定字段后、分页前执行。`--jsonl` 每行一条变化。
 
-长字段只显示预览。新快照用 `preview_hashes` 核对省略内容，变化路径以 `.__omitted__` 结尾。旧快照缺摘要时留意 `preview_warning` 和 `preview_unverified`。要检查省略部分的具体值，请用 `dump` 或专用提取器。两份快照都记录世界指纹且不匹配时，比较会提示来源不同。
+`--ignore` 和 `--allow-field` 同样优先匹配带点的字面键。若存在字面键 `foo.bar`，允许它变化不会放行嵌套对象 `foo` 下的 `bar`。
+
+长字段只显示预览。`preview_count` 记录摘要数，`preview_hashes` 核对省略内容，变化路径以 `.__omitted__` 结尾。摘要缺失或旧版预览无法核实时，`comparison.preview_unverified` 会标出数量。此时严格比较返回 3，请用同一新版工具重新采集。检查具体值可用 `dump` 或专用提取器。两份快照都记录世界指纹且不匹配时，比较会提示来源不同。
 
 摘要路径里的字面点号写成 `%2E`。例如 `extra.box%2Esub` 是一个含点号的键，`extra.box.sub` 是两层键。忽略父字段时也会忽略它下面的数组变化。
 
@@ -230,6 +236,8 @@ gtnh-inspect probe stop --pid 12345 --json
 
 `--timeout` 限制采样窗口。窗口内写完的帧可稍后处理，超时后产生的帧不能触发命中。慢盘可能让命令稍晚返回。同一维度的冲突坐标不会因机型筛选或数量上限而变为可靠证据。
 
+在线多选如 `hatch,15410` 可以单独复验 `15410`。未登记的 JVM 类名前缀和后缀区分大小写，复验时保留原拼写。精确查找优先用数字 ID。
+
 达到 `--max` 时，符合 `--where` 的机器可能还没被采到。先缩小机型和维度，再酌情提高上限。`--require-match` 下，可靠命中为 0，观察充分但没命中为 1，执行错误为 2，样本不足、没有目标或证据不全为 3。外部停止和被另一会话接管共用 `stopped_or_superseded`。
 
 探针只能读取已加载维度和区块。没有在线记录不能证明存档里没有这台机器。达到上限时，`--changes` 只比较两帧中能可靠对齐的坐标。`--min-delta` 只过滤数值变化，开关状态仍会显示。普通监控在没有样本或未达到指定样本数时被停止，返回 1。
@@ -266,11 +274,11 @@ gtnh-inspect config unset profile
 
 ## 10. AI 读取结果
 
-1. 先判断退出码。`0` 代表执行成功，`1` 代表断言未满足或在线查询无结果，`2` 代表参数或执行错误，`3` 代表证据不足。
+1. 等进程结束再判断退出码。`0` 代表执行成功，`1` 代表断言未满足或在线查询无结果，`2` 代表参数或执行错误，`3` 代表证据不足。即使已读到 `PASS`，进程非零退出时也不能通过验收。
 2. 普通查询可能返回 `PARTIAL` 和退出码 0。做自动验收用 `check`、`diff --max-changes`、`probe watch --require-match` 或离线 `--strict`。
 3. `--json` 和 `--jsonl` 的错误、警告写到标准错误，一行一个 JSON 对象。判定失败时仍可能有标准输出，两个流要分别读取。
 4. 每次测试使用新路径。参数解析失败或输出路径冲突时可能没有新报告，旧文件不能代表本次结果。
 5. 报告的 `report_format` 为 1。读取 `status`、`reason`、`expectations`、`observations`、`scope` 或 `comparison`、`evidence`。执行错误可能只有错误信息。
-6. `--safe-integers` 处理绝对值大于 `9007199254740991` 的整数。完整的 `scan --json` 会用 `integer_paths` 标记转为字符串的整数。保留该标记，回读即可恢复数值。常规验收优先使用 `--out`。
+6. `--safe-integers` 将绝对值大于 `9007199254740991` 的整数转为十进制字符串。完整的 `scan --json` 和 `diff` 结果用 `integer_paths` 标记转换位置。路径从当前对象开始，`diff --jsonl` 则从每行开始。只还原标记的值，保留原有字符串。保存快照优先用 `--out`。
 
 输出文件放在存档目录外。快照、CSV、报告、历史和日志使用不同路径。不要使用文件符号链接或以点、空格结尾的 Windows 文件名。一次扫描写多份文件时会先暂存，失败时尝试恢复旧文件。快照与报告可能包含坐标、物品和本机路径，分享前请检查内容。

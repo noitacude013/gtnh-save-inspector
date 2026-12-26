@@ -44,6 +44,19 @@ def _plugin_io(log):
             yield
 
 
+def _field_values(value):
+    """Use the same object keys in memory, JSON and safe-integer paths."""
+    if isinstance(value, dict):
+        # The JSON encoder accepts numeric object keys but writes them as
+        # strings. Non-finite keys cannot identify a field, unlike non-finite
+        # readings which are later reported in invalid_fields.
+        return {(key if isinstance(key, str) else json.dumps(key, allow_nan=False)):
+                _field_values(child) for key, child in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_field_values(child) for child in value]
+    return value
+
+
 class _Plugin:
     """Keep plugin faults distinct from test verdicts and legacy TypeError fallback."""
 
@@ -71,10 +84,14 @@ class _Plugin:
                 raise TypeError("expected a dictionary of fields")
             if any(not isinstance(key, str) or not key for key in result):
                 raise TypeError("expected non-empty field names")
+            for key in ("_preview_hashes", "_preview_invalid"):
+                if key in result:
+                    raise TypeError("reserved extractor field %r" % key)
             # Detect cycles, invalid values and incomparable nested keys at
             # the plugin boundary, before any output has been published.
-            json.dumps(result, sort_keys=True)
-            return result
+            # Mixed numeric and string keys could collide after conversion.
+            json.dumps(result, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            return _field_values(result)
         except (Exception, SystemExit) as exc:
             raise PluginError("%s.%s failed (%s): %s" %
                               (self.name, method, type(exc).__name__, exc)) from exc

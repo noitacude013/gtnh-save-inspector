@@ -11,8 +11,8 @@ from __future__ import annotations
 import re
 from typing import Iterable, Optional, Tuple
 
-PERSONAL_RE = re.compile(r"PERSONAL_DIM_(-?\d+)$")
-DIM_RE = re.compile(r"DIM_?(-?\d+)$")
+PERSONAL_RE = re.compile(r"PERSONAL_DIM_(-?\d+)$", re.IGNORECASE | re.ASCII)
+DIM_RE = re.compile(r"DIM_?(-?\d+)$", re.IGNORECASE | re.ASCII)
 INT_RE = re.compile(r"-?\d+$")
 
 OVERWORLD_ID = 0
@@ -64,6 +64,9 @@ def resolve_dim(name: str, folders: Iterable[str]) -> str:
     folders = list(folders)
     if name in folders:
         return name
+    spellings = [folder for folder in folders if folder.casefold() == name.casefold()]
+    if len(spellings) == 1:
+        return spellings[0]
     dimension_id = dimension_id_of(name)
     if dimension_id is not None:
         candidate = label_for_id(dimension_id, folders)

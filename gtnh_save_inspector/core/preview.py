@@ -59,7 +59,7 @@ def fingerprint(value, *, invalid=None, path=None):
     return digest.hexdigest()
 
 
-def _has_marker(value):
+def has_preview_marker(value):
     """Older captures only recorded size markers on the displayed value."""
     if isinstance(value, dict):
         if isinstance(value.get("..."), str) and re.fullmatch(r"[1-9][0-9]* more", value["..."]):
@@ -70,12 +70,33 @@ def _has_marker(value):
             and bool(re.fullmatch(r"\.\.\. [1-9][0-9]* more", value[-1])))
 
 
+def ambiguous_path(entry, path):
+    """A pre-1.3.2 truncated dict may have hidden a preferred literal key."""
+    if len(path) < 3 or "preview_count" in entry:
+        return False
+    node = entry.get("fields")
+    hashes = entry.get("preview_hashes") or {}
+    parent = ""
+    # For a.b.c, only truncating 'a' could hide 'b.c'. A direct child
+    # (the last component) always wins if it is visible.
+    for key in path[:-2]:
+        node = node[key]
+        parent = child_path(parent, key)
+        if parent in hashes or unquote(parent) in hashes or has_preview_marker(node):
+            return True
+    return False
+
+
 def preview_unknown(entry, name):
     """Whether a missing path may have been omitted rather than absent."""
-    from ..filters import resolve_field
+    from ..filters import field_path, resolve_field
 
     if resolve_field(entry, name) is not None:
         return False
+    name = name.removeprefix("fields.")
+    path = field_path(entry.get("fields") or {}, name)
+    if path and ambiguous_path(entry, path):
+        return True
     paths = entry.get("preview_hashes") or {}
     parent = name.rpartition(".")[0]
     while parent:
@@ -83,14 +104,17 @@ def preview_unknown(entry, name):
             return True
         container = resolve_field(entry, parent)
         if container is not None:
-            return _has_marker(container)
+            return "preview_count" not in entry and has_preview_marker(container)
         parent = parent.rpartition(".")[0]
     return False
 
 
 def _markers(value, path):
-    if _has_marker(value):
-        yield path
+    marker = has_preview_marker(value)
+    if path and (marker or isinstance(value, dict) and "..." in value):
+        # A literal '...' may have occupied the display marker slot. It can
+        # identify a legacy digest, but is not itself proof of truncation.
+        yield path, marker
     if isinstance(value, dict):
         for name, item in value.items():
             if isinstance(item, (dict, list)):
@@ -109,7 +133,7 @@ def _mask_path(fields, name):
         if isinstance(node, dict):
             if name in node:
                 return child_path(path, name)
-            key = re.split(r"\.|\[[0-9]+\]", name, 1)[0]
+            key = re.split(r"\.|\[[0-9]+\]", name, maxsplit=1)[0]
             if key not in node:
                 break
             path = child_path(path, key)
@@ -142,19 +166,36 @@ def _preview_masks(path, before, after):
     return masks
 
 
-def _capture_hashes(entry, legacy, missing):
+def _capture_hashes(entry, version, missing):
+    """Read canonical paths and audit each omission, not just the first."""
     hashes = entry.get("preview_hashes") or {}
-    if not hashes:
-        missing.update(_markers(entry.get("fields"), ""))
+    expected = entry.get("preview_count")
+    if version not in ("1.3", "1.3.1") and type(expected) is int and expected == len(hashes):
+        # A literal NBT field can look exactly like a display marker. New
+        # writers explicitly record zero for such untruncated payloads.
         return hashes
-    if not legacy:
-        return hashes
+    fields = entry.get("fields") or {}
+    if (version in ("1.3", "1.3.1") and entry.get("machine") == "MTEResearchStation"
+            and isinstance(fields.get("heldItem"), dict)
+            and {"id", "damage", "count"} <= fields["heldItem"].keys()):
+        # An older item decoder discarded visible custom tags even when
+        # there was no truncation marker. Its tail digest cannot recover them.
+        missing.add("heldItem")
 
-    # 1.3 joined raw keys with dots. Reconstruct unique paths from the visible
-    # markers. If multiple markers shared one digest the lost one is unknowable.
+    # 1.3 joined all keys verbatim. 1.3.1 escaped the children only. A
+    # collision cannot be disambiguated after one digest has been overwritten.
+    markers = set()
     paths = {}
-    for marker in _markers(entry.get("fields"), ""):
-        paths.setdefault(unquote(marker), []).append(marker)
+    for marker, omitted in _markers(fields, ""):
+        if omitted:
+            markers.add(marker)
+        name = marker
+        if version == "1.3":
+            name = unquote(marker)
+        elif version == "1.3.1":
+            root, dot, tail = marker.partition(".")
+            name = unquote(root) + dot + tail
+        paths.setdefault(name, []).append(marker)
     result = {}
     for name, digest in hashes.items():
         candidates = paths.get(name, [name])
@@ -162,22 +203,104 @@ def _capture_hashes(entry, legacy, missing):
             result[candidates[0]] = digest
         else:
             missing.update(candidates)
+    omitted = markers - result.keys()
+    missing.update(omitted)
+    if "preview_count" in entry and (type(expected) is not int or expected != len(hashes)):
+        # A normalized stack or a real '...' key can lack a visible marker.
+        if not omitted:
+            missing.add("<unlisted>")
     return result
 
 
-def preview_changes(before, after, comparison, *, legacy=(False, False)):
-    """Compare unprojected previews without inferring a removal from old formats."""
+def _align_previews(left, right, path, common, missing):
+    """Compare only mutually visible keys after a change of truncation order."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        a, b = left.copy(), right.copy()
+        if path in common and left.keys() != right.keys():
+            missing.add(path)
+            for key in left.keys() - right.keys():
+                del a[key]
+            for key in right.keys() - left.keys():
+                del b[key]
+        for key in a.keys() & b.keys():
+            if isinstance(a[key], (dict, list)):
+                a[key], b[key] = _align_previews(a[key], b[key], child_path(path, key),
+                                                 common, missing)
+        return a, b
+    if isinstance(left, list) and isinstance(right, list):
+        a, b = left.copy(), right.copy()
+        for index in range(min(len(a), len(b))):
+            a[index], b[index] = _align_previews(a[index], b[index], "%s[%d]" % (path, index),
+                                                 common, missing)
+        return a, b
+    return left, right
+
+
+def _align_legacy_text(left, right, old_left, old_right, comparison):
+    """A lossy reading cannot establish a change. Keep verifiable siblings."""
+    from .nbt import legacy_text_loss
+
+    if (old_left and legacy_text_loss(left)) or (old_right and legacy_text_loss(right)):
+        comparison["unobserved_fields"] += 1
+        return None, None
+    if isinstance(left, dict) and isinstance(right, dict):
+        a, b = left.copy(), right.copy()
+        if ((old_left and any(map(legacy_text_loss, left)))
+                or (old_right and any(map(legacy_text_loss, right)))):
+            # A damaged key may correspond to a differently named sibling
+            # on the other side. Only compare unambiguous common keys.
+            unmatched = left.keys() ^ right.keys()
+            unmatched.update(k for k in left.keys() & right.keys() if legacy_text_loss(k))
+            comparison["unobserved_fields"] += len(unmatched)
+            for key in unmatched:
+                a.pop(key, None)
+                b.pop(key, None)
+        for key in a.keys() & b.keys():
+            a[key], b[key] = _align_legacy_text(a[key], b[key], old_left, old_right, comparison)
+        return a, b
+    if isinstance(left, list) and isinstance(right, list):
+        a, b = left.copy(), right.copy()
+        for index in range(min(len(a), len(b))):
+            a[index], b[index] = _align_legacy_text(a[index], b[index], old_left, old_right, comparison)
+        return a, b
+    return left, right
+
+
+def preview_changes(before, after, comparison, *, versions=(None, None)):
+    """Return omitted changes and the two comparable portions of visible data."""
     missing = set()
-    old = _capture_hashes(before, legacy[0], missing)
-    new = _capture_hashes(after, legacy[1], missing)
+    old = _capture_hashes(before, versions[0], missing)
+    new = _capture_hashes(after, versions[1], missing)
+    left, right = before.get("fields") or {}, after.get("fields") or {}
+    old_left, old_right = (version in ("1.3", "1.3.1") and bool(entry.get("invalid_fields"))
+                           and not entry.get("extractor")
+                           for version, entry in zip(versions, (before, after)))
+    if old_left or old_right:
+        left, right = _align_legacy_text(left, right, old_left, old_right, comparison)
+    if versions[0] != versions[1] and old and new:
+        common = old.keys() & new.keys()
+        left, right = _align_previews(left, right, "", common, missing)
+        # Pre-1.3.2 reason aliases came from the bounded preview. A lost
+        # alias at that boundary is not evidence that the machine changed.
+        for root, alias in (("shutDownReason", "shutdown"), ("checkRecipeResult", "checkRecipe")):
+            if root in common and (left.get(alias) is None) != (right.get(alias) is None):
+                missing.add(root)
+                left.pop(alias, None)
+                right.pop(alias, None)
+        # A child preview present on only one side may have moved into the
+        # other side's hidden parent. Avoid inventing an addition or removal.
+        for path in old.keys() ^ new.keys():
+            if any(path.startswith((parent + ".", parent + "[")) for parent in missing):
+                missing.add(path)
+    if "<unlisted>" in missing:
+        missing.update(old.keys() ^ new.keys())
     if missing:
         comparison["preview_unverified"] = comparison.get("preview_unverified", 0) + len(missing)
         comparison["unobserved_fields"] += len(missing)
-        comparison["preview_warning"] = "older previews lack fingerprints for omitted values"
-        lost_digest = (len(old) < len(before.get("preview_hashes") or {}) or
-                       len(new) < len(after.get("preview_hashes") or {}))
-        if (lost_digest or missing.intersection(old.keys() | new.keys())) and comparison["status"] == "comparable":
+        comparison["preview_warning"] = "missing or incompatible preview evidence; recapture both inputs"
+        if comparison["status"] == "comparable":
             comparison["status"] = "partial"
+        if "preview_unverified" not in comparison["reasons"]:
             comparison["reasons"].append("preview_unverified")
     changes = {}
     for path in sorted((old.keys() | new.keys()) - missing):
@@ -187,4 +310,4 @@ def preview_changes(before, after, comparison, *, legacy=(False, False)):
                 "preview_path": path,
                 "preview_masks": _preview_masks(path, before, after),
             }
-    return changes
+    return changes, left, right
