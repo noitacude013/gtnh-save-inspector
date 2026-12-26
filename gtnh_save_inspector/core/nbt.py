@@ -45,8 +45,8 @@ class NbtError(ValueError):
 
 
 def legacy_text_loss(value):
-    """Old UTF-8 replacement decoding lost all six bytes of a Java surrogate pair."""
-    return isinstance(value, str) and "\ufffd" * 6 in value
+    """Old decoding lost two bytes for Java NUL and six for a surrogate pair."""
+    return isinstance(value, str) and "\ufffd\ufffd" in value
 
 
 def legacy_text_gaps(value, path=""):

@@ -101,6 +101,7 @@ class WatchResult:
         self.reasons = set()
         self.scope = None
         self.agent_status = None
+        self.interrupted = False
         self.match_count = 0
         self.evidence = {}
 
@@ -110,6 +111,16 @@ class WatchResult:
             # A later valid observation must not hide a gap in the window.
             # Only machine frames contribute to samples and partial_samples.
             self.reasons.add("incomplete_sample")
+            self.interrupted = True
+            if self.scope is not None:
+                self.annotate_scope(self.scope)
+
+    def annotate_scope(self, scope):
+        """Keep a gap visible in saved evidence after the server recovers."""
+        if self.interrupted:
+            scope["status"] = "partial"
+            if "incomplete_sample" not in scope["reasons"]:
+                scope["reasons"].append("incomplete_sample")
 
     def observe(self, scope, entries, matched, rules):
         self.scope = scope
@@ -122,6 +133,7 @@ class WatchResult:
         if scope["status"] != "complete":
             self.partial += 1
             self.reasons.update(scope.get("reasons") or ["incomplete_scope"])
+        self.annotate_scope(scope)
         if rules and self.args.report and entries:
             self.evidence.update(
                 tick=scope["tick"], time=scope["time"],
@@ -139,6 +151,8 @@ class WatchResult:
                 return "INCONCLUSIVE", "incomplete_sample"
             if "identity_conflict" in self.reasons:
                 return "INCONCLUSIVE", "identity_conflict"
+            if "invalid_fields" in self.reasons:
+                return "INCONCLUSIVE", "invalid_fields"
             if end == "process_exit" or not self.samples or self.samples < args.samples:
                 return "FAIL", end
             return "PASS", end
@@ -149,8 +163,8 @@ class WatchResult:
         if self.all_unloaded and not self.with_targets and self.reasons == {"missing_dims"}:
             return "INCONCLUSIVE", "no_target"
         if self.reasons:
-            for reason in ("incomplete_sample", "identity_conflict", "missing_dims", "duplicate_positions",
-                           "invalid_positions", "sample_limit", "missing_fields"):
+            for reason in ("incomplete_sample", "identity_conflict", "invalid_fields", "missing_dims",
+                           "duplicate_positions", "invalid_positions", "sample_limit", "missing_fields"):
                 if reason in self.reasons:
                     return "INCONCLUSIVE", reason
             return "INCONCLUSIVE", "incomplete_scope"
@@ -174,6 +188,8 @@ class WatchResult:
                 message = "probe did not read the entire sample"
             elif reason == "identity_conflict":
                 message = "conflicting live machine IDs; check the selected --profile"
+            elif reason == "invalid_fields":
+                message = "the probe could not read all live values"
             elif reason in ("stopped_or_superseded", "agent_done", "interrupted"):
                 message = "probe ended early after %d sample(s): %s" % (self.samples, reason)
             elif status == "FAIL":

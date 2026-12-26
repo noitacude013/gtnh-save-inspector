@@ -48,6 +48,13 @@ record the ordered plugin names, priorities and source fingerprints. If these di
 For a GT machine, the scanner preserves the original numeric ID even if the plugin
 returns only custom fields.
 
+Keep the original `--machine` selector when checking a filtered snapshot.
+A plugin can emit the same `machineName` for multiple registrations. Use
+`scan --all --strict --out` for queries across those registrations.
+Use `fields.level` to select `level` and `fields.fields.level` for the literal
+key `fields.level`. Compact snapshots keep null keys that shadow a nested
+path, an array element or row metadata.
+
 ## Rules
 
 - `matches(te)` is called for every TileEntity, so keep it cheap and reliable.

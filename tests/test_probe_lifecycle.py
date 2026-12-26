@@ -214,13 +214,13 @@ public class ProbeFilterHarness {
     static class Child extends Addon {}
     public static void main(String[] args) throws Exception {
         Child good = new Child();
-        if (!LiveProbeAgent17.isGregTechTile(good)
-            || !LiveProbeAgent17.isGregTechTile(new gregtech.api.metatileentity.BaseMetaPipeEntity())
-            || LiveProbeAgent17.isGregTechTile(new BaseMetaTileEntity())
-            || LiveProbeAgent17.isGregTechTile(new BaseMetaPipeEntity())
-            || LiveProbeAgent17.isGregTechTile(null)) throw new AssertionError("host");
-        LiveProbeAgent17.agentmain(args[0], null);
-        LiveProbeAgent17.Session session = LiveProbeAgent17.current;
+        if (!LiveProbeAgent18.isGregTechTile(good)
+            || !LiveProbeAgent18.isGregTechTile(new gregtech.api.metatileentity.BaseMetaPipeEntity())
+            || LiveProbeAgent18.isGregTechTile(new BaseMetaTileEntity())
+            || LiveProbeAgent18.isGregTechTile(new BaseMetaPipeEntity())
+            || LiveProbeAgent18.isGregTechTile(null)) throw new AssertionError("host");
+        LiveProbeAgent18.agentmain(args[0], null);
+        LiveProbeAgent18.Session session = LiveProbeAgent18.current;
         if (session.maxMachines != 3 || session.samplesLeft != 1 || session.intervalMs != 100
             || !session.filter.matches(good, new Object())) throw new AssertionError("options");
         good.mID = 202;

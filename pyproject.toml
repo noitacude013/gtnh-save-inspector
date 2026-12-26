@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gtnh-save-inspector"
-version = "1.3.2"
+version = "1.3.3"
 description = "Read-only inspector for GregTech: New Horizons (1.7.10) Anvil world saves: machine state, progress and chunk metadata."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -35,7 +35,7 @@ include = ["gtnh_save_inspector*"]
 
 [tool.setuptools.package-data]
 gtnh_save_inspector = [
-    "live/agent/live-probe-17.jar",
+    "live/agent/live-probe-18.jar",
     "data/profiles/*.json",
     "live/agent/attach/*.class",
     "gui/static/*",

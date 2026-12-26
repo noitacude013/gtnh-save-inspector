@@ -3,15 +3,31 @@
 from __future__ import annotations
 
 from collections import Counter
+import re
 
 from ..core.identity import registered_identity_ok
 from ..core.snapshot import _entry_key
 from ..machines import registry
 
 
+def runtime_names(entry):
+    """Validate Java simple and binary names, including nested/local classes."""
+    simple = entry.get("runtime_class")
+    full = entry.get("runtime_full_class")
+    if not (isinstance(simple, str) and simple and isinstance(full, str) and full):
+        return None
+    tail = full.rsplit(".", 1)[-1]
+    if tail == simple or ("$" in tail and re.fullmatch(r".+\$[0-9]*" + re.escape(simple), tail)):
+        return simple, full
+    return None
+
+
 def live_identity_conflict(entry, profile=None):
     """A reported registration and a decoded class must describe the same ID."""
     fields = entry.get("fields") or {}
+    names = runtime_names(entry)
+    if not names and "runtime_class" in entry and "runtime_full_class" in entry:
+        return True
     if "mID" in (entry.get("invalid_fields") or ()):
         return True
     mid = fields.get("mID")
@@ -40,7 +56,20 @@ def live_identity_conflict(entry, profile=None):
         return True
     pack = catalog.profile_named(profile)
     packs = [pack] if pack else catalog.profiles
-    records = [m for p in packs if (m := p.machine_for_id(mid)) is not None]
+    # A known runtime class is additional evidence. Some add-on pipes use
+    # their concrete GT parent's class and retain their own registered ID.
+    full = names[1] if names else None
+    known = bool(full and any(full in p._by_class for p in packs))
+    records = []
+    for item in packs:
+        record = item.machine_for_id(mid)
+        if record is None:
+            continue
+        if known and record.class_name != full:
+            parent = item.concrete_pipe_parent(record)
+            if not parent or parent.class_name != full:
+                continue
+        records.append(record)
     return not registered_identity_ok(label, fields, ids, mid, records)
 
 

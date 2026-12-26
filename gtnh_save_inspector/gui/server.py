@@ -27,12 +27,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import __version__, config as config_module, services
-from ..core.snapshot import Snapshot, now_iso
+from ..core.snapshot import Snapshot, _restore_integer_paths, load_json, now_iso
 from ..core.nbt import NbtError
 from ..core.region import RegionError
-from ..core.world import WorldError, ensure_output_target, inside_world, open_world, validate_output_name
+from ..core.world import WorldError, ensure_output_target, inside_world, level_file, open_world, validate_output_name
 from ..dimensions import dimension_id_of
-from ..json_wire import wire_numbers
+from ..json_wire import REPORT_INTEGER_ROOTS, wire_numbers
 from ..machines import (
     get_active_profile,
     global_profile,
@@ -100,9 +100,23 @@ def _default_saves_dir() -> str:
 def _as_list(value):
     if value is None:
         return []
-    if isinstance(value, str):
+    if isinstance(value, str) or type(value) is int:
         return [value]
     return list(value)
+
+
+def _validate_selectors(body, *keys):
+    """A nonempty input made of separators must never mean 'all'."""
+    for key in keys:
+        value = body.get(key)
+        if value is None:
+            continue
+        items = value if key not in ("machine", "mte") and isinstance(value, list) else [value]
+        for item in items:
+            if key == "dims" and type(item) is int:
+                continue
+            if not isinstance(item, str) or (item.strip() and not item.replace(",", "").strip()):
+                raise ApiError(f"invalid {key} selector")
 
 
 class GuiServer:
@@ -401,6 +415,7 @@ class GuiServer:
         world = body.get("world")
         if not world:
             raise ApiError("world is required")
+        _validate_selectors(body, "mte", "dims", "where")
         for key in ("top", "limit", "jobs"):
             if body.get(key) not in (None, ""):
                 try:
@@ -604,6 +619,7 @@ class GuiServer:
         with self._probe_lock:
             if self._closing:
                 raise ApiError("GUI server is closing", 409)
+            _validate_selectors(body, "machine", "dims", "where", "until")
             where = _filter_list(body.get("where"))
             until = _filter_list(body.get("until"))
             try:
@@ -868,10 +884,10 @@ class GuiServer:
                 target = services.normalize_path(preferred)
                 selected = next((item for item in worlds
                                  if services.normalize_path(item["path"]) == target), None)
-                if selected is None and (os.path.isfile(os.path.join(target, "level.dat"))
-                                         or os.path.isfile(target)):
+                if selected is None:
                     try:
-                        selected = services.world_summary(open_world(preferred))
+                        if os.path.isfile(target) or level_file(target):
+                            selected = services.world_summary(open_world(preferred))
                     except (WorldError, OSError, zipfile.BadZipFile):
                         pass
                     if selected is not None:
@@ -954,28 +970,34 @@ class GuiServer:
             snapshot_path = os.path.expanduser(str(snapshot_path))
             try:
                 return 200, self._add_snapshot(snapshot_path)
-            except OSError as exc:
+            except (OSError, EOFError, zlib.error) as exc:
                 raise ApiError(str(exc)) from exc
             except (TypeError, ValueError) as exc:
                 # A CLI test report can reference other files. Treat paths as
-                # plain display text until the user explicitly imports one.
+                # plain display text. Keep the snapshot reader's duplicate-key
+                # and number checks when trying the report format.
                 try:
-                    with open(snapshot_path, encoding="utf-8-sig") as stream:
-                        report = json.load(stream)
-                except (OSError, ValueError):
+                    report = load_json(snapshot_path)
+                except (OSError, EOFError, zlib.error, ValueError) as invalid:
+                    raise ApiError(f"Invalid snapshot or report JSON: {invalid}") from invalid
+                if not isinstance(report, dict) or "report_format" not in report:
                     raise ApiError(str(exc)) from exc
-                if (isinstance(report, dict) and type(report.get("report_format")) is int
-                        and report["report_format"] == 1
-                        and isinstance(report.get("command"), str)
-                        and isinstance(report.get("status"), str)):
-                    return 200, {"report": report, "path": snapshot_path}
-                raise ApiError(str(exc)) from exc
+                if (type(report["report_format"]) is not int or report["report_format"] != 1
+                        or not isinstance(report.get("command"), str) or not report["command"].strip()
+                        or not isinstance(report.get("status"), str) or not report["status"].strip()):
+                    raise ApiError("Invalid CLI report format. Expected report_format 1, command and status.")
+                try:
+                    _restore_integer_paths(report, roots=REPORT_INTEGER_ROOTS, label="report")
+                except ValueError as invalid:
+                    raise ApiError(str(invalid)) from invalid
+                return 200, {"report": report, "path": snapshot_path}
         if path == "/api/diff" and method == "POST":
             body = body or {}
             if not isinstance(body, dict):
                 raise ApiError("diff body must be a JSON object")
             if not body.get("a") or not body.get("b"):
                 raise ApiError("a and b snapshot paths are required")
+            _validate_selectors(body, "machine", "ignore")
             try:
                 paths = [services.normalize_path(body[key]) for key in ("a", "b")]
                 if body.get("require_distinct") and os.path.samefile(*paths):
@@ -1149,13 +1171,16 @@ def _export_candidates(workspace: str, name: str):
         stem, ext = os.path.splitext(name)
     # Never let a first export create the settings file, even before a user
     # has saved any preferences.
-    config = services.normalize_path(config_module.config_path())
+    config = config_module.comparison_path(config_module.config_path())
     counter = 0
     while True:
         candidate = name if not counter else "%s-%d%s" % (stem, counter, ext)
         counter += 1
         path = os.path.join(workspace, candidate)
-        if not os.path.lexists(path) and services.normalize_path(path) != config:
+        if os.path.lexists(path):
+            continue
+        identity = config_module.comparison_path(path)
+        if identity != config and identity not in config.parents:
             yield candidate, path
 
 
@@ -1557,7 +1582,8 @@ class LiveSession:
 
 def _browser_numbers(value):
     return wire_numbers(value, safe_integers=True,
-                        integer_roots=("entry", "changes", "meta_diff", "raw", "result", "entries"))
+                        integer_roots=("entry", "changes", "meta_diff", "raw", "result", "entries",
+                                       "report", "fields", "inventory", "alert"))
 
 
 class _GuiHandler(BaseHTTPRequestHandler):

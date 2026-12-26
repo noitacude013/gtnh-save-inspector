@@ -5,10 +5,10 @@ public class ProbePositions {
     static class Machine {}
 
     static void sample(ProbeReview.Server server, String filter, int cap) {
-        LiveProbeAgent17.Session session = new LiveProbeAgent17.Session(1, null, null, null, "test",
+        LiveProbeAgent18.Session session = new LiveProbeAgent18.Session(1, null, null, null, "test",
             filter, "machines", cap, 400, null, 0, 0, 0, 100, 1, false, false);
-        LiveProbeAgent17.current = session;
-        System.out.println(LiveProbeAgent17.sample(session, server));
+        LiveProbeAgent18.current = session;
+        System.out.println(LiveProbeAgent18.sample(session, server));
     }
 
     public static void main(String[] args) {

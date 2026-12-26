@@ -36,19 +36,37 @@ def workspace_path() -> Path:
     return config_path().absolute().parent / "gui-workspace"
 
 
+def comparison_path(path) -> Path:
+    """Resolve existing ancestors and compare Win32 aliases, even for new files.
+
+    Keep the caller's original spelling for I/O. Windows preserves an explicit
+    extended prefix in realpath(), including on an otherwise ordinary drive.
+    """
+    resolved = Path(path).resolve()
+    if os.name == "nt":
+        name = str(resolved)
+        if name[:8].upper() == "\\\\?\\UNC\\":
+            return Path("\\\\" + name[8:])
+        if name.startswith("\\\\?\\") and name[5:7] == ":\\":
+            return Path(name[4:])
+    return resolved
+
+
 def guard_output_directory(directory) -> None:
-    """Creating a long file or directory can allocate a new DOS alias."""
+    """Do not claim a future settings file as a directory or DOS alias."""
+    path = config_path()
+    if path.exists():
+        return
+    folder, settings = comparison_path(directory), comparison_path(path)
+    if settings == folder or settings in folder.parents:
+        raise ValueError("cannot use the settings path as an output directory")
     if os.name != "nt":
         return
     from .core.world import validate_output_name
 
-    path = config_path()
-    if path.exists():
-        return
     try:
         validate_output_name(path)
     except ValueError as exc:
-        folder, settings = Path(directory).resolve(), path.resolve()
         if folder != settings.parent:
             # Check the first differing directory before mkdir. An existing
             # sibling or a simple 8.3 name cannot acquire a different alias.
@@ -103,7 +121,7 @@ def _windows_mutex(path):
     # Resolving the file itself opens a handle before we own the mutex.
     # That alone can make another caller's os.replace fail on Windows.
     # Serialize on the stable directory, as with the POSIX directory lock.
-    key = os.path.normcase(str(path.parent.resolve())).encode("utf-8", "surrogatepass")
+    key = os.path.normcase(str(comparison_path(path.parent))).encode("utf-8", "surrogatepass")
     name = "Local\\gtnh-settings-" + hashlib.sha256(key).hexdigest()
     handle = wintypes.HANDLE(kernel.CreateMutexW(None, False, name))
     if not handle:

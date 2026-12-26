@@ -209,6 +209,8 @@ def _print_diff(args, result, data, rows):
                 change["status"], change.get("dim"), tuple(change.get("pos") or ()), change.get("machine") or ""))
             if change.get("machine_before") != change.get("machine_after"):
                 print("  machine: %s -> %s" % (change["machine_before"], change["machine_after"]))
+            if change.get("selection_changed"):
+                print(f"  matched: {change['matched_before']} -> {change['matched_after']}")
             if "machine_id_before" in change and "mID" not in change.get("fields", {}):
                 print("  mID: %s -> %s" % (change["machine_id_before"], change["machine_id_after"]))
             for name, values in change.get("fields", {}).items():

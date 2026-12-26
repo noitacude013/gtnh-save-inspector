@@ -174,6 +174,17 @@ fingerprints increase `comparison.preview_unverified` and block a strict pass.
 Recapture both sides with the same version when older data cannot be verified.
 Use `dump` with an appropriate `--max-items` to inspect raw values.
 
+Version 1.3.3 resolves Eye of Harmony output keys before truncation and
+preserves both source keys if removing the prefix would merge them.
+The `stored` map keeps its entries even if a key is named `id`. Field masks
+can select a list element such as `items[0]` or the complete parent. A
+literal key takes precedence over a nested path, including an array index.
+
+An unreadable inventory stack makes the total item count and occupied slot
+count unavailable. A finite, nonnegative integral `Count` in the Java long
+range is accepted. Counter deltas and comparisons use exact integral doubles
+in the signed long range and the displayed decimal value of other doubles.
+
 From 1.3.1, compound keys are ordered before taking a preview. Lists retain
 their original order. Literal `%`, `.`, `[`, `]` and `,` in a key become `%25`,
 `%2E`, `%5B`, `%5D` and `%2C` in its fingerprint path. Thus `box%2Esub`

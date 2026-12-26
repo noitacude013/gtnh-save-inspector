@@ -262,7 +262,7 @@ class ArtifactsTest(unittest.TestCase):
     def test_packaged_agent_present(self):
         jar, attach_dir = attach.default_artifact_paths()
         self.assertTrue(jar.is_file(), "missing agent jar: %s" % jar)
-        self.assertEqual(jar.name, "live-probe-17.jar")
+        self.assertEqual(jar.name, "live-probe-18.jar")
         self.assertTrue((attach_dir / "AttachMain.class").is_file())
 
 

@@ -13,10 +13,10 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .. import __version__
-from ..config import config_path, guard_output_directory
-from ..core.snapshot import now_iso
+from ..config import comparison_path, config_path, guard_output_directory
+from ..core.snapshot import SNAPSHOT_INTEGER_ROOTS, now_iso
 from ..core.world import ensure_output_target, validate_output_name
-from ..json_wire import wire_numbers
+from ..json_wire import REPORT_INTEGER_ROOTS, wire_numbers
 
 REPORT_FORMAT = 1
 EXIT_CODES = {"PASS": 0, "FAIL": 1, "ERROR": 2, "INCONCLUSIVE": 3}
@@ -31,10 +31,19 @@ def configure_stdio():
 
 def _safe_payload(args, payload):
     roots = ()
+    command = getattr(args, "command", None)
     if isinstance(payload, dict) and {"format", "snapshot", "entries"} <= payload.keys():
-        roots = ("snapshot", "entries")  # Also validated by the snapshot loader.
-    elif getattr(args, "command", None) == "diff":
-        roots = ("changes", "meta_diff", "fields", "evidence")  # JSON, JSONL and reports.
+        roots = SNAPSHOT_INTEGER_ROOTS
+    elif isinstance(payload, dict) and "report_format" in payload:
+        roots = REPORT_INTEGER_ROOTS
+    elif isinstance(payload, dict) and command in ("scan", "diff", "machines", "probe"):
+        # Summary groups, watch frames and JSONL rows are independent documents.
+        roots = payload.keys()
+    elif command == "probe" and isinstance(payload, list) and getattr(args, "safe_integers", False):
+        # Keep probe dump's top-level array. Each machine carries its own paths.
+        return [_safe_payload(args, row) for row in payload]
+    elif command in ("show", "dump") and getattr(args, "json", False):
+        roots = ("fields", "nbt", "pos")
     return wire_numbers(payload, safe_integers=getattr(args, "safe_integers", False),
                         integer_roots=roots)
 
@@ -54,15 +63,16 @@ def _check_output_paths(**paths):
             continue
         if not str(raw).strip():
             raise ValueError("--%s requires a file path" % name)
-        path = Path(raw).expanduser().resolve()
+        path = Path(raw).expanduser()
+        identity = comparison_path(path)
         if path.is_dir():
             raise ValueError("--%s must be a file, got a directory" % name)
-        for other_name, other in seen:
-            if path == other or (path.exists() and other.exists() and path.samefile(other)):
+        for other_name, other, other_identity in seen:
+            if identity == other_identity or (path.exists() and other.exists() and path.samefile(other)):
                 raise ValueError("--%s and --%s must use different files" % (name, other_name))
-            if path in other.parents or other in path.parents:
+            if identity in other_identity.parents or other_identity in identity.parents:
                 raise ValueError("--%s and --%s cannot use a file as a directory" % (name, other_name))
-        seen.append((name, path))
+        seen.append((name, path, identity))
 
 
 def prepare_outputs(args):

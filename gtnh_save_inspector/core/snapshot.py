@@ -16,12 +16,15 @@ from typing import List, Optional, Tuple
 
 from .. import __version__
 from ..dimensions import ambiguous_dimensions, dimension_key
-from ..filters import field_path, matches as entry_matches, normalize_measurements, resolve_field
-from .preview import preview_changes
-from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query
+from ..measurements import difference, reading
+from .legacy import capture_version, uncertain_inventory
+from ..filters import matches as entry_matches, normalize_measurements, resolve_field
+from .preview import ambiguous_path, mask_path as _mask_path, preview_changes
+from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query, query_scope
 from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_scan_rows
 
 SNAPSHOT_FORMAT = 1
+SNAPSHOT_INTEGER_ROOTS = ("entries", "snapshot", "page", "stats", "profile_votes")
 JS_SAFE_INTEGER = (1 << 53) - 1
 
 # Saves without Forge metadata may have a long prefix before the first
@@ -48,7 +51,7 @@ def machine_id(entry):
 
 
 def identity_changed(change):
-    return bool(change.get("identity_changed") or
+    return bool(change.get("identity_changed") or change.get("selection_changed") or
                 change.get("machine_before") != change.get("machine_after"))
 
 
@@ -62,23 +65,34 @@ def _same_value(left, right):
     if isinstance(left, (list, tuple)):
         return (type(left) is type(right) and len(left) == len(right)
                 and all(_same_value(a, b) for a, b in zip(left, right)))
+    if type(left) in (int, float) and type(right) in (int, float):
+        return reading(left) == reading(right)
     return (type(left) is bool) == (type(right) is bool) and left == right
 
 
 def _without_paths(value, paths):
     """Copy just the branches being masked, using already resolved keys."""
-    if not isinstance(value, dict):
+    if not isinstance(value, (dict, list)):
         return value
     result = value.copy()
     for path in paths:
         node = result
-        for key in path[:-1]:
-            if not isinstance(node.get(key), dict):
+        for index, key in enumerate(path):
+            if isinstance(node, list):
+                if not isinstance(key, int) or key >= len(node):
+                    break
+            elif key not in node:
+                break
+            if index == len(path) - 1:
+                if isinstance(node, list):
+                    node[key] = None  # keep sibling indices stable
+                else:
+                    del node[key]
+                break
+            if not isinstance(node[key], (dict, list)):
                 break  # an earlier path already masked the parent
             node[key] = node[key].copy()
             node = node[key]
-        else:
-            node.pop(path[-1], None)
     return result
 
 
@@ -118,25 +132,12 @@ class _FieldChanges(dict):
     was already removed by --ignore before --allow-field is evaluated.
     """
 
-    __slots__ = ("sources",)
+    __slots__ = ("sources", "entries")
 
-    def __init__(self, changes, sources):
+    def __init__(self, changes, sources, entries):
         super().__init__(changes)
         self.sources = sources
-
-
-def _mask_path(fields, key):
-    path = field_path(fields, key)
-    if path:
-        return path
-    # A compound can itself have a dotted name, e.g. gt.covers.
-    parent = key.rpartition(".")[0]
-    while "." in parent:
-        path = field_path(fields.get(parent), key[len(parent) + 1:])
-        if path:
-            return (parent,) + path
-        parent = parent.rpartition(".")[0]
-    return None
+        self.entries = entries
 
 
 def remaining_fields(changes, ignored):
@@ -144,12 +145,14 @@ def remaining_fields(changes, ignored):
     ignored = {key.removeprefix("fields.") for key in ignored}
     if isinstance(changes, _FieldChanges):
         sources = changes.sources
+        entries = changes.entries
     else:
+        entries = ()
         sources = tuple({key: item.get(side) for key, item in changes.items()}
                         for side in ("before", "after"))
     nested = {}
     for key in ignored:
-        if "." not in key:
+        if "." not in key and "[" not in key:
             continue
         alias = changes.get(key, {}).get("alias_of")
         if alias:
@@ -160,9 +163,9 @@ def remaining_fields(changes, ignored):
         # A single selector must never authorize two different addresses.
         if len(paths) == 1:
             path = paths.pop()
-            if len(path) > 1:
+            if len(path) > 1 and not any(ambiguous_path(entry, path) for entry in entries):
                 nested.setdefault(path[0], []).append(path[1:])
-    result = _FieldChanges({}, sources)
+    result = _FieldChanges({}, sources, entries)
     for name, values in changes.items():
         if (name in ignored or values.get("alias_of") in ignored
                 or any(path in ignored for path in values.get("preview_masks", ()))):
@@ -217,10 +220,20 @@ def _compact_entry(entry: dict) -> dict:
     fields = entry.get("fields")
     if not isinstance(fields, dict):
         return entry
-    compact = {key: value for key, value in fields.items() if value is not None}
+    # A literal path can hide a nested key or array. Dropping a null that
+    # shadows row metadata also changes the result of resolving a selector.
+    compact = {key: value for key, value in fields.items()
+               if value is not None or "." in key or "[" in key or key in entry}
     result = dict(entry)
     result["fields"] = compact
     return result
+
+
+def _exposes_path(name, entry, fields):
+    """Does removing a literal null reveal another address with that spelling?"""
+    if name in ("extractor", "source_identity", "preview_count") and name in entry:
+        return True
+    return ("." in name or "[" in name) and bool(_mask_path(fields, name))
 
 
 class _CompactEntries(list):
@@ -305,30 +318,37 @@ class Snapshot:
                 os.unlink(temporary)
 
 
-def _restore_integer_paths(payload):
-    """Reverse --safe-integers only at explicitly tagged snapshot locations."""
+def _restore_integer_paths(payload, *, roots=SNAPSHOT_INTEGER_ROOTS, label="snapshot"):
+    """Reverse --safe-integers only at explicitly tagged data locations."""
     paths = payload.pop("integer_paths", [])
     if not isinstance(paths, list):
-        raise ValueError("snapshot integer_paths must be an array")
+        raise ValueError("%s integer_paths must be an array" % label)
     for path in paths:
-        if (not isinstance(path, list) or len(path) < 2 or path[0] not in ("entries", "snapshot")):
-            raise ValueError("invalid snapshot integer path")
+        if not isinstance(path, list) or len(path) < 2 or path[0] not in roots:
+            raise ValueError("invalid %s integer path" % label)
         node = payload
         for key in path:
             if ((isinstance(node, dict) and isinstance(key, str) and key in node)
                     or (isinstance(node, list) and type(key) is int and 0 <= key < len(node))):
                 parent, node = node, node[key]
             else:
-                raise ValueError("invalid snapshot integer path")
+                raise ValueError("invalid %s integer path" % label)
         if not isinstance(node, str) or not node.removeprefix("-").isdecimal():
-            raise ValueError("invalid encoded snapshot integer")
+            raise ValueError("invalid encoded %s integer" % label)
         number = int(node)
         if str(number) != node or abs(number) <= JS_SAFE_INTEGER:
-            raise ValueError("invalid encoded snapshot integer")
+            raise ValueError("invalid encoded %s integer" % label)
         parent[key] = number
 
 
-def load(path: str) -> dict:
+def load_json(path: str):
+    """Read a JSON document without losing a duplicate key or rounding a number."""
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("%s contains a duplicate JSON key" % path)
+        return result
+
     def finite_number(text):
         value = float(text)
         if not math.isfinite(value):
@@ -346,7 +366,12 @@ def load(path: str) -> dict:
     # Binary input lets json.load recognize UTF-8 BOM and Windows PowerShell
     # UTF-16 redirects as well as the native UTF-8 snapshot writer.
     with opener(path, "rb") as handle:
-        payload = json.load(handle, parse_constant=finite_number, parse_float=finite_number)
+        return json.load(handle, parse_constant=finite_number, parse_float=finite_number,
+                         object_pairs_hook=unique_object)
+
+
+def load(path: str) -> dict:
+    payload = load_json(path)
     if not isinstance(payload, dict) or "entries" not in payload:
         raise ValueError("%s does not look like a gtnh-save-inspector snapshot" % path)
     _restore_integer_paths(payload)
@@ -470,7 +495,8 @@ def assess_snapshot(payload):
     entries = payload.get("entries", [])
     meta = (payload.get("snapshot") or {}).get("meta") or {}
     duplicates, invalid = position_issues(entries, physical=_physical_dims(meta))
-    return assess_scope(meta, len(entries), duplicates, invalid, entries=entries)
+    return assess_scope(meta, len(entries), duplicates, invalid, entries=entries,
+                        version=payload.get("tool_version"))
 
 
 def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True) -> dict:
@@ -487,28 +513,44 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
     # Ambiguous positions cannot safely be compared even in explicit raw mode.
     positions = amap.keys() | bmap.keys()
     positions.difference_update(a_duplicates, b_duplicates)
+    membership_changes = {}
     if machine:
         def selected(row, meta):
             scope = meta.get("scope")
             live = isinstance(scope, dict) and scope.get("kind") == "live"
             return matches_machine(row, machine, meta.get("profile"), live=live)
 
-        keys = sorted(key for key in positions
-                      if selected(amap.get(key), a_meta) or selected(bmap.get(key), b_meta))
+        keys = []
+        for key in positions:
+            left = selected(amap.get(key), a_meta)
+            right = selected(bmap.get(key), b_meta)
+            if left or right:
+                keys.append(key)
+            if left != right and key in amap and key in bmap:
+                membership_changes[key] = (left, right)
+        keys.sort()
     else:
         keys = sorted(positions)
     del positions
+    versions = tuple(capture_version(meta.get("scope"), data.get("tool_version"))
+                     for meta, data in ((a_meta, a), (b_meta, b)))
     comparison = compare_scopes(
         a_meta, b_meta, counts=(len(a_entries), len(b_entries)),
-        rows=(a_entries, b_entries),
+        rows=(a_entries, b_entries), versions=versions,
         one_sided=any(key not in amap or key not in bmap for key in keys),
         duplicates={"a": len(a_duplicates), "b": len(b_duplicates)},
         invalid={"a": a_invalid, "b": b_invalid}, allow_partial=allow_partial,
     )
     reasons = comparison["reasons"]
+    if (comparison["status"] == "comparable"
+            and any(uncertain_inventory(amap.get(key), versions[0])
+                    or uncertain_inventory(bmap.get(key), versions[1]) for key in keys)):
+        comparison["status"] = "partial"
+        reasons.append("legacy_inventory_unverified")
     if machine and comparison["status"] == "comparable":
-        if not all(covers_snapshot_query(meta["scope"], machine, (), (), spatial=False, found=bool(keys))
-                   for meta in (a_meta, b_meta)):
+        if not all(covers_snapshot_query(query_scope(meta["scope"], rows), machine, (), (),
+                                         spatial=False, found=bool(keys))
+                   for meta, rows in ((a_meta, a_entries), (b_meta, b_entries))):
             comparison["status"] = "partial"
             reasons.append("target_not_covered")
     # Two legacy snapshots retain their v1.2 set diff, marked unknown. A known
@@ -559,7 +601,7 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
         else:
             field_changes, before_fields, after_fields = preview_changes(
                 before, after, comparison,
-                versions=(a.get("tool_version"), b.get("tool_version")),
+                versions=versions,
             )
             # A real NBT key can be named "__omitted__". Keep its selector
             # independent from a synthetic change to the hidden parent data.
@@ -583,24 +625,27 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
                     comparison["unobserved_fields"] += int(old != new)
                     continue
             if _same_value(old, new):
+                if projected is None and old is None and (name in before_fields) != (name in after_fields):
+                    source, fields = (after, after_fields) if name in before_fields else (before, before_fields)
+                    if _exposes_path(name, source, fields):
+                        field_changes[name] = {"before": None, "after": None, "delta": None,
+                                               "before_present": name in before_fields,
+                                               "after_present": name in after_fields}
                 continue
             delta = None
             if type(old) in (int, float) and type(new) in (int, float):
-                # Two valid, finite values can still overflow a float delta.
-                try:
-                    delta = new - old
-                except OverflowError:
-                    delta = None
-                if isinstance(delta, float) and not math.isfinite(delta):
-                    delta = None
+                delta = difference(new, old)
             field_changes[name] = {"before": old, "after": new, "delta": delta}
         for name, values in field_changes.items():
-            parent, dot, child = name.partition(".")
-            if (dot and parent in field_changes
-                    and _mirrored_child(field_changes[parent], values, child)
-                    and _has_compound(before, a_meta.get("profile"), parent)
-                    and _has_compound(after, b_meta.get("profile"), parent)):
-                values["alias_of"] = parent
+            parent = name.rpartition(".")[0]
+            while parent:
+                if (parent in field_changes
+                        and _mirrored_child(field_changes[parent], values, name[len(parent) + 1:])
+                        and _has_compound(before, a_meta.get("profile"), parent)
+                        and _has_compound(after, b_meta.get("profile"), parent)):
+                    values["alias_of"] = parent
+                    break
+                parent = parent.rpartition(".")[0]
         old_dirty = before.get("chunk_modified")
         new_dirty = after.get("chunk_modified")
         if old_dirty is not None and new_dirty is not None and old_dirty != new_dirty:
@@ -608,15 +653,20 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
         old_id, new_id = machine_id(before), machine_id(after)
         id_changed = old_id is not None and new_id is not None and old_id != new_id
         machine_changed = id_changed or before.get("machine") != after.get("machine")
-        if field_changes or machine_changed:
+        if field_changes or machine_changed or key in membership_changes:
             record["status"] = "changed"
             record["machine"] = after.get("machine")
-            # Most rows have no competing roots. In those cases changed
-            # fields alone suffice to resolve every mask.
-            if any("." in name for name in names) and any(
-                    isinstance(value[side], dict) for value in field_changes.values()
-                    for side in ("before", "after")):
-                field_changes = _FieldChanges(field_changes, (before_fields, after_fields))
+            if key in membership_changes:
+                # The source alias can change independently of the fields
+                # exposed by a plugin. This is a change in the selected set.
+                left, right = membership_changes[key]
+                record.update(selection_changed=True, matched_before=left, matched_after=right)
+            # Unchanged literal keys and legacy preview order can affect
+            # the meaning of a mask even when only one subtree changed.
+            if any(isinstance(value[side], (dict, list)) for value in field_changes.values()
+                   for side in ("before", "after")):
+                field_changes = _FieldChanges(field_changes, (before_fields, after_fields),
+                                              (before, after))
             record["fields"] = field_changes
             if machine_changed:
                 record["identity_changed"] = True
@@ -791,9 +841,9 @@ def matches_machine(entry, wanted, profile=None, *, live=False):
     """Apply scan's ID, label, class, translation and short-name matching to a saved row."""
     if not entry:
         return False
-    if live and "," in (wanted or ""):
-        from ..live.convert import machine_tokens
-        return any(matches_machine(entry, name, profile) for name in machine_tokens(wanted))
+    if live:
+        from ..live.convert import matches_live_machine
+        return matches_live_machine(entry, wanted, profile)
     fields = entry.get("fields") or {}
     label = entry.get("machine") or ""
     identity = entry.get("source_identity")
@@ -833,7 +883,8 @@ def matches_machine(entry, wanted, profile=None, *, live=False):
     extractor = entry.get("extractor")
     if isinstance(extractor, str) and extractor:
         aliases.append(extractor)
-    elif resolved is not None and label in (resolved.label, resolved.class_name):
+    elif ((resolved is not None and label in (resolved.label, resolved.class_name))
+          or (label == "GTMetaPipe" and fields.get("machineCategory") == "pipe")):
         aliases.append("GTMachineProfile")
     alias = entry.get("machine_alias")
     if not alias and isinstance(fields.get("extra"), dict):

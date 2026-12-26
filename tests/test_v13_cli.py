@@ -547,7 +547,10 @@ class EvidenceBoundaryTest(CommandTest):
     def test_id_replacement_is_structural_even_if_display_names_match(self):
         from gtnh_save_inspector.live.changes import diff_entries, filter_changes
         from gtnh_save_inspector.cli.watch import change_fields
-        base = self.baseline()
+        # A battery buffer belongs to an all-machines capture. A default
+        # multiblock-only scope would independently invalidate this fixture.
+        base = self.root / "original.json"
+        self.scan("--all", "--out", base)
         data = services.load_snapshot(str(base))
         row = data["entries"][0]
         row["machine"] = "MTEBasicBatteryBuffer"

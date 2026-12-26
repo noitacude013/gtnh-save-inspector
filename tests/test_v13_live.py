@@ -164,6 +164,14 @@ class LiveContractTest(unittest.TestCase):
         self.assertEqual(report["evidence"]["machines"][0]["values"]["raw.mProgress"], str(large))
         self.assertEqual(read(self.snapshot)["entries"][0]["fields"]["raw"]["mProgress"], large)
 
+    def test_probe_te_does_not_report_success_for_an_unreadable_inventory(self):
+        self.records = [{"mode": "te", "inventory": {"slots": 2, "slotsUsed": None,
+                                                      "itemCount": None, "incomplete": True}}]
+        rc, out, err = self.invoke("te", "--dim", 180, "--pos", "1,49,1", "--json", "--timeout", 1)
+        self.assertEqual(rc, 3, err)
+        self.assertTrue(json.loads(out)["inventory"]["incomplete"])
+        self.assertEqual(json.loads(err)["reason"], "invalid_fields")
+
     def test_sample_exhaustion_requires_an_explicit_assertion_to_fail(self):
         self.records = [sample(21, 4), sample(22, 5)]
         for strict in (False, True):

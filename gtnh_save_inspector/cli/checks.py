@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from .. import services
+from ..core.legacy import capture_version, inventory_query_unverified
 from ..core.preview import preview_unknown
 from ..core.scope import covers_snapshot_query, missing_fields, selection_summary
-from ..core.snapshot import changed_paths, remaining_fields
+from ..core.snapshot import changed_paths, identity_changed, remaining_fields
 from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
 from ..field_catalog import unverified_fields
 from ..filters import filter_entries, matches, parse_filters, resolve_field
@@ -22,11 +23,12 @@ def _within(pos, bounds):
         for i, value in enumerate(pos)))
 
 
-def _snapshot_selection(args, rules):
+def _snapshot_selection(args, rules, required, expectations):
     if args.fast or args.jobs != 1 or args.all or getattr(args, "_explicit_profile", None):
         raise ValueError("--fast, --jobs, --all and --profile apply to world scans, not --snapshot")
     data = services.load_snapshot(args.snapshot)
     scope = services.assess_snapshot(data)
+    version = capture_version(scope, data.get("tool_version"))
     header = data.get("snapshot") or {}
     entries = data["entries"]
     reasons = list(scope.get("reasons") or ())
@@ -65,6 +67,8 @@ def _snapshot_selection(args, rules):
             entry, args.mte, profile=scope.get("profile"), live=scope["kind"] == "live")]
     selector_seen = bool(args.mte and entries)
     if rules:
+        if inventory_query_unverified(entries, version, (), rules):
+            reasons.append("legacy_inventory_unverified")
         selection = selection_summary(entries, (key for key, _, _ in rules), rules)
         scope["query_selection"] = selection
         missing = (missing_fields(selection) if entries else
@@ -78,6 +82,8 @@ def _snapshot_selection(args, rules):
             scope["missing_fields"] = sorted(set(scope["missing_fields"]) | set(missing))
             reasons.append("missing_fields")
         entries = filter_entries(entries, rules)
+    if inventory_query_unverified(entries, version, required, expectations):
+        reasons.append("legacy_inventory_unverified")
     if not covers_snapshot_query(scope, args.mte, args.where, rules,
                                  spatial=bool(bounds or args.dim), found=bool(entries),
                                  selector_seen=selector_seen):
@@ -154,7 +160,7 @@ def cmd_check(args):
     if args.expect_count == 0 and (rules or required):
         raise ValueError("--expect-count 0 cannot verify fields, use --where to select violations")
     if args.snapshot:
-        entries, scope, source, captured = _snapshot_selection(args, where)
+        entries, scope, source, captured = _snapshot_selection(args, where, required, rules)
     else:
         result = scan_world(args)
         entries, scope, source, captured = result["entries"], result["scope"], result["world"]["path"], None
@@ -191,7 +197,7 @@ def compare_changes(changes, comparison, *, strict, max_changes, allowed):
         if not allowed:
             continue
         unexpected = sorted(changed_paths(remaining_fields(change.get("fields", {}), allowed)))
-        if unexpected or change["status"] != "changed" or "machine_before" in change:
+        if unexpected or change["status"] != "changed" or identity_changed(change):
             disallowed += 1
             if len(failures) < EXAMPLE_LIMIT:
                 failures.append(dict(change, unexpected_fields=unexpected))

@@ -34,10 +34,10 @@ public class ProbeIsolation {
         sample(new BrokenHost(), 500, true);
 
         // The agent must expire independently of a reader or attach helper.
-        LiveProbeAgent17.current = null;
-        LiveProbeAgent17.agentmain("out=" + args[0] + ";interval=60000;timeoutNanos=50000000", null);
+        LiveProbeAgent18.current = null;
+        LiveProbeAgent18.agentmain("out=" + args[0] + ";interval=60000;timeoutNanos=50000000", null);
         long start = System.nanoTime();
-        while (LiveProbeAgent17.current != null) {
+        while (LiveProbeAgent18.current != null) {
             if (System.nanoTime() - start > 5000000000L) throw new AssertionError("agent did not stop");
             Thread.sleep(10);
         }

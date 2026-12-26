@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.2
+# GTNH Save Inspector v1.3.3
 
 Read machine state from **GT New Horizons** saves, ZIP backups or a running game. Supports Minecraft 1.7.10 with bundled GTNH 2.8.4 and 2.9.0 profiles. The inspector leaves game saves unchanged.
 
@@ -35,6 +35,7 @@ Browsing leaves saved defaults unchanged. Use **Settings** to save a default wor
 
 Under **Machines**, enter `overworld` in **Dims** and `progress>0` in **Filter**. Click **Scan**. The example has three multiblocks.
 
+- Separate dimensions with commas. Quote a name containing a comma, as in `"alpha,beta", DIM1`.
 - Select a row for details. **Raw NBT** previews one chunk. Use `show --strict` to verify a unique position.
 - Search by name, numeric ID, field path or coordinates. Try `15410` or `stored.fluid.hydrogen`. Click **PROGRESS** or **TOTALRUN** to sort the results.
 - Check **Include machines/hatches/buses** to include single blocks and pipes.
@@ -93,7 +94,9 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - Use `--count` or `--summary` for short replies. Start paging with `--offset 0 --limit 20` and follow `page.next_offset`. If `page.restart_offset` is present, discard the early result and restart at offset zero.
 - To check counts, use `check --world` with `--machine ID` or `--all`. For `target_not_covered` or `unverified_chunks`, recapture the target with `scan --strict --out`.
 - Browsing can skip chunks. Offline assertions and scans with `--strict`, `--report` or `--out` disable the GT marker prefilter and check placement across the selected dimensions. Caps still apply.
-- Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. Full scan JSON and diff results with `--safe-integers` use `integer_paths` to identify integers converted to decimal strings. Snapshots saved with `--out` retain full integers.
+- Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. With `--safe-integers`, follow `integer_paths` in scan and diff results, groups, individual rows, point queries and reports. Only convert tagged strings. Snapshots saved with `--out` retain full integers.
+- Use `--max-changes 0` to require zero changes. `--strict` requires comparable coverage. A machine entering or leaving a `--machine` selection at the same position counts as a change even when its fields stay equal.
+- Since v1.3.2, `fields.level` selects the business field `level`. Use `fields.fields.level` for the literal key `fields.level`. Recapture old snapshots flagged `legacy_filter_unverified` or `legacy_inventory_unverified`. Prefer numeric IDs if a live snapshot lacks JVM class names.
 - If `comparison.preview_unverified` is positive, zero changes cannot prove equality. Recapture both snapshots with the same current version.
 - Use distinct paths outside the game save for each run. A parse error may leave an earlier report in place. Read `status`, `reason`, `scope` or `comparison`, and `evidence`. Return the snapshot and report paths for human review.
 - Wait for the process to exit. For assertions, require both exit 0 and a `PASS` verdict. A pipe can fail after stdout has delivered the verdict.

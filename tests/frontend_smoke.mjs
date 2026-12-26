@@ -116,7 +116,7 @@ window.fetch = async (input, options) => {
         {
           name: "Horizon",
           path: "/saves/Horizon",
-          dims: ["overworld", "PERSONAL_DIM_180"],
+          dims: ["overworld", "PERSONAL_DIM_180", "alpha,beta"],
           size: 1024,
           mtime: 1,
           backup: false,
@@ -188,7 +188,7 @@ await wait(900);
 try {
   check("world cards rendered", window.document.querySelectorAll(".world-card").length === 1);
   check("Chinese directory and dimension counts",
-    window.document.querySelector(".world-card").textContent.includes("目录 · 2 个维度"));
+    window.document.querySelector(".world-card").textContent.includes("目录 · 3 个维度"));
   check(
     "initial tab aria-selected",
     window.document.querySelector('[data-tab="worlds"]').getAttribute("aria-selected") === "true",
@@ -222,6 +222,8 @@ try {
   );
   window.document.getElementById("browse-mte").value = "MTEEyeOfHarmony";
   window.document.getElementById("browse-dims").value = "180";
+  check("dimension hints quote names with commas",
+    window.document.getElementById("browse-dims-hint").textContent.includes('"alpha,beta"'));
   window.document.getElementById("browse-scan").click();
   await wait(1400);
 
@@ -558,6 +560,17 @@ try {
     },
   }));
   window.document.querySelector('[data-tab="browse"]').click();
+  for (const id of ["browse-dims", "browse-where", "browse-mte"]) {
+    const before = requests.length;
+    fire(id, ", ,");
+    el("browse-scan").click();
+    await wait(0);
+    check(id + " rejects separators without starting a scan",
+      !requests.slice(before).some((r) => r.route === "/api/jobs/scan") &&
+      el("toast").classList.contains("err") && el("export-snapshot").disabled);
+    fire(id, "");
+  }
+  fire("browse-dims", '"alpha,beta", DIM1');
   fire("browse-mte", "O'Brien");
   fire("browse-where", 'progress>1,active=1,machine!="a,b",extra.path=C:\\Game Dir\\');
   el("browse-all").checked = true;
@@ -570,6 +583,8 @@ try {
     el("browse-range").textContent.includes("/ 616"));
   check("quoted commas survive the scan parser",
     requests.some((r) => r.route === "/api/jobs/scan" && r.body?.where?.[2] === 'machine!="a,b"'));
+  check("a quoted folder with commas is one dimension",
+    requests.some((r) => r.route === "/api/jobs/scan" && r.body?.dims?.join("|") === "alpha,beta|DIM1"));
   fire("browse-mte", "draft");
   el("browse-copy").click();
   check("copy scan command uses the completed job and PowerShell quoting",
@@ -594,7 +609,8 @@ try {
       if (run.error?.code === "ENOENT") continue;
       const args = run.status === 0 ? JSON.parse(run.stdout) : [];
       check(shell + " preserves the filter and all following arguments",
-        args.includes("extra.path=C:\\Game Dir\\") && args.slice(-4).join(" ") === "--profile 2.9.0 --json --stats");
+        args.includes("extra.path=C:\\Game Dir\\") && args.includes("alpha,beta") &&
+        args.slice(-4).join(" ") === "--profile 2.9.0 --json --stats");
     }
   }
   el("browse-last").click();
@@ -636,6 +652,7 @@ try {
   Object.assign(changes[0], replacement);
   Object.assign(changes[1], replacement);
   Object.assign(changes[2], replacement);
+  Object.assign(changes[3], { selection_changed: true, matched_before: true, matched_after: false });
   changes[1].fields.mID = { before: 160, after: 161 };
   changes[2].fields.raw = { before: { mID: 160 }, after: { mID: 161 } };
   const digits = "1152921504606846976";
@@ -676,6 +693,15 @@ try {
   el("snap-download-b").click();
   window.HTMLAnchorElement.prototype.click = click;
   check("snapshot download carries selected revision", downloadRevision === "22");
+  for (const id of ["snap-ignore", "snap-machine"]) {
+    const before = requests.length;
+    fire(id, ",");
+    el("snap-diff").click();
+    await wait(0);
+    check(id + " rejects separators without comparing",
+      !requests.slice(before).some((r) => r.route === "/api/diff") && el("toast").classList.contains("err"));
+    fire(id, "");
+  }
   const staleDiff = deferNext("/api/diff");
   el("snap-diff").click();
   fire("snap-a", snapshots[1].path, "change");
@@ -687,6 +713,8 @@ try {
   await wait(0);
   check("late diff response cannot replace a newer comparison", rowsIn("snap").length === 50 &&
     el("snap-summary").textContent.includes("616"));
+  check("machine filter membership is visible even with unchanged IDs",
+    rowsIn("snap")[3].textContent.includes("Matches machine filter → Outside machine filter"));
   check("partial comparison states coverage and unknown cases",
     el("snap-scope").textContent.includes("Sample limit") && el("snap-scope").textContent.includes("A 4 / B 5") &&
     el("snap-scope").textContent.includes("8") && el("snap-scope").classList.contains("warn"));
@@ -787,8 +815,10 @@ try {
 
   fixtures.set("/api/snapshots/import", () => ({
     path: "/tmp/report.json",
+    integer_paths: [["report", "observations", "counter"]],
     report: { report_format: 1, status: "FAIL", command: "probe watch", reason: "timeout",
-      observations: { count: 1 }, evidence: { snapshot: "/external/path.json", samples: ["<img>"] } },
+      observations: { count: 1, counter: digits, text: digits },
+      evidence: { snapshot: "/external/path.json", samples: ["<img>"] } },
   }));
   const reportStart = requests.length;
   fire("snap-import-path", "/tmp/report.json");
@@ -798,6 +828,22 @@ try {
     requests.length === reportStart + 1 && el("report-summary").textContent.includes("FAIL") &&
     el("report-files").textContent.includes("/external/path.json") &&
     el("report-body").textContent.includes("<img>") && !el("report-body").querySelector("img"));
+  el("report-copy").click();
+  for (const text of [el("report-body").textContent, lastCopy()]) {
+    const compact = text.replace(/\s/g, "");
+    check("report preserves integer and text types",
+      (compact.includes('"counter":' + digits) || compact.includes('"counter":"' + digits + 'n"')) &&
+      compact.includes('"text":"' + digits + '"'));
+  }
+  const invalidReport = deferNext("/api/snapshots/import");
+  fire("snap-import-path", "/tmp/invalid.json");
+  el("snap-import").click();
+  invalidReport({ error: "duplicate JSON key" }, 400);
+  await wait(0);
+  check("a rejected report never leaves an earlier verdict on screen",
+    el("snap-report").classList.contains("hidden") && !el("report-summary").textContent &&
+    !el("report-body").textContent && el("toast").classList.contains("err") &&
+    el("toast").textContent.includes("duplicate JSON key"));
   window.document.querySelector('[data-tab="settings"]').click();
   await wait(0);
   fixtures.set("/api/workspace", () => ({
@@ -820,12 +866,25 @@ try {
     requests.some((r) => r.route === "/api/workspace/clean" && r.body.revision === "one"));
 
   window.document.querySelector('[data-tab="live"]').click();
+  for (const id of ["live-machine", "live-dims", "live-where", "live-until"]) {
+    const before = requests.length, copies = copied.length, initial = el(id).value;
+    fire(id, ",");
+    el("live-connect").click();
+    el("live-copy").click();
+    await wait(0);
+    check(id + " rejects separators without connecting or copying a broader command",
+      !requests.slice(before).some((r) => r.route === "/api/probe/connect") &&
+      el("toast").classList.contains("err") && copied.length === copies);
+    fire(id, initial);
+  }
   const watch = {
     pid: 77, dims: [180], max: 1000, interval: 750, machine: "MTEReview",
     all: true, changes: false, where: ["active=1"], until: [],
   };
   const liveState = {
     status: "stopped", entries: many, changes: [], changes_enabled: false, samples: 1, watch,
+    alert: { count: 1, tick: 12, machines: [{ ...many[0], values: { counter: digits, text: digits } }] },
+    integer_paths: [["alert", "machines", 0, "values", "counter"]],
     frame_id: "shown-frame-42",
     scope: { kind: "live", status: "partial", reasons: ["sample_limit"] },
   };
@@ -833,6 +892,9 @@ try {
   el("live-connect").click();
   await wait(0);
   el("live-last").click();
+  check("live alert distinguishes integers from identical digit strings",
+    el("live-alert").textContent.includes("counter=" + digits) &&
+    el("live-alert").textContent.includes('text="' + digits + '"'));
   check("live page reaches 616 and discloses sample limit",
     rowsIn("live").length === 16 && el("live-scope").textContent.includes("Sample limit"));
   fire("live-search", "ReviewMachine615");

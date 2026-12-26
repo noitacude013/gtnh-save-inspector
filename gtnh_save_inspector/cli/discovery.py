@@ -252,14 +252,22 @@ def describe_cli(args, parser):
                      "point": "show and dump with --strict verify uniqueness across the selected dimensions",
                      "targets": "use --machine ID or --all for non-multiblocks. Keep the original "
                                 "filters when narrowing a snapshot",
-                     "comparison": "recapture both sides if preview_unverified prevents a strict verdict",
+                     "comparison": "use --max-changes 0 for no changes. A change in --machine membership "
+                                   "sets selection_changed and cannot be ignored by field masks",
+                     "legacy": "recapture for preview_unverified, legacy_filter_unverified or "
+                               "legacy_inventory_unverified. Prefer numeric IDs for old live snapshots",
+                     "live": "runtime_class and runtime_full_class preserve JVM matching. "
+                             "Unreadable inventory counts set invalid_fields",
                      "single_value": "a non-repeatable value option can occur only once, including aliases"},
         "formats": {"json": "single document, probe watch emits one object for one frame or an array otherwise",
                     "jsonl": "one record per line", "errors": "stderr JSON with error and code",
-                    "integer_paths": "full scan JSON and diff with --safe-integers mark converted values "
-                                     "relative to the document or each diff JSONL row",
-                    "field_paths": "literal keys take precedence. Use fields.extractor and "
-                                   "fields.source_identity for plugin fields with those names",
+                    "integer_paths": "with --safe-integers restore only tagged strings in scan, diff, "
+                                     "show, dump, groups, probe output and reports. Paths start at the "
+                                     "document root, each JSONL row, watch frame or probe dump machine",
+                    "field_paths": "fields.level selects level. Use fields.fields.level for the literal "
+                                   "key fields.level. Literal keys win over nested paths and array masks",
+                    "numbers": "integral doubles in signed long range compare as exact integers. "
+                               "Other doubles use their displayed decimal value. An unavailable delta is null",
                     "required_without_defaults": "at least one of the listed flags is required without saved defaults",
                     "variant_precedence": "first matching flag selects the JSON shape"},
         "operators": list(OPERATORS), "global_options": root["options"],

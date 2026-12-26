@@ -182,6 +182,28 @@
       .filter(Boolean);
   }
 
+  function scanDimensions() {
+    return asLines($("browse-dims").value).map((dim) => dim.replace(/^"([^"]*)"$/, "$1"));
+  }
+
+  function validateSelectors(ids) {
+    for (const id of ids) {
+      const input = $(id);
+      if (!input.value.trim()) continue;
+      if (!input.value.replaceAll(",", "").trim() ||
+          (id === "browse-dims" && scanDimensions().some((dim) => !dim.replaceAll(",", "").trim()))) {
+        input.focus();
+        toast(t("app.emptySelector"), true);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function validLiveSelectors() {
+    return validateSelectors(["live-machine", "live-dims", "live-where", "live-until"]);
+  }
+
   function rememberMachineClasses(entries) {
     for (const entry of entries || []) {
       const name = entry && entry.machine;
@@ -678,7 +700,8 @@
     renderWorlds();
     fillWorldSelects();
     updateWatchHint();
-    $("browse-dims-hint").textContent = world ? world.dims.join(", ") : "";
+    $("browse-dims-hint").textContent = world ? world.dims.map((dim) =>
+      dim.includes(",") ? JSON.stringify(dim) : dim).join(", ") : "";
     updateWorldsMessage();
   }
 
@@ -737,12 +760,16 @@
     }
     if (!$("browse-jobs").reportValidity()) return;
     const previous = resetScan();
+    if (!validateSelectors(["browse-dims", "browse-mte", "browse-where"])) {
+      if (previous) await cancelObsoleteJob(previous);
+      return;
+    }
     const request = state.scanRequest;
     state.scanWorld = state.world.path;
     setScanStatus("browse.scanning");
     state.scanParams = {
       world: state.scanWorld,
-      dims: asLines($("browse-dims").value),
+      dims: scanDimensions(),
       mte: $("browse-mte").value.trim() || null,
       where: asLines($("browse-where").value),
       jobs: Number($("browse-jobs").value || 1),
@@ -1112,10 +1139,19 @@
     link.remove();
   }
 
+  function clearReport() {
+    state.report = null;
+    $("snap-report").classList.add("hidden");
+    for (const id of ["report-summary", "report-path", "report-scope", "report-files", "report-body"]) {
+      $(id).replaceChildren();
+    }
+  }
+
   async function importSnapshot() {
     const path = $("snap-import-path").value.trim();
     if (!path) return;
     const request = ++state.importRequest;
+    clearReport();
     try {
       const data = await api("/api/snapshots/import", {
         method: "POST", body: JSON.stringify({ path }),
@@ -1130,7 +1166,10 @@
       await refreshSnapshots();
       toast(t("snap.imported"));
     } catch (error) {
-      if (request === state.importRequest) toast(error.message, true);
+      if (request === state.importRequest) {
+        clearReport();
+        toast(t("snap.importFailed") + " · " + error.message, true);
+      }
     }
   }
 
@@ -1157,11 +1196,12 @@
       row.append(key + " · " + target, button);
       files.appendChild(row);
     }
-    $("report-body").textContent = JSON.stringify(report, null, 2);
+    $("report-body").textContent = evidenceText(report, 2);
   }
 
   async function runDiff() {
     clearDiff();
+    if (!validateSelectors(["snap-machine", "snap-ignore"])) return;
     const params = diffParams();
     if (!params.a || !params.b || params.a === params.b) return toast(t("snap.distinct"), true);
     const request = state.diffRequest;
@@ -1214,6 +1254,10 @@
 
   function changeText(change) {
     const lines = [];
+    if (change.selection_changed) {
+      const match = (value) => t(value ? "snap.matched" : "snap.unmatched");
+      lines.push(match(change.matched_before) + " → " + match(change.matched_after));
+    }
     if (change.machine_before != null && change.machine_before !== change.machine_after) {
       lines.push("machine " + change.machine_before + " → " + change.machine_after);
     }
@@ -1438,6 +1482,7 @@
   }
 
   async function connectLive() {
+    if (!validLiveSelectors()) return;
     const params = liveParams();
     const form = watchForm(params);
     if (params.pid !== "auto" && !/^\d+$/.test(params.pid)) {
@@ -1515,7 +1560,8 @@
         " · " + data.alert.count + " " + t("browse.entries");
       const hit = data.alert.machines?.[0];
       if (hit) {
-        const evidence = Object.entries(hit.values || {}).map(([key, value]) => key + "=" + displayValue(value));
+        const evidence = Object.entries(hit.values || {}).map(([key, value]) =>
+          key + "=" + (typeof value === "string" ? JSON.stringify(value) : displayValue(value)));
         alert.textContent += " · " + [entryLabel(hit), ...evidence].join(" · ");
       }
     } else {
@@ -1882,13 +1928,10 @@
     $(id).addEventListener("input", clearDiff);
     $(id).addEventListener("change", clearDiff);
   }
-  $("report-close").onclick = () => {
-    state.report = null;
-    $("snap-report").classList.add("hidden");
-  };
-  $("report-copy").onclick = () => copyText([
+  $("report-close").onclick = clearReport;
+  $("report-copy").onclick = () => state.report && copyText([
     $("report-summary").textContent, state.report.path, $("report-scope").textContent,
-    JSON.stringify(state.report.report.observations || {}),
+    evidenceText(state.report.report.observations || {}),
   ].filter(Boolean).join("\n"));
   $("snap-copy").onclick = () => copyText(diffCommand());
   $("snap-copy-summary").onclick = () => copyText([
@@ -1913,7 +1956,9 @@
   $("browse-mte").addEventListener("focus", refreshMachineCandidates);
   $("live-stop").addEventListener("click", stopLive);
   $("live-save").addEventListener("click", saveLive);
-  $("live-copy").onclick = () => copyText(watchCommand());
+  $("live-copy").onclick = () => {
+    if ((livePending(state.live) && state.live.watch) || validLiveSelectors()) copyText(watchCommand());
+  };
   $("live-copy-pos").onclick = () => copyText($("inspect-pos").value.trim());
   $("inspect-chunk").onclick = () => inspect("chunk");
   $("inspect-te").onclick = () => inspect("te");

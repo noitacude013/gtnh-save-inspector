@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.2
+# GTNH Save Inspector v1.3.3
 
 只读检查 **GT New Horizons** 存档和运行中的机器。支持 Minecraft 1.7.10，内置 GTNH 2.8.4、2.9.0 机器配置包。
 
@@ -35,6 +35,7 @@ Windows 可双击 `launch-gui.cmd`。其他环境运行 `gtnh-inspect gui`。安
 
 打开「机器浏览」，维度填 `overworld`，过滤填 `progress>0`，点「扫描」。示例会列出 3 台机器。
 
+- 多个维度用逗号分隔。目录名本身含逗号时用双引号包住，例如 `"alpha,beta", DIM1`。只填分隔符会提示输入无效。
 - 点一行看详情。「原始 NBT」只预览当前区块。要确认坐标唯一，用 `show --strict`。
 - 搜索框支持坐标、机器名、数字 ID 和字段路径。试试 `15410` 或 `stored.fluid.hydrogen`。点 `PROGRESS` 或 `TOTALRUN` 排序。
 - 默认查多方块控制器。找单方块、仓、总线或管线时勾选「包含单方块/仓室/总线」。
@@ -93,7 +94,9 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - 核对数量时，优先用 `check --world` 加 `--machine ID`。跨类别查找需加 `--all`。遇到 `target_not_covered` 或 `unverified_chunks`，按目标范围用 `scan --strict --out` 重新采集。
 - 每次测试使用独立的文件名。`before.json` 是快照，`check.json` 是判定报告。给人复核时附上这两个路径。
 - 等进程结束再下结论。断言要求退出码为 0 且判定为 `PASS`。如果管道中断，即使先读到了 `PASS`，也要按最终退出码处理。
-- 按 UTF-8 分开读取标准输出和标准错误。`--json` 输出一个 JSON 文档，`--jsonl` 每行一条。JavaScript 调用方可加 `--safe-integers`，超大整数将以十进制字符串输出。
+- 按 UTF-8 分开读取标准输出和标准错误。`--json` 输出一个 JSON 文档，`--jsonl` 每行一条。加 `--safe-integers` 后，只把 `integer_paths` 标记的字符串还原为大整数。路径从当前文档或当前行开始。
+
+**复用旧快照时**，先看 `scope.reasons`。`legacy_filter_unverified` 表示旧筛选可能漏掉记录，`legacy_inventory_unverified` 表示旧库存可能少计。两种情况都需要从原存档或在线实例重采。在线复验优先传数字 ID，旧版缺少运行时类名时无法核实类名片段。
 
 ### 判断测试结果
 
@@ -114,6 +117,8 @@ gtnh-inspect diff --a before.json --b after.json --allow-field progress,totalRun
 ```
 
 先看 `comparison.status` 和 `reasons`。单边未确认的记录计入 `unobserved`。若有 `preview_unverified`，即使变化数为 0 也无法确认相同。请用同一新版工具重采两份快照。判断回档时还要核对运行时间、配方和停机原因。
+
+要验证“完全没有变化”，用 `--max-changes 0`。`--strict` 只要求范围可比。按 `--machine` 比较时，原位置的机器进入或退出筛选也算一条变化，标记为 `selection_changed`。
 
 **等待在线条件。** 先用 `probe find --json` 确认目标。`auto` 只接受唯一候选。收到 `ambiguous_pid` 时，核对 `candidate_pids` 和实例名，再传入明确的 PID。
 

@@ -86,7 +86,8 @@ def add_offline_commands(sub, scan_handler, diff_handler, check_handler):
     scan.add_argument("--fields", help="comma-separated field names to display")
     scan.add_argument("--csv", help="write the complete selected rows to a CSV file")
     scan.add_argument("--meta", action="append", help="snapshot metadata KEY=VALUE (repeatable)")
-    scan.add_argument("--compact", action="store_true", help="omit null fields from snapshots and JSON")
+    scan.add_argument("--compact", action="store_true",
+                      help="omit null fields unless needed to preserve path resolution")
     scan.add_argument("--stats", action="store_true", help="include chunk and parsing statistics")
     scan.add_argument("--strict", action="store_true", help="return 3 for incomplete source data or missing fields")
     scan.set_defaults(func=scan_handler)

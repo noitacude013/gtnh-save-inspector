@@ -4,7 +4,7 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-**v1.3.2** uses Agent 17 and protocol 18. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+**v1.3.3** uses Agent 18 and protocol 19. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
 
 ## Sampling budget and what gets sampled
 
@@ -18,7 +18,15 @@ The six category names work with `probe dump` and `probe watch`. For example,
 `--machine "hatch,15410"` accepts hatches or the specified ID. Use `--all`,
 `--machine all` or `--machine "*"` to select every category.
 
-Agent 17 checks positions before filtering and capping emitted rows. It marks
+Prefer an ID or a registered name for repeatable checks. Other names match
+the JVM's case-sensitive class prefix, class suffix or qualified name suffix.
+For example, `MTE` and `EyeOfHarmony` match `MTEEyeOfHarmony`. Its package
+prefix `tectech` and the middle fragment `EyeOf` do not match. A row saved
+by `15410,tectech` can match only the ID. Replay uses `runtime_class` and
+`runtime_full_class` to check each alternative. Recapture older snapshots
+before asserting class fragments.
+
+Agent 18 checks positions before filtering and capping emitted rows. It marks
 conflicts with `duplicatePosition`. A saved entry carries `duplicate_position`.
 These positions cannot prove a hit or a change. If a tile references an
 unavailable optional class, the agent tries its inherited coordinates. If
@@ -145,7 +153,16 @@ Complete frames written inside the window can still be processed afterwards.
 Finishing a file write may delay command exit without extending the window.
 An explicit stop and a newer session can both produce `stopped_or_superseded`.
 
-Protocol 18 accepts an optional `timeoutNanos` budget. Bounded machine
+Protocol 19 marks unreadable inventory totals with `inventory.incomplete`.
+If any stack size is unknown, both `itemCount` and `slotsUsed` are null.
+The CLI lists them under `invalid_fields`. Recapture old inventories before
+testing totals because an unreadable stack could previously look empty.
+
+Each new outage emits `no-server`, even after a brief recovery. An outage
+after sampling starts marks subsequent saved scopes with `incomplete_sample`.
+Waiting for the first server at startup does not count as an interruption.
+
+Since protocol 18 the agent accepts an optional `timeoutNanos` budget. Bounded machine
 samples include `elapsedMs` in the raw stream and `scope.elapsed_ms` in the
 CLI. On expiry the agent sends `{"status":"stopped","timedOut":true}`.
 For older agents, the reader can only compare the timestamps of received
@@ -183,7 +200,7 @@ schema extractor, so a live sample and a save scan produce identical field names
 
 ## How it works
 
-1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-17.jar`) and attach helper
+1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-18.jar`) and attach helper
    (`live/agent/attach/AttachMain.class`).
 2. It runs `java --add-modules jdk.attach -cp <attach dir> AttachMain <pid> <agent.jar> <args>`.
    Long or non-ASCII options travel in a temporary UTF-8 file. The `file64=`
@@ -242,7 +259,7 @@ out=<jsonl path>;stop=<stop flag path>;interval=<ms>;timeoutNanos=<ns>;filter=<c
 
 ## Agent class versioning
 
-The agent class and jar are versioned (`LiveProbeAgent17` / `live-probe-17.jar`). A running
+The agent class and jar are versioned (`LiveProbeAgent18` / `live-probe-18.jar`). A running
 game keeps the first class it loaded, so bumping the version is what lets a fixed agent load
 without restarting Minecraft. Bump both names in `agents/java/`, `agents/build.ps1`,
 `agents/build.sh` and `gtnh_save_inspector/live/attach.py` when changing the agent.

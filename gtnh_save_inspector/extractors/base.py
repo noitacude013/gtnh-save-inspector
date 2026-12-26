@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..machines import legacy_name
+from ..measurements import INVALID_READING, difference
 
 
 class Extractor:
@@ -53,7 +54,8 @@ def reason_key(value):
 def idle_since_stop(total, last):
     """A mistyped NBT counter cannot produce a duration, but its TE is usable."""
     if type(total) in (int, float) and type(last) in (int, float):
-        return total - last
+        value = difference(total, last)
+        return value if value is not None else INVALID_READING
     return None
 
 
@@ -94,22 +96,31 @@ def common_fields(te: dict) -> dict:
 def inventory_summary(te: dict):
     """Summarise a GT ``Inventory`` NBT list (offline) or live inventory dict."""
     live = te.get("inventory")
-    if isinstance(live, dict):
+    if "Inventory" not in te and isinstance(live, dict):
         return {
             "slots": live.get("slots"),
             "slotsUsed": live.get("slotsUsed"),
             "itemCount": live.get("itemCount"),
         }
-    inventory = te.get("Inventory")
-    if not isinstance(inventory, list):
+    if "Inventory" not in te:
         return None
+    inventory = te["Inventory"]
+    if not isinstance(inventory, list):
+        return dict.fromkeys(("slots", "slotsUsed", "itemCount"), INVALID_READING)
     used = 0
     items = 0
     for entry in inventory:
-        if not isinstance(entry, dict):
+        if entry == {}:
             continue
-        count = entry.get("Count")
-        if isinstance(count, int) and count > 0:
+        count = entry.get("Count") if isinstance(entry, dict) else None
+        if type(count) is float and count.is_integer() and count < (1 << 63):
+            count = int(count)
+        if type(count) is not int or count < 0:
+            # The length is known, but even one unreadable stack prevents
+            # any conclusion about emptiness or the total number of items.
+            used = items = INVALID_READING
+            break
+        if count > 0:
             used += 1
             items += count
     return {"slots": len(inventory), "slotsUsed": used, "itemCount": items}

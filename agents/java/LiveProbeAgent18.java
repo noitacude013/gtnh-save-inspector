@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Live probe agent for gtnh-save-inspector (protocol version 18).
+ * Live probe agent for gtnh-save-inspector (protocol version 19).
  *
  * Attached to a running GTNH client/server JVM, it periodically writes one JSON line
  * describing every GregTech meta tile entity it can find:
@@ -31,6 +31,8 @@ import java.util.TreeSet;
  *  "dim":180,"x":..,"y":..,"z":..,"chunk":[cx,cz],"chunkModified":true,
  *  "fields":{...},"inventory":{...}}]}
  *
+ * Version 19 distinguishes unreadable item counts from zero and reports each
+ * new server outage, including those shortly after a successful reconnection.
  * Version 18 isolates tile reflection failures and enforces the sampling window
  * in the agent even when the attach helper takes time to return.
  * Version 17 marks position conflicts even across filters and machine caps.
@@ -53,7 +55,7 @@ import java.util.TreeSet;
  * out=PATH;stop=PATH;session=ID;interval=1000;filter=A,B;samples=1;timeoutNanos=0;log=PATH;maxfields=400
  * mbonly=true;delegates=false;mode=machines|worlds|chunk|te;max=500
  */
-public class LiveProbeAgent17 {
+public class LiveProbeAgent18 {
 
     /** Parse the filter once per attach, even for multi-ID pipe families. */
     static final class MachineFilter {
@@ -301,7 +303,7 @@ public class LiveProbeAgent17 {
         // Changing current invalidates the previous sampler. Only its own
         // thread may close the streams, after notifying its reader of exit.
         Session session;
-        synchronized (LiveProbeAgent17.class) {
+        synchronized (LiveProbeAgent18.class) {
             generationCounter++;
             session = new Session(generationCounter, out, log, stopPath, sessionTag, filter, mode,
                     maxMachines, maxFields, dimFilter, targetX, targetY, targetZ,
@@ -309,7 +311,7 @@ public class LiveProbeAgent17 {
             session.timeoutNanos = timeoutNanos;
             current = session;
         }
-        logline(session, "live probe 17 attached (protocol=18, generation=" + session.generation
+        logline(session, "live probe 18 attached (protocol=19, generation=" + session.generation
                 + ", interval=" + intervalMs + "ms, filter=" + filter
                 + ", mbonly=" + multiblocksOnly + ")");
         retirePreviousAgent(session);
@@ -330,7 +332,7 @@ public class LiveProbeAgent17 {
                             + "\"" + (session.timedOut ? ",\"timedOut\":true" : "")
                             + ",\"time\":" + System.currentTimeMillis() + "}");
                     closeQuietly(session);
-                    synchronized (LiveProbeAgent17.class) {
+                    synchronized (LiveProbeAgent18.class) {
                         if (current == session) current = null;
                     }
                     if (session.stopPath != null && session.stopPath.contains(".stop.")) {
@@ -365,8 +367,8 @@ public class LiveProbeAgent17 {
         for (Class<?> prior : inst.getAllLoadedClasses()) {
             String name = prior.getName();
             if (!"LiveProbeAgent14".equals(name) && !"LiveProbeAgent15".equals(name)
-                    && !"LiveProbeAgent16".equals(name)) continue;
-            if (prior.getClassLoader() != LiveProbeAgent17.class.getClassLoader()) continue;
+                    && !"LiveProbeAgent16".equals(name) && !"LiveProbeAgent17".equals(name)) continue;
+            if (prior.getClassLoader() != LiveProbeAgent18.class.getClassLoader()) continue;
             try {
                 Field currentField = prior.getDeclaredField("current");
                 if (!(name + "$Session").equals(currentField.getType().getName())) continue;
@@ -709,6 +711,8 @@ public class LiveProbeAgent17 {
                     if (line != null) {
                         if (stale(session) || stopRequested(session) || session.expired()) return false;
                         writeLine(session, line);
+                        // Rate-limit repeated notices only within the same outage.
+                        session.lastStatus = 0L;
                         session.samples++;
                         if (session.samples >= session.samplesLeft) {
                             return true;
@@ -717,6 +721,10 @@ public class LiveProbeAgent17 {
                 }
             } catch (Throwable t) {
                 logline(session, "ERR " + t);
+                // A failed lookup or frame is a gap even if later polls succeed.
+                if (!stale(session) && "machines".equals(session.mode)) {
+                    writeLine(session, "{\"status\":\"incomplete_sample\"}");
+                }
             }
             try {
                 long remaining = session.intervalMs;
@@ -1049,8 +1057,16 @@ public class LiveProbeAgent17 {
             if (stack == null) {
                 continue;
             }
-            Integer count = intObject(fieldValue(stack, "stackSize", "field_77994_a"));
-            if (count == null || count <= 0) {
+            Object size = fieldValue(stack, "stackSize", "field_77994_a");
+            // An optional mod can prevent reflection even on an inherited field.
+            // A partial total cannot prove any equality, especially an empty slot.
+            if (!(size instanceof Integer || size instanceof Short || size instanceof Byte || size instanceof Long)
+                    || ((Number) size).longValue() > Integer.MAX_VALUE || ((Number) size).longValue() < 0L) {
+                return "{\"slots\":" + items.length
+                    + ",\"slotsUsed\":null,\"itemCount\":null,\"items\":[],\"incomplete\":true}";
+            }
+            int count = ((Number) size).intValue();
+            if (count == 0) {
                 continue;
             }
             used++;

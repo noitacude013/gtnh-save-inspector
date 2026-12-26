@@ -11,11 +11,14 @@ sample meaningful instead of a wall of spurious changes.
 
 from __future__ import annotations
 
+from functools import lru_cache
+import re
+
 from ..dimensions import label_for_id
 from ..filters import normalize_measurements
 from ..machines import get_active_profile
 from ..extractors.schema import SchemaExtractorLive
-from .evidence import live_identity_conflict, mark_duplicate_positions
+from .evidence import live_identity_conflict, mark_duplicate_positions, runtime_names
 
 _LIVE = SchemaExtractorLive()
 _CATEGORIES = frozenset(("machine", "hatch", "multiblock", "pipe", "storage", "other"))
@@ -34,6 +37,15 @@ def multiblocks_only(machine, include_fallback):
     return not include_fallback and (machine or "").strip().lower() in ("", "gtmultiblock")
 
 
+@lru_cache(maxsize=128)
+def _registered_targets(catalog, token, pack):
+    """Avoid scanning both catalogs again for every row of a replay."""
+    if token.casefold() not in catalog.exact_names and token.casefold() not in catalog.ambiguous_names:
+        return ()
+    spec = agent_filter(token, pack)
+    return tuple(spec.split(",")) if spec and spec != token else ()
+
+
 def live_selectors(machine, profile=None):
     """Return (selector, literal JVM name) pairs for coverage and comparison.
 
@@ -43,16 +55,17 @@ def live_selectors(machine, profile=None):
     from ..machines import canonical_machine_name, registry
     if selects_all(machine):
         return [("all", False)]
+    if (machine or "").strip().casefold() == "gtmultiblock":
+        return [("multiblock", False)]
     catalog = registry()
-    pack = catalog.profile_named(profile)
+    pack = catalog.profile_named(getattr(profile, "pack", profile))
     result = []
     for token in machine_tokens(machine):
         if token.isdecimal():
             result.append((str(int(token)), False))
         elif token.casefold() in _CATEGORIES:
             result.append((token.casefold(), False))
-        elif (token.casefold() not in catalog.exact_names
-              and token.casefold() not in catalog.ambiguous_names) or agent_filter(token, pack) == token:
+        elif not _registered_targets(catalog, token, pack):
             result.append((token, True))
         else:
             result.append((canonical_machine_name(token), False))
@@ -69,6 +82,8 @@ def covers_live_query(scope, machine, found):
     def covers(original, literal, wanted, raw):
         # An offline substring search would incorrectly infer that "EyeOf"
         # captured MTEEyeOfHarmony, or that "MTE" and "mte" are equivalent.
+        if raw and (not found or not scope.get("runtime_names_complete")):
+            return False
         unrestricted = original in ("", "all") and scope.get("include_fallback")
         if (literal or raw) and not unrestricted and (original, literal) != (wanted, raw):
             return False
@@ -79,24 +94,61 @@ def covers_live_query(scope, machine, found):
         for wanted, raw in requested)
 
 
-def live_selection_conflict(entry, machine, profile=None):
-    """Check exact probe selectors against the saved row, including legacy raw IDs.
+def runtime_names_complete(entries):
+    """An empty or legacy capture cannot prove JVM fragment coverage."""
+    seen = False
+    for row in entries or ():
+        if not runtime_names(row):
+            return False
+        seen = True
+    return seen
 
-    A JVM prefix or suffix match may refer to a runtime class absent from
-    the snapshot. Such alternatives cannot be disproven from a label alone.
-    """
+
+def matches_live_machine(entry, wanted, profile=None):
+    """Replay MachineFilter against the runtime class, never a fuzzy label."""
     from ..core.snapshot import machine_id, matches_machine
-    tokens = machine_tokens(machine)
+    from ..machines import registry
+    tokens = machine_tokens(wanted)
+    if not tokens or selects_all(wanted):
+        return True
+    if (wanted or "").strip().casefold() == "gtmultiblock":
+        return is_multiblock_entry(entry)
+    names = runtime_names(entry)
+    catalog = registry()
+    pack = catalog.profile_named(getattr(profile, "pack", profile))
     for token in tokens:
-        if token.isdecimal():
+        if token.isdecimal() or token.startswith("#"):
+            if token.startswith("#") and not re.fullmatch(r"#[+-]?\d+", token):
+                continue
             try:
-                if machine_id(entry) == int(token):
-                    return False
+                if machine_id(entry) == int(token.removeprefix("#")):
+                    return True
             except ValueError:
                 continue  # An overlong decimal cannot identify a Java int.
-        elif token.casefold() not in _CATEGORIES or matches_machine(entry, token, profile):
-            return False
-    return bool(tokens)
+            continue
+        targets = _registered_targets(catalog, token, pack)
+        if token.casefold() in _CATEGORIES or (targets and not names):
+            if matches_machine(entry, token, profile):
+                return True
+        elif names:
+            simple, full = names
+            if targets:
+                if "=" + full in targets or "#" + str(machine_id(entry)) in targets:
+                    return True
+            elif token.startswith("="):
+                if full == token[1:]:
+                    return True
+            elif (simple.startswith(token) or simple.endswith(token)
+                  or full == token or full.endswith("." + token)):
+                return True
+    return False
+
+
+def live_selection_conflict(entry, machine, profile=None, include_fallback=None):
+    """A saved row must match at least one alternative of its own capture."""
+    if include_fallback is not None and (machine or "").strip().casefold() in ("", "gtmultiblock"):
+        return not include_fallback and not matches_live_machine(entry, "multiblock", profile)
+    return not matches_live_machine(entry, machine, profile)
 
 
 def live_candidates(entries, machine, include_fallback=False, profile=None):
@@ -104,21 +156,9 @@ def live_candidates(entries, machine, include_fallback=False, profile=None):
     entries = mark_duplicate_positions(entries)
     if multiblocks_only(machine, include_fallback):
         return [entry for entry in entries if is_multiblock_entry(entry)]
-    tokens = machine_tokens(machine)
-    categories = {name.casefold() for name in tokens} & _CATEGORIES
-    if selects_all(machine):
+    if selects_all(machine) or (machine or "").strip().casefold() in ("", "gtmultiblock"):
         return entries
-    if not categories:
-        if tokens and all(token.isdecimal() for token in tokens):
-            return [entry for entry in entries if not live_selection_conflict(entry, machine, profile)]
-        return entries
-    # Comma-separated alternatives are ORed. Keep explicit ID and class
-    # alternatives even when their category differs from the others.
-    from ..core.snapshot import matches_machine
-    others = [name for name in tokens if name.casefold() not in categories]
-    return [entry for entry in entries
-            if (entry.get("fields") or {}).get("machineCategory") in categories
-            or any(matches_machine(entry, name, profile) for name in others)]
+    return [entry for entry in entries if matches_live_machine(entry, machine, profile)]
 
 
 def to_pseudo_nbt(fields: dict, machine_class=None) -> dict:
@@ -168,9 +208,12 @@ def machine_to_entry(machine: dict, dim_labels=None) -> dict:
                 sample["fields"].pop("mID", None)
     fields = _LIVE.extract(sample)
     label = fields.get("machineName") or sample.get("class") or "GTMachine"
+    chunk = sample.get("chunk")
+    if chunk is None and type(sample.get("x")) is int and type(sample.get("z")) is int:
+        chunk = [sample["x"] >> 4, sample["z"] >> 4]
     entry = {
         "dim": dimension_label(sample.get("dim"), dim_labels),
-        "chunk": sample.get("chunk") or [None, None],
+        "chunk": chunk,
         "pos": [sample.get("x"), sample.get("y"), sample.get("z")],
         "machine": label,
         "fields": fields,
@@ -179,9 +222,19 @@ def machine_to_entry(machine: dict, dim_labels=None) -> dict:
         entry["chunk_modified"] = sample["chunkModified"]
     if sample.get("duplicatePosition") is True:
         entry["duplicate_position"] = True
+    # Preserve the JVM names separately from the profile's decoded class.
+    # Some bridges emit only an unqualified class name.
+    if sample.get("class"):
+        entry["runtime_class"] = sample["class"]
+        entry["runtime_full_class"] = sample.get("fullClass") or sample["class"]
     profile = get_active_profile()
     if invalid_id or live_identity_conflict(entry, profile.pack if profile else None):
         entry["invalid_fields"] = ["mID"]
+    inventory = sample.get("inventory")
+    if isinstance(inventory, dict) and inventory.get("incomplete") is True:
+        entry.setdefault("invalid_fields", []).extend(("inventory.itemCount", "inventory.slotsUsed"))
+        if "inventory" in fields:
+            fields["inventory"].update(itemCount=None, slotsUsed=None)
     return normalize_measurements(entry)
 
 

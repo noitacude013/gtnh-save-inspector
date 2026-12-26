@@ -43,8 +43,7 @@ def decoder_name(machine, profile):
 
 
 def apply_decoders(fields, te, machine, profile, live=False):
-    """Run the generic value normaliser and then any machine-specific decoder."""
-    _normalise_tags(fields)
+    """Apply machine-specific names to fields already decoded by the schema."""
     function = DECODERS.get(decoder_name(machine, profile))
     if function is not None:
         function(fields, te, machine, profile, live)
@@ -95,7 +94,7 @@ def fluid_from_tag(tag, *, used=None):
     """Forge 1.7.10 ``FluidStack.writeToNBT`` uses ``FluidName``/``Amount``.
 
     Also accepts the already-normalised ``{"name", "amount"}`` shape so a
-    decoder can run after ``_normalise_tags`` without losing the alias.
+    decoder can run after stack extraction without losing the alias.
     """
     if not isinstance(tag, dict):
         return None
@@ -158,8 +157,24 @@ def item_from_tag(tag, *, used=None):
     }
 
 
-# A cover or result can have an 'id' without being an inventory stack.
-_NON_STACK_TAGS = frozenset(("gt.covers", "shutDownReason", "checkRecipeResult"))
+EOH_PREFIX = "eyeOfHarmonyOutput"
+EOH_OUTPUTS = (EOH_PREFIX + "itemOutput", EOH_PREFIX + "fluidOutput")
+
+
+def eoh_output(tag):
+    """Resolve names before ordering, truncating or hashing output compounds."""
+    result = {}
+    for key, value in tag.items():
+        public = key.removeprefix(EOH_PREFIX)
+        # A real, unprefixed key keeps its address. Preserve the other key
+        # verbatim, regardless of insertion order or repeated prefixes.
+        result[key if not public or public in tag else public] = value
+    return result
+
+
+# A cover, result or output map can have an 'id' without being a stack.
+_NON_STACK_TAGS = frozenset(("gt.covers", "shutDownReason", "checkRecipeResult",
+                             *EOH_OUTPUTS, EOH_PREFIX + "recipeFixedOutputs"))
 
 
 def split_stack(name, tag):
@@ -167,31 +182,16 @@ def split_stack(name, tag):
     if name in _NON_STACK_TAGS:
         return tag, None
     used = set()
-    if fluid_from_tag(tag, used=used) is None and item_from_tag(tag, used=used) is None:
+    visible = fluid_from_tag(tag, used=used) or item_from_tag(tag, used=used)
+    if visible is None:
         return tag, None
-    visible = {key: value for key, value in tag.items() if key in used}
     omitted = {key: value for key, value in tag.items() if key not in used}
     return visible, omitted
-
-
-def _normalise_tags(fields):
-    """Replace raw Forge compound shapes with compact dicts."""
-    for key, value in list(fields.items()):
-        if isinstance(value, dict) and key not in _NON_STACK_TAGS:
-            fluid = fluid_from_tag(value)
-            if fluid is not None:
-                fields[key] = fluid
-                continue
-            item = item_from_tag(value)
-            if item is not None:
-                fields[key] = item
 
 
 # --------------------------------------------------------------------------- #
 # Eye of Harmony (TecTech)
 # --------------------------------------------------------------------------- #
-EOH_PREFIX = "eyeOfHarmonyOutput"
-
 EOH_NAMES = {
     "recipeRunning": "recipeRunning",
     "recipeSuccessChance": "recipeSuccessChance",
@@ -260,11 +260,6 @@ def _eye_of_harmony(fields, te, machine, profile, live):
         payload = fields.get(container)
         if not isinstance(payload, dict):
             continue
-        normalised = {}
-        for child_key, child in payload.items():
-            name = child_key[len(EOH_PREFIX):] if child_key.startswith(EOH_PREFIX) else child_key
-            normalised[name] = child
-        fields[container] = normalised
         # Read counters from the original compound, independent of preview order.
         raw = te.get(EOH_PREFIX + container, payload)
         if not isinstance(raw, dict):

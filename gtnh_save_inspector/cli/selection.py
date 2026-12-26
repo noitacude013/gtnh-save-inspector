@@ -161,7 +161,9 @@ def group_rows(items, field):
 def print_groups(args, data):
     for group in data.get("groups", ()):
         value = group["value"]
-        label = "<missing>" if value is None else str(value)
+        # Keep 123 and "123" distinguishable in the terminal too. Escaping
+        # embedded line breaks also keeps each group on a single line.
+        label = "<missing>" if value is None else json.dumps(value, ensure_ascii=False, default=str)
         print("%7d  %s" % (group["count"], label))
 
 

@@ -13,7 +13,8 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, Optional, Tuple
 
-from .core.preview import ambiguous_path, has_preview_marker
+from .core.preview import ambiguous_metadata, ambiguous_path, has_preview_marker
+from .measurements import INVALID_READING, large_integral_reading as _large_integral_reading, reading
 
 OPERATORS = ("<=", ">=", "!=", "==", "=", "<", ">")
 _OPERATOR = re.compile("|".join(map(re.escape, OPERATORS)))
@@ -62,16 +63,14 @@ def parse_filters(expressions: Optional[Iterable[str]]) -> List[Tuple[str, str, 
     return [parse_where(expression) for expression in expressions or []]
 
 
-def _large_integral_reading(value):
-    """An integer-valued double in Java's long range can have a rounded decimal spelling."""
-    return value.is_integer() and abs(value) >= (1 << 53) and -(1 << 63) <= value < (1 << 63)
-
-
 def normalize_measurements(entry):
     """Preserve gaps and preview metadata, including in saved evidence."""
     missing = set(entry.get("invalid_fields") or ())
 
     def clean(value, path):
+        if value is INVALID_READING:
+            missing.add(path)
+            return None
         if type(value) is float:
             if not math.isfinite(value):
                 missing.add(path)
@@ -87,7 +86,7 @@ def normalize_measurements(entry):
             result = value
             data = value.items() if isinstance(value, dict) else enumerate(value)
             for key, child in data:
-                if type(child) not in (float, dict, list, tuple):
+                if type(child) not in (float, dict, list, tuple) and child is not INVALID_READING:
                     continue
                 fixed = clean(child, ("%s.%s" % (path, key)) if path else str(key))
                 if fixed is not child:
@@ -141,7 +140,7 @@ def resolve_field(entry: dict, field: str):
     # Historical row selectors (machine, dim, pos, ...) still win by default.
     if field in entry and not (field in ("extractor", "source_identity", "preview_count")
                                and field in value):
-        return entry[field]
+        return None if ambiguous_metadata(entry, field) else entry[field]
     if field in value and not field.startswith("fields."):
         return value[field]
     path = payload_path(entry, field)
@@ -157,10 +156,8 @@ def _compare(actual, operator: str, expected) -> bool:
         return False
     if (type(actual) is bool) != (type(expected) is bool):
         return operator == "!="
-    if type(expected) in (int, Decimal) and type(actual) is float:
-        # Include older, unnormalized snapshots. Fractional and out-of-long
-        # scientific quantities retain their displayed decimal semantics.
-        actual = int(actual) if _large_integral_reading(actual) else Decimal(str(actual))
+    if type(expected) in (int, float, Decimal) and type(actual) in (int, float, Decimal):
+        actual, expected = reading(actual), reading(expected)
     if operator in ("=", "=="):
         return actual == expected
     if operator == "!=":

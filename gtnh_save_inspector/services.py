@@ -44,6 +44,7 @@ from .export import write_csv
 from .extractors import find_extractor
 from .extractors.plugins import plugin_signature
 from .filters import normalize_measurements, parse_filters, resolve_field
+from .measurements import reading
 from .machines import (
     finish_profile_detection, get_active_profile, gt_identity, infer_scan_profile, prepare_scan_profile,
     registry as machine_registry,
@@ -121,7 +122,7 @@ def validate_snapshot(payload, label="snapshot") -> dict:
             raise ValueError("%s entry %d machine is not a string" % (label, index))
         if "duplicate_position" in entry and type(entry["duplicate_position"]) is not bool:
             raise ValueError("%s entry %d has invalid duplicate_position" % (label, index))
-        for key in ("machine_alias", "extractor"):
+        for key in ("machine_alias", "extractor", "runtime_class", "runtime_full_class"):
             if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
                 raise ValueError("%s entry %d has invalid %s" % (label, index, key))
         if "source_identity" in entry:
@@ -290,7 +291,7 @@ def scan(
         def sort_key(entry):
             value = resolve_field(entry, sort)
             if isinstance(value, (int, float)):
-                return (0, -value)
+                return (0, -reading(value))
             return (1, str(value))
 
         entries.sort(key=sort_key)
@@ -672,19 +673,11 @@ def save_snapshot(snapshot: Snapshot, path: str, compact: bool = False) -> str:
 
 
 def load_snapshot(path: str) -> dict:
+    from .core.legacy import prepare_legacy
+
     path = os.path.expanduser(str(path))
     data = validate_snapshot(load_snapshot_file(path), str(path))
-    scope = (data.get("snapshot", {}).get("meta") or {}).get("scope")
-    if (data.get("tool_version") in ("1.3", "1.3.1") and isinstance(scope, dict)
-            and scope.get("kind") == "offline" and not scope.get("plugins")):
-        # Older NBT reads replaced each Java surrogate pair with six U+FFFD
-        # characters. Those snapshots cannot attest to the original string.
-        from .core.nbt import legacy_text_gaps
-        for row in data["entries"]:
-            if not row.get("extractor"):
-                gaps = set(legacy_text_gaps(row.get("fields", {})))
-                if gaps:
-                    row["invalid_fields"] = sorted(gaps.union(row.get("invalid_fields", ())))
+    prepare_legacy(data)
     return data
 
 

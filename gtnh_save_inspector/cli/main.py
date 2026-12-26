@@ -122,10 +122,11 @@ def _point_query(args, *, raw):
         payload = {"dim": dim, "pos": list(pos), "nbt": nbt.squash(item, max_items=args.max_items)}
     else:
         names = _parse_field_selection(args.fields)
+        requested = [name.removeprefix("fields.") for name in names or ()]
         invalid = [field for field in entry.get("invalid_fields", ())
                    if not names or "fields" in names or any(
-                       field == name or field.startswith(name + ".") or name.startswith(field + ".")
-                       for name in names)]
+                       field == name or field.startswith((name + ".", name + "["))
+                       or name.startswith((field + ".", field + "[")) for name in requested)]
         if invalid:
             warning = "invalid fields unavailable: %s" % ", ".join(invalid)
             if args.strict:
@@ -503,6 +504,10 @@ def cmd_probe_dump(args) -> int:
         incomplete = True
         reason = "identity_conflict"
         empty_message = "conflicting live machine IDs; check the selected --profile"
+    elif "invalid_fields" in scope["reasons"]:
+        incomplete = True
+        reason = "invalid_fields"
+        empty_message = "probe could not read fields: " + ", ".join(scope["invalid_fields"])
     elif scope["missing_dims"] and set(scope["dims"]) != set(scope["missing_dims"]):
         # Keep the established no_target exit for a wholly unloaded request.
         # A mixed result must not look like a complete multi-world capture.
@@ -554,6 +559,7 @@ def _watch_frame(sample, scope, entries, matched, until_rules, changes):
 
 def _watch_history(args, stream, result, world_name, sample, rows, entries):
     meta = _live_metadata(args, world_name, sample, rows, rows, "history")
+    result.annotate_scope(meta["scope"])
     stream.append({
         "session": result.session, "sample": result.samples, "source": "live:%d" % args.pid,
         "tick": sample.get("tick"), "time": sample.get("time"), "scope": meta["scope"],
@@ -638,6 +644,10 @@ def cmd_probe_watch(args) -> int:
                 entries = filter_entries(candidates, rules)
                 matched = valid_matches(candidates, filter_entries(entries, until_rules)) if until_rules else []
                 meta = _live_metadata(args, world_name, sample, candidates, entries, "watch")
+                # The window stays incomplete after a disconnect, but later
+                # healthy frames still provide valid per-machine changes.
+                incomplete_frame = "incomplete_sample" in meta["scope"]["reasons"]
+                partial_frame = meta["scope"]["status"] != "complete"
                 result.observe(meta["scope"], entries, matched, until_rules)
                 if args.history:
                     _watch_history(args, stream, result, world_name, sample, rows, entries)
@@ -646,6 +656,7 @@ def cmd_probe_watch(args) -> int:
                 if args.save:
                     saved_meta = (_live_metadata(args, world_name, sample, candidates,
                                                  matched, "trigger") if matched else meta)
+                    result.annotate_scope(saved_meta["scope"])
                     _save_live_snapshot(args, matched or entries, world_name, saved_meta)
                     if args.report and "snapshot" not in result.evidence:
                         result.evidence["snapshot"] = str(Path(args.save).expanduser().resolve())
@@ -662,16 +673,15 @@ def cmd_probe_watch(args) -> int:
                 if args.changes:
                     # A failed dimension is not a removal. Compare the
                     # next good frame against the last reliable baseline.
-                    if "incomplete_sample" in meta["scope"]["reasons"]:
+                    if incomplete_frame:
                         changes = []
                     else:
-                        partial = meta["scope"]["status"] != "complete"
-                        observed = valid_matches(candidates, entries) if partial else entries
+                        observed = valid_matches(candidates, entries) if partial_frame else entries
                         changes = filter_changes(diff_entries(previous, observed,
-                                                              common_only=partial or previous_partial),
+                                                              common_only=partial_frame or previous_partial),
                                                  min_delta=args.min_delta, fields=field_names)
                         previous = observed
-                        previous_partial = partial
+                        previous_partial = partial_frame
                 if not text_mode:
                     stream.emit(_watch_frame(sample, display_scope, entries, matched,
                                              until_rules, changes))
@@ -754,6 +764,11 @@ def _inspect_probe(args, mode, parameters=""):
         if args.json:
             print(_json_text(args, summary))
         return None, _error(args, "could not read all loaded dimensions", 3, reason="incomplete_sample")
+    inventory = summary.get("inventory")
+    if mode == "te" and isinstance(inventory, dict) and inventory.get("incomplete"):
+        if args.json:
+            print(_json_text(args, summary))
+        return None, _error(args, "could not read all inventory counts", 3, reason="invalid_fields")
     if args.json:
         print(_json_text(args, summary))
         return None, 0

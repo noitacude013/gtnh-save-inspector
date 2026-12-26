@@ -30,20 +30,17 @@ from ..machines import (
 )
 from ..machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, apply_decoders, decoder_name,
-    split_stack,
+    EOH_OUTPUTS, eoh_output, split_stack,
 )
-from ..core.preview import PreviewHashes, child_path, fingerprint
+from ..core.preview import (
+    BYTE_LIMIT, CONTAINER_LIMIT, DYNAMIC_LIMIT, EXTRA_LIMIT, PreviewHashes, child_path,
+    fingerprint, shadows_child,
+)
 
 #: Keys that are structural rather than machine state.
 BOOKKEEPING_KEYS = frozenset({
     "x", "y", "z", "id", "mID", "nbtVersion", "m", "n",
 })
-
-#: Caps for nested payloads so a bee storage or fluid list cannot turn one
-#: machine into hundreds of kilobytes of snapshot/JSON.
-CONTAINER_LIMIT = 8
-DYNAMIC_LIMIT = 16
-EXTRA_LIMIT = 32
 
 #: Order used by the GUI/CLI when listing fields.
 GROUP_ORDER = ("progress", "state", "power", "config", "storage",
@@ -169,6 +166,8 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
             # Preserve scalar aliases even when the stack decoder only
             # displays its ID, count and damage.
             if isinstance(value, dict):
+                if spec.name in EOH_OUTPUTS:
+                    value = eoh_output(value)
                 if len(value) <= CONTAINER_LIMIT:
                     for child_key, child in value.items():
                         if type(child) in (str, int, float, bool):
@@ -205,7 +204,9 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
     if fields.get("mSoftMallet") is not None:
         fields["softMallet"] = fields["mSoftMallet"]
 
-    inventory = inventory_summary(te)
+    # A live inventory comes from the agent's dedicated summary, never
+    # from a reflected array named like an offline inventory tag.
+    inventory = None if live else inventory_summary(te)
     if inventory:
         fields["inventory"] = inventory
         consumed.add("Inventory")
@@ -287,7 +288,7 @@ def _ordered_keys(values):
         # Preserve the leading slots of numbered series (slot2 before slot10).
         base = name.rstrip("0123456789")
         digits = name[len(base):]
-        shadows = "." in name and name.partition(".")[0] in values
+        shadows = shadows_child(name, values)
         # Never let a display marker impersonate a real "..." key in the tail.
         return (name != "...", not shadows, not digits, base, len(digits), digits)
 
@@ -298,9 +299,9 @@ def _compact(value, previews, path):
     """Bound nested payloads: lists/compounds keep a preview, bytes become hex."""
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
-        if len(raw) > 32:
-            previews.record(path, memoryview(raw)[32:])
-        return {"hex": raw[:32].hex(), "length": len(raw)}
+        if len(raw) > BYTE_LIMIT:
+            previews.record(path, memoryview(raw)[BYTE_LIMIT:])
+        return {"hex": raw[:BYTE_LIMIT].hex(), "length": len(raw)}
     if isinstance(value, dict):
         preview = {}
         keys = _ordered_keys(value) if len(value) > CONTAINER_LIMIT else value

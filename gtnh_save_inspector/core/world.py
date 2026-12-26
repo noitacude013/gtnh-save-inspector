@@ -19,10 +19,24 @@ REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca", re.IGNORECASE | re.ASCI
 ChunkNeedle = Union[bytes, Tuple[bytes, ...]]
 
 
+def level_file(directory):
+    """Find the actual header spelling without folding dimension names."""
+    default = os.path.join(directory, "level.dat")
+    if os.name == "nt":
+        return default if os.path.isfile(default) else None
+    if not os.path.isdir(directory):
+        return None
+    with os.scandir(directory) as listing:
+        headers = [e.path for e in listing if e.name.casefold() == "level.dat" and e.is_file()]
+    if len(headers) > 1:
+        raise WorldError("multiple level.dat files in %s" % directory)
+    return headers[0] if headers else None
+
+
 def inside_world(directory) -> bool:
     """Check a destination before creating folders, including linked parents."""
     root = Path(directory).resolve()
-    return any((path / "level.dat").is_file() for path in (root, *root.parents))
+    return any(level_file(path) for path in (root, *root.parents))
 
 
 def validate_output_name(path) -> None:
@@ -191,7 +205,10 @@ class DirectoryWorld(WorldSource):
             raise WorldError("not a directory: %s" % root)
 
     def _abs(self, relpath: str) -> str:
-        return os.path.join(self.path, relpath.replace("/", os.sep))
+        path = os.path.join(self.path, relpath.replace("/", os.sep))
+        if relpath.rpartition("/")[2] == "level.dat":
+            return level_file(os.path.dirname(path)) or path
+        return path
 
     def read(self, relpath: str) -> bytes:
         with open(self._abs(relpath), "rb") as handle:
@@ -277,16 +294,24 @@ class ZipWorld(WorldSource):
         # Index each name once so that copy is never counted twice.
         self._names = dict.fromkeys(self._zip.namelist())
         try:
-            self._world_root = world_root or self._detect_world_root(self._names)
+            self._headers = {}
+            for name in self._names:
+                folder, sep, base = name.rpartition("/")
+                if base.casefold() == "level.dat":
+                    key = folder + sep + "level.dat"
+                    if key in self._headers:
+                        raise WorldError("multiple level.dat files in %s" % (folder or "backup root"))
+                    self._headers[key] = name
+            self._folded_headers = {key.casefold() for key in self._headers}
+            self._world_root = world_root or self._detect_world_root(self._headers)
         except WorldError:
             self._zip.close()
             raise
 
     @staticmethod
     def _detect_world_root(names: Iterable[str]) -> str:
-        names = list(names)
         candidates = sorted(
-            name[: -len("level.dat")] for name in names if name == "level.dat" or name.endswith("/level.dat")
+            name[: -len("level.dat")] for name in names if name.rpartition("/")[2].casefold() == "level.dat"
         )
         if not candidates:
             raise WorldError("backup does not contain a level.dat")
@@ -305,11 +330,16 @@ class ZipWorld(WorldSource):
         return top[0]
 
     def read(self, relpath: str) -> bytes:
-        with self._zip.open(self._world_root + relpath) as handle:
+        key = self._world_root + relpath
+        with self._zip.open(self._headers.get(key, key)) as handle:
             return handle.read()
 
     def exists(self, relpath: str) -> bool:
-        return (self._world_root + relpath) in self._names
+        key = self._world_root + relpath
+        if (relpath.endswith("/level.dat") and key not in self._headers
+                and key.casefold() in self._folded_headers):
+            raise WorldError("ambiguous spelling of a child world directory: %s" % relpath)
+        return key in self._headers or key in self._names
 
     def entries(self) -> List[str]:
         prefix = self._world_root
@@ -356,12 +386,12 @@ def discover_worlds(path: str) -> List[WorldSource]:
     """Discover save directories below *path* (a save, a saves folder, or an instance)."""
     path = os.path.expanduser(path)
     if os.path.isdir(path):
-        if os.path.isfile(os.path.join(path, "level.dat")):
+        if level_file(path):
             return [DirectoryWorld(path)]
         result = []
         for name in sorted(os.listdir(path)):
             candidate = os.path.join(path, name)
-            if os.path.isfile(os.path.join(candidate, "level.dat")):
+            if level_file(candidate):
                 result.append(DirectoryWorld(candidate))
         if result:
             return result
@@ -371,7 +401,7 @@ def discover_worlds(path: str) -> List[WorldSource]:
             if os.path.isdir(candidate):
                 for child in sorted(os.listdir(candidate)):
                     world = os.path.join(candidate, child)
-                    if os.path.isfile(os.path.join(world, "level.dat")):
+                    if level_file(world):
                         nested.append(DirectoryWorld(world))
         return nested
     if os.path.isfile(path) and path.lower().endswith(".zip"):

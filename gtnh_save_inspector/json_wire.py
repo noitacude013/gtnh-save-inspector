@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 
 from .core.snapshot import JS_SAFE_INTEGER
+from .measurements import large_integral_reading
+
+REPORT_INTEGER_ROOTS = ("target", "expectations", "observations", "scope", "comparison", "evidence")
 
 
 def wire_numbers(payload, *, safe_integers, integer_roots=()):
@@ -16,6 +19,10 @@ def wire_numbers(payload, *, safe_integers, integer_roots=()):
     integer_paths = []
 
     def convert(value, path=None):
+        # Raw NBT bypasses entry normalization. Preserve the exact integral
+        # value of a double even when its shortest decimal form is rounded.
+        if safe_integers and isinstance(value, float) and large_integral_reading(value):
+            value = int(value)
         if safe_integers and isinstance(value, int) and abs(value) > JS_SAFE_INTEGER:
             if path is not None:
                 integer_paths.append(path)

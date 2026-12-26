@@ -24,7 +24,7 @@ from gtnh_save_inspector.machines import (
 from gtnh_save_inspector.live.convert import machine_to_entry
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT = ROOT / "agents" / "java" / "LiveProbeAgent17.java"
+AGENT = ROOT / "agents" / "java" / "LiveProbeAgent18.java"
 
 
 class AgentSourceTest(unittest.TestCase):
@@ -81,7 +81,7 @@ public class ProbeLogicHarness {
     }
 
     public static void main(String[] args) throws Exception {
-        Class<?> agent = Class.forName("LiveProbeAgent17");
+        Class<?> agent = Class.forName("LiveProbeAgent18");
         System.out.println("FLUID " + call(agent, "fluidValue", new Stack()));
         System.out.println("MB_MULTI " + call(agent, "isMultiblockClass", new MTEConcreteMulti()));
         System.out.println("MB_MACHINE " + call(agent, "isMultiblockClass", new MTERecipeMachine()));
@@ -141,7 +141,7 @@ public class ProbeExitHarness {
         Path log = Paths.get("shared.jsonl");
         for (String tag : new String[]{"one", "two"}) {
             String flag = "probe.stop." + tag;
-            LiveProbeAgent17.agentmain("out=" + log + ";stop=" + flag + ";interval=60000", null);
+            LiveProbeAgent18.agentmain("out=" + log + ";stop=" + flag + ";interval=60000", null);
             long until = System.nanoTime() + 5000000000L;
             while (!Files.readAllLines(log).toString().contains(flag)) {
                 if (System.nanoTime() > until) throw new AssertionError("no heartbeat " + tag);
@@ -157,7 +157,7 @@ public class ProbeExitHarness {
     }
 }
 """
-        jar = ROOT / "gtnh_save_inspector" / "live" / "agent" / "live-probe-17.jar"
+        jar = ROOT / "gtnh_save_inspector" / "live" / "agent" / "live-probe-18.jar"
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "ProbeExitHarness.java"
             src.write_text(harness, encoding="utf-8")
@@ -178,7 +178,7 @@ public class ProbeExitHarness {
         self.assertEqual(lines["MB_MACHINE"], "false")
 
     def test_per_attach_state_is_not_static(self):
-        # Everything an attach owns lives in Agent17.Session; the only mutable
+        # Everything an attach owns lives in Agent18.Session; the only mutable
         # statics left are the session pointer and the JVM-wide caches.
         statics = set(self._run_harness()["STATICS"].split(","))
         self.assertEqual(

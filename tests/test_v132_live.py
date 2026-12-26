@@ -30,7 +30,7 @@ def read(path):
     return json.loads(path.read_text("utf8"))
 
 
-class LiveEvidenceTest(CommandTest):
+class LiveProbeCase(CommandTest):
     def setUp(self):
         super().setUp()
         self.report = self.root / "report.json"
@@ -62,6 +62,8 @@ class LiveEvidenceTest(CommandTest):
             self.assertFalse(err)
         return json.loads(out), report
 
+
+class LiveEvidenceTest(LiveProbeCase):
     def test_backlog_cannot_restart_the_window_or_discard_an_on_time_hit(self):
         opts = ("--machine", "15410", "--until", "progress>50", "--require-match")
         for elapsed, code in ((1191, 3), (220, 0)):
