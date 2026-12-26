@@ -1,0 +1,315 @@
+"""Schema-driven extraction for every machine the profile knows about.
+
+The extractor itself contains no machine table. All it does is:
+
+1. resolve the machine from the profile (``mID`` offline, class name live)
+2. read every field of the flattened NBT schema
+3. flatten nested compounds/tags into dotted names
+4. add a few computed fields (progress delta, shutdown reason, inventory)
+5. park anything the schema does not describe under ``extra`` so a save is
+   never silently truncated
+
+Machine-specific naming niceties live in :mod:`gtnh_save_inspector.machine_decoders`,
+which is a small registry keyed by class name.
+"""
+
+from __future__ import annotations
+
+from .base import Extractor, idle_since_stop, inventory_summary, reason_key, stored_fields
+from .generic import has_multiblock_progress
+from ..machines import (
+    CATEGORY_MULTIBLOCK,
+    CATEGORY_PIPE,
+    Profile,
+    Machine,
+    get_active_profile,
+    normalize_value,
+    read_spec,
+    registry,
+    resolve_machine,
+)
+from ..machine_decoders import (
+    DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, apply_decoders, decoder_name,
+)
+from ..core.preview import fingerprint
+
+#: Keys that are structural rather than machine state.
+BOOKKEEPING_KEYS = frozenset({
+    "x", "y", "z", "id", "mID", "nbtVersion", "m", "n",
+})
+
+#: Caps for nested payloads so a bee storage or fluid list cannot turn one
+#: machine into hundreds of kilobytes of snapshot/JSON.
+CONTAINER_LIMIT = 8
+DYNAMIC_LIMIT = 16
+EXTRA_LIMIT = 32
+
+#: Order used by the GUI/CLI when listing fields.
+GROUP_ORDER = ("progress", "state", "power", "config", "storage",
+               "maintenance", "ownership", "detail")
+
+
+class SchemaExtractor(Extractor):
+    name = "GTMachineProfile"
+    priority = 40
+    builtin = True
+    description = "Profile-driven schema extraction for any GT meta tile entity"
+
+    def matches(self, te: dict) -> bool:
+        machine, _profile = resolve_machine(te)
+        return machine is not None
+
+    def matches_resolved(self, te: dict, machine, profile) -> bool:
+        return machine is not None
+
+    def extract(self, te: dict) -> dict:
+        machine, profile = resolve_machine(te)
+        if machine is None:
+            return {"raw": _scalars(te)}
+        return extract_machine(te, machine, profile, live=False)
+
+    def extract_resolved(self, te: dict, machine, profile):
+        if machine is None:
+            return None
+        return extract_machine(te, machine, profile, live=False)
+
+
+class SchemaExtractorLive(Extractor):
+    """Same engine for live-probe field maps (``fields`` + ``inventory``)."""
+
+    name = "GTMachineProfileLive"
+    priority = 41
+    builtin = True
+    description = "Profile-driven schema extraction for live probe samples"
+
+    def matches(self, sample: dict) -> bool:
+        return isinstance(sample.get("fields"), dict) and bool(
+            sample.get("class") or sample.get("mID"))
+
+    def extract(self, sample: dict) -> dict:
+        fields = dict(sample.get("fields") or {})
+        class_name = sample.get("fullClass") or sample.get("class") or ""
+        lookup = dict(fields)
+        if isinstance(sample.get("mID"), int):
+            lookup.setdefault("mID", sample["mID"])
+            fields.setdefault("mID", sample["mID"])
+        machine, profile = registry().resolve_live(
+            class_name, lookup, profile=get_active_profile())
+        if machine is None:
+            return {"raw": fields}
+        result = extract_machine(fields, machine, profile, live=True)
+        inventory = sample.get("inventory")
+        if isinstance(inventory, dict):
+            result["inventory"] = {
+                key: inventory.get(key) for key in ("slots", "slotsUsed", "itemCount")
+            }
+        return result
+
+
+def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = False) -> dict:
+    if profile is None:
+        profile = registry().default()
+    if profile is None:
+        return {"raw": _scalars(te)}
+    fields: dict = {}
+    previews = {}
+    consumed: set = set()
+
+    specs = profile.schema(machine)
+    # Long-power controllers persist lEUt under the inherited mEUt key.
+    long_power = any(s.key == "mEUt" and s.java_field == "lEUt" for s in specs)
+    for spec in specs:
+        if spec.dynamic:
+            matched = {}
+            skipped = {}
+            for key, value in te.items():
+                name = str(key)
+                if spec.dynamic == "suffix":
+                    matches = name.endswith(spec.key)
+                else:
+                    matches = name.startswith(spec.key)
+                if not matches or name in consumed or name.startswith("stored."):
+                    continue
+                # Mark every match consumed so the remainder does not leak into
+                # `extra` and bypass the size cap.
+                consumed.add(name)
+                if len(matched) >= DYNAMIC_LIMIT:
+                    skipped[name] = value
+                    continue
+                matched[name] = _compact(normalize_value(spec, value), previews, spec.name + "." + name)
+            if matched:
+                fields[spec.name] = matched
+                if skipped:
+                    fields[spec.name]["..."] = "%d more" % len(skipped)
+                    previews[spec.name] = fingerprint(skipped)
+            continue
+        value = read_spec(te, spec, live=live)
+        if live and value is None and spec.java_field:
+            # a live sample may expose only the Java field; read_spec covers it
+            value = normalize_value(spec, te.get(spec.java_field))
+        if spec.container:
+            continue
+        if value is None:
+            continue
+        consumed.add(spec.key)
+        if spec.java_field:
+            consumed.add(spec.java_field)
+        if spec.kind in ("tag", "list"):
+            value = _compact(value, previews, spec.name)
+            fields[spec.name] = value
+            if isinstance(value, dict) and len(value) <= CONTAINER_LIMIT:
+                for child_key, child in value.items():
+                    if isinstance(child, (dict, list)):
+                        continue
+                    fields["%s.%s" % (spec.name, child_key)] = child
+        else:
+            fields[spec.name] = value
+
+    if long_power and fields.get("lEUt") is not None:
+        fields["mEUT"] = fields["lEUt"]
+
+    # Multi-block bookkeeping: the same value is written once, but the friendly
+    # names below are what the CLI has always shown.
+    idle = idle_since_stop(fields.get("totalRun"), fields.get("lastWorkingTick"))
+    if idle is not None:
+        fields["idleSinceStop"] = idle
+    shutdown = fields.get("shutDownReason")
+    if shutdown is not None:
+        fields["shutdown"] = reason_key(shutdown)
+    check = fields.get("checkRecipeResult")
+    if check is not None:
+        fields["checkRecipe"] = reason_key(check)
+    if fields.get("mActive") is not None:
+        fields["active"] = fields["mActive"]
+    if fields.get("mWorks") is not None:
+        fields["works"] = fields["mWorks"]
+    if fields.get("mWasShutdown") is not None:
+        fields["wasShutdown"] = fields["mWasShutdown"]
+    if fields.get("mOwnerName") is not None:
+        fields["owner"] = fields["mOwnerName"]
+    if fields.get("mOwnerUuid") is not None:
+        fields["ownerUuid"] = fields["mOwnerUuid"]
+    if fields.get("mInputDisabled") is not None:
+        fields["inputDisabled"] = fields["mInputDisabled"]
+    if fields.get("mOutputDisabled") is not None:
+        fields["outputDisabled"] = fields["mOutputDisabled"]
+    if fields.get("mSoftMallet") is not None:
+        fields["softMallet"] = fields["mSoftMallet"]
+
+    inventory = inventory_summary(te)
+    if inventory:
+        fields["inventory"] = inventory
+        consumed.add("Inventory")
+        consumed.add("inventory")
+    stored = stored_fields(te)
+    if stored:
+        fields["stored"] = stored
+
+    apply_decoders(fields, te, machine, profile, live=live)
+
+    fields["machineName"] = machine.label
+    if machine.display:
+        fields["machineDisplay"] = machine.display
+    if machine.display_zh and machine.display_zh != machine.display:
+        fields["machineDisplayZh"] = machine.display_zh
+    fields["machineCategory"] = machine.category
+    if machine.category == CATEGORY_PIPE:
+        # Cable and frame families share one class across hundreds of ids.
+        # The complete list belongs in the catalog, once per class.
+        if type(te.get("mID")) is int:
+            fields["machineIds"] = [te["mID"]]
+    elif machine.ids:
+        fields["machineIds"] = list(machine.ids)
+
+    if previews:
+        previews = _decoded_paths(previews, decoder_name(machine, profile))
+    extra = _extra_fields(te, observed=consumed, previews=previews)
+    if extra:
+        fields["extra"] = extra
+    if previews:
+        fields["_preview_hashes"] = previews
+    return fields
+
+
+def _decoded_paths(previews, family):
+    """Use the same public paths in masks, assertions and omission evidence."""
+    renames = DECODER_RENAMES.get(family, {})
+    if family == "MTEEyeOfHarmony":
+        renames = {**EOH_JAVA_NAMES, **{EOH_PREFIX + key: value for key, value in EOH_NAMES.items()}}
+    elif family == "MTEBECIONode":
+        renames = {"nanite*": "nanites"}
+    elif family == "MTEAdvAssLine":
+        renames = {**renames, "mProgressTimeArray*": "progressTimes"}
+    elif family == "MTEForgeOfGods":
+        renames = {**renames, "*storedUpgradeItem": "upgrades", "*stacksizeOfStoredUpgradeItems": "upgrades"}
+    if not renames:
+        return previews
+    grouped = {}
+    for path, digest in previews.items():
+        root, dot, suffix = path.partition(".")
+        target = renames.get(root, root) + dot + suffix
+        grouped.setdefault(target, {})[path] = digest
+    return {name: next(iter(parts.values())) if len(parts) == 1 else fingerprint(parts)
+            for name, parts in grouped.items()}
+
+
+def _compact(value, previews, path):
+    """Bound nested payloads: lists/compounds keep a preview, bytes become hex."""
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        if len(raw) > 32:
+            previews[path] = fingerprint(memoryview(raw)[32:])
+        return {"hex": raw[:32].hex(), "length": len(raw)}
+    if isinstance(value, dict):
+        preview = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= CONTAINER_LIMIT:
+                previews[path] = fingerprint({k: v for k, v in value.items() if k not in preview})
+                preview["..."] = "%d more" % (len(value) - CONTAINER_LIMIT)
+                break
+            preview[str(key)] = _compact(item, previews, path + "." + str(key))
+        return preview
+    if isinstance(value, (list, tuple)):
+        preview = [_compact(item, previews, "%s[%d]" % (path, index))
+                   for index, item in enumerate(value[:CONTAINER_LIMIT])]
+        if len(value) > CONTAINER_LIMIT:
+            preview.append("... %d more" % (len(value) - CONTAINER_LIMIT))
+            previews[path] = fingerprint(value[CONTAINER_LIMIT:])
+        return preview
+    return value
+
+
+def _extra_fields(te: dict, observed, previews) -> dict:
+    extra = {}
+    skipped = {}
+    for key, value in te.items():
+        name = str(key)
+        if name in observed or name in BOOKKEEPING_KEYS:
+            continue
+        if name.startswith("stored."):
+            continue
+        if name == "inventory" and isinstance(value, dict):
+            continue
+        if len(extra) >= EXTRA_LIMIT:
+            skipped[name] = value
+            continue
+        extra[name] = _compact(value, previews, "extra." + name)
+    if skipped:
+        extra["..."] = "%d more" % len(skipped)
+        previews["extra"] = fingerprint(skipped)
+    return extra
+
+
+def _scalars(te: dict) -> dict:
+    return {
+        str(key): value
+        for key, value in te.items()
+        if isinstance(value, (bool, int, float, str))
+    }
+
+
+def is_multiblock(te: dict) -> bool:
+    machine, _profile = resolve_machine(te)
+    if machine is None:
+        return has_multiblock_progress(te)
+    return machine.category == CATEGORY_MULTIBLOCK

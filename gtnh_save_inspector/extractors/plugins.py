@@ -10,9 +10,13 @@ re-sorts by ``priority``, so a plugin can run before or after built-ins.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
+import json
 import os
 import sys
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from typing import Iterable, List, Optional
 
 from . import EXTRACTORS
@@ -20,7 +24,78 @@ from .base import Extractor
 
 
 class PluginError(RuntimeError):
-    """Raised when a plugin cannot be loaded."""
+    """A plugin could not be loaded or failed while handling a machine."""
+
+
+class PluginLog(io.StringIO):
+    """Keep incidental prints out of the CLI's JSON stream, bounding chatter."""
+
+    def write(self, text):
+        super().write(text[:max(0, 512 - self.tell())])
+        return len(text)
+
+
+@contextmanager
+def _plugin_io(log):
+    if log is None:
+        yield
+    else:
+        with redirect_stdout(log), redirect_stderr(log):
+            yield
+
+
+class _Plugin:
+    """Keep plugin faults distinct from test verdicts and legacy TypeError fallback."""
+
+    builtin = False
+
+    def __init__(self, instance, revision, log):
+        self.instance = instance
+        self.name = instance.name
+        self.description = instance.description
+        self.priority = instance.priority
+        self.revision = revision
+        self.log = log
+        if not isinstance(self.name, str) or not self.name.strip() or type(self.priority) is not int:
+            raise PluginError("invalid extractor name or priority in %s" % type(instance).__name__)
+
+    def _call(self, method, *args):
+        try:
+            with _plugin_io(self.log):
+                result = getattr(self.instance, method)(*args)
+            if method.startswith("matches"):
+                return bool(result)
+            if result is None and method == "extract_resolved":
+                return None
+            if not isinstance(result, dict):
+                raise TypeError("expected a dictionary of fields")
+            if any(not isinstance(key, str) or not key for key in result):
+                raise TypeError("expected non-empty field names")
+            # Detect cycles, invalid values and incomparable nested keys at
+            # the plugin boundary, before any output has been published.
+            json.dumps(result, sort_keys=True)
+            return result
+        except (Exception, SystemExit) as exc:
+            raise PluginError("%s.%s failed (%s): %s" %
+                              (self.name, method, type(exc).__name__, exc)) from exc
+
+    def matches(self, te):
+        return self._call("matches", te)
+
+    def matches_resolved(self, te, machine, profile):
+        return self._call("matches_resolved", te, machine, profile)
+
+    def extract(self, te):
+        return self._call("extract", te)
+
+    def extract_resolved(self, te, machine, profile):
+        return self._call("extract_resolved", te, machine, profile)
+
+
+def plugin_signature():
+    """Ordered plugin provenance for snapshots. Never expose local plugin paths."""
+    return ["%s:%s:%s" % (item.priority, item.name, getattr(item, "revision", type(item).__qualname__))
+            for item in EXTRACTORS if not getattr(item, "builtin", False)]
 
 
 def _load_module(path: str, index: int):
@@ -31,10 +106,13 @@ def _load_module(path: str, index: int):
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
-        spec.loader.exec_module(module)
-    except Exception as exc:  # pragma: no cover - plugin authors see this
+        # Hash and run the same source even if an old .pyc has a matching mtime.
+        with open(path, "rb") as handle:
+            source = handle.read()
+        exec(compile(source, path, "exec"), module.__dict__)
+    except (Exception, SystemExit) as exc:
         raise PluginError("plugin %s failed to import: %s" % (path, exc)) from exc
-    return module
+    return module, hashlib.sha256(source).hexdigest()
 
 
 def _extractors_from_module(module) -> List[Extractor]:
@@ -49,7 +127,7 @@ def _extractors_from_module(module) -> List[Extractor]:
             continue
         if value is Extractor or not issubclass(value, Extractor):
             continue
-        if value.__module__ != module.__name__:
+        if value.__module__ != module.__name__ or any(type(item) is value for item in found):
             continue
         try:
             found.append(value())
@@ -72,7 +150,7 @@ def unregister(name: str) -> bool:
     return len(EXTRACTORS) != before
 
 
-def load_plugins(paths: Iterable[str]) -> List[str]:
+def load_plugins(paths: Iterable[str], *, log=None) -> List[str]:
     """Load plugin files and return the names of registered extractors."""
     registered: List[str] = []
     for index, path in enumerate(paths):
@@ -80,8 +158,12 @@ def load_plugins(paths: Iterable[str]) -> List[str]:
             continue
         if not os.path.isfile(path):
             raise PluginError("plugin not found: %s" % path)
-        module = _load_module(os.path.abspath(path), index)
-        extractors = _extractors_from_module(module)
+        try:
+            with _plugin_io(log):
+                module, revision = _load_module(os.path.abspath(path), index)
+                extractors = [_Plugin(item, revision, log) for item in _extractors_from_module(module)]
+        except (Exception, SystemExit) as exc:
+            raise PluginError("cannot register plugin %s: %s" % (path, exc)) from exc
         if not extractors:
             raise PluginError("plugin %s did not define any Extractor subclass" % path)
         for extractor in extractors:
@@ -96,7 +178,7 @@ def plugin_paths_from_env() -> List[str]:
     return [part for part in raw.split(separator) if part.strip()]
 
 
-def load_config_plugins(cli_paths: Optional[Iterable[str]] = None) -> List[str]:
+def load_config_plugins(cli_paths: Optional[Iterable[str]] = None, *, log=None) -> List[str]:
     """Load plugins from CLI paths plus the GTNH_INSPECTOR_PLUGINS environment variable."""
     paths: List[str] = []
     if cli_paths:
@@ -105,4 +187,4 @@ def load_config_plugins(cli_paths: Optional[Iterable[str]] = None) -> List[str]:
     paths.extend(env_paths)
     if not paths:
         return []
-    return load_plugins(paths)
+    return load_plugins(dict.fromkeys(os.path.expanduser(path) for path in paths), log=log)

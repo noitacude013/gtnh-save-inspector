@@ -62,6 +62,14 @@ def main() -> int:
         status, payload = call("GET", "/api/version")
         check("version", status == 200 and payload.get("version"), str(payload))
 
+        status, payload = call("GET", "/api/machines")
+        packs = [item.get("pack") for item in payload.get("profiles", [])]
+        check("machine profiles", status == 200 and "2.8.4" in packs and "2.9.0" in packs,
+              str(packs))
+        catalog = payload.get("machines") or []
+        check("machine catalog", any(m.get("label") == "MTEEyeOfHarmony" for m in catalog),
+              "%d machines" % len(catalog))
+
         status, payload = call("GET", "/api/worlds?dir=" + urllib.parse.quote(os.path.dirname(FIXTURE)))
         check("worlds", status == 200 and any(w["name"] == "world" for w in payload["worlds"]))
 

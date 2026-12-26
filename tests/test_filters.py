@@ -2,7 +2,6 @@ import unittest
 
 from gtnh_save_inspector.filters import (
     filter_entries,
-    matches,
     parse_filters,
     parse_where,
     resolve_field,
@@ -29,6 +28,17 @@ class ParseWhereTest(unittest.TestCase):
     def test_parse_multiple(self):
         rules = parse_filters(["progress>0", "machine=GTMultiblock"])
         self.assertEqual(len(rules), 2)
+
+    def test_quoted_operator_and_empty_string_are_values(self):
+        self.assertEqual(parse_where('foo = "a>=b"'), ("foo", "=", "a>=b"))
+        self.assertEqual(parse_where("label!=''"), ("label", "!=", ""))
+        self.assertEqual(parse_where('value="123"'), ("value", "=", "123"))
+
+    def test_incomplete_or_repeated_operator_is_invalid(self):
+        for value in ("progress>", "progress>=  ", "progress><5", "progress=>20",
+                      "progress===1", "progress! =0", "progress>0<1", 'label="a'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_where(value)
 
 
 class ResolveFieldTest(unittest.TestCase):

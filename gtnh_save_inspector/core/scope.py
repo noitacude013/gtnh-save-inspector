@@ -1,0 +1,576 @@
+"""Capture boundaries and evidence shared by scans, live samples and snapshot diffs."""
+
+from __future__ import annotations
+
+from .. import __version__
+from ..dimensions import dimension_key
+from ..filters import matches, parse_filters, resolve_field
+
+
+class Selection:
+    """Field availability before filtering, including rows rejected by an earlier rule."""
+
+    def __init__(self, names, rules=None):
+        self.candidates = 0
+        self.available = dict.fromkeys(names, 0)
+        self.rules = rules or ()
+        self.unresolved = self.available.copy()
+        self.invalid_fields = set()
+
+    def observe(self, entry):
+        self.candidates += 1
+        if entry.get("invalid_fields"):
+            self.invalid_fields.update(entry["invalid_fields"])
+        absent = set()
+        for name in self.available:
+            if resolve_field(entry, name) is not None:
+                self.available[name] += 1
+            else:
+                absent.add(name)
+        # False AND unknown is false. A missing field cannot change the
+        # outcome for a row already excluded by another known predicate.
+        if absent and matches(entry, (rule for rule in self.rules if rule[0] not in absent)):
+            for name in absent:
+                self.unresolved[name] += 1
+
+    def summary(self, other=None):
+        count = self.candidates
+        available = self.available.copy()
+        unresolved = self.unresolved.copy()
+        if other is not None:
+            count += other.candidates
+            for name, value in other.available.items():
+                available[name] += value
+                unresolved[name] += other.unresolved[name]
+        missing = {name: count - value for name, value in available.items()}
+        # If no candidate supplies the field we cannot validate the name.
+        # A contradictory query must not silently hide a spelling error.
+        for name, seen in available.items():
+            if not seen:
+                unresolved[name] = missing[name]
+        result = {"candidates": count, "available": available, "missing": missing}
+        invalid = self.invalid_fields | (other.invalid_fields if other is not None else set())
+        if invalid:
+            result["invalid_fields"] = sorted(invalid)
+        if missing != unresolved:
+            result["unresolved"] = unresolved
+        return result
+
+
+def selection_summary(entries, names, rules=None):
+    selection = Selection(names, rules)
+    if selection.available:
+        for entry in entries:
+            selection.observe(entry)
+    else:
+        selection.candidates = len(entries)
+        for entry in entries:
+            if entry.get("invalid_fields"):
+                selection.invalid_fields.update(entry["invalid_fields"])
+    return selection.summary()
+
+
+def missing_fields(selection):
+    if not selection["candidates"]:
+        # An empty machine selection supplies no evidence about field names.
+        return []
+    return [key for key, count in selection.get("unresolved", selection["missing"]).items() if count]
+
+
+def known_machine(machine, profile=None):
+    """Do not prove absence from a name that may just be a typo."""
+    from ..machines import canonical_machine_name
+    value = canonical_machine_name(machine).casefold()
+    if value in ("", "*", "all", "machine", "multiblock", "hatch", "pipe", "storage", "other"):
+        return True
+    if value.removeprefix("-").isdecimal():
+        return True
+    from ..extractors import EXTRACTORS
+    from ..machines import registry
+    catalog = registry()
+    profile = catalog.profile_named(profile) if isinstance(profile, str) else None
+    needle = "".join(ch for ch in value if ch.isalnum())
+    if not needle:
+        return False
+    names = (catalog.exact_names if not profile else (
+        name.casefold() for item in (*profile._by_class.values(), *profile._machines.values())
+        for name in (item.class_name, item.label, item.display, item.display_zh) if name))
+    return (any(needle in "".join(ch for ch in name if ch.isalnum()) for name in names)
+            or any(needle in extractor.name.casefold() for extractor in EXTRACTORS))
+
+
+def capture_scope(*, kind, profile, profile_source, dims, machine, where, include_fallback,
+                  count, selection, truncated=False, missing_dims=(), stats=None,
+                  bounds=None, sort=None, top=None, limit=None, **extra):
+    """Build the JSON-safe description of the data actually available in a capture."""
+    reasons = []
+    errors = (stats or {}).get("parse_errors", 0)
+    missing = missing_fields(selection)
+    if kind == "offline" and not selection["candidates"] and selection["available"]:
+        from ..field_catalog import unverified_fields
+        missing.extend(unverified_fields(selection["available"], machine, profile))
+    if "until_selection" in extra:
+        missing.extend(missing_fields(extra["until_selection"]))
+    if errors:
+        reasons.append("parse_errors")
+    if extra.get("unverified_world"):
+        reasons.append("unverified_world")
+    if extra.get("ambiguous_dims"):
+        reasons.append("ambiguous_dims")
+    if selection.get("invalid_fields"):
+        extra["invalid_fields"] = selection["invalid_fields"]
+        reasons.append("invalid_fields")
+    if missing_dims or (kind == "offline" and not dims):
+        reasons.append("missing_dims")
+    if kind == "offline" and not selection["candidates"] and not known_machine(machine, profile):
+        reasons.append("unknown_machine")
+    if missing:
+        reasons.append("missing_fields")
+    if extra.get("ambiguous_ids"):
+        reasons.append("ambiguous_profile")
+    if extra.get("duplicates"):
+        reasons.append("duplicate_positions")
+    if extra.get("invalid"):
+        reasons.append("invalid_positions")
+    if truncated:
+        reasons.append("sample_limit" if kind == "live" else "limit_reached")
+    return {
+        "tool_version": __version__, "kind": kind, "profile": profile,
+        "profile_source": profile_source, "dims": list(dims), "machine": (machine or "").strip() or None,
+        "where": list(where), "include_fallback": bool(include_fallback),
+        "bounds": list(bounds) if bounds is not None else None,
+        "sort": sort, "top": top, "limit": limit, "fields": None, "count": count,
+        "truncated": bool(truncated), "stats": stats, "parse_errors": errors,
+        "selection": selection, "missing_fields": sorted(set(missing)),
+        "missing_dims": list(missing_dims), "status": "partial" if reasons else "complete",
+        "reasons": reasons, **extra,
+    }
+
+
+def project_scope(scope, *, fields=None, offset=0, limit=None, count=None, entries=None):
+    """Describe an output page, retaining the scope of an independently saved full snapshot.
+
+    Entries are the rows on the page before field projection. The original scan
+    limit is independent of pagination.
+    """
+    result = dict(scope or {})
+    reasons = list(result.get("reasons") or ())
+    if not scope:
+        reasons.append("missing_scope")
+        result["status"] = "unknown"
+    if isinstance(fields, str):
+        fields = [item.strip() for item in fields.split(",") if item.strip()]
+    if fields:
+        result["fields"] = sorted(set(fields))
+        reasons.append("projection")
+        if entries is not None:
+            coverage = selection_summary(entries, result["fields"])
+            result["projection"] = coverage
+            missing = missing_fields(coverage)
+            if missing:
+                result["missing_fields"] = sorted(set(result.get("missing_fields", ())) | set(missing))
+                reasons.append("missing_fields")
+    total = result.get("count")
+    if count is None:
+        if entries is not None:
+            count = len(entries)
+        elif total is not None:
+            count = max(0, total - offset)
+            if limit:
+                count = min(count, limit)
+    if offset or limit or count != total:
+        result.update(offset=offset, page_limit=limit, total_count=total)
+        if offset or count != total:
+            result["truncated"] = True
+            reasons.append("pagination")
+    if count is not None:
+        result["count"] = count
+    result["reasons"] = list(dict.fromkeys(reasons))
+    if reasons and result.get("status") != "unknown":
+        result["status"] = "partial"
+    return result
+
+
+def _conditions(scope):
+    expressions = list(scope.get("where") or ())
+    if scope.get("role") == "trigger":
+        expressions.extend(scope.get("until") or ())
+    # Order and whitespace around the operator do not affect an AND query.
+    return {(name, "=" if op == "==" else op, type(value) is bool, value)
+            for name, op, value in parse_filters(expressions)}
+
+
+def covers_query(scope, where):
+    """Prove that a requested conjunction implies the original selection.
+
+    Accept exact clauses and stricter scalar bounds. Do not assume a true
+    count today is proof that a wider condition would have the same count.
+    """
+    requested = _conditions({"where": where or []})
+
+    def implies(original, query):
+        name, op, is_bool, value = original
+        field, other, boolean, threshold = query
+        if field != name or boolean != is_bool:
+            return False
+        if original == query:
+            return True
+        if other == "=" and op == "!=":
+            return threshold != value
+        if is_bool or isinstance(value, str) or isinstance(threshold, str):
+            return False
+        if op in (">", ">=") and other in ("=", ">", ">="):
+            return threshold > value or (threshold == value and (op == ">=" or other == ">"))
+        if op in ("<", "<=") and other in ("=", "<", "<="):
+            return threshold < value or (threshold == value and (op == "<=" or other == "<"))
+        return False
+
+    return all(any(implies(old, clause) for clause in requested) for old in _conditions(scope))
+
+
+def covers_machine_query(scope, machine, found):
+    """Only a selector contained by the original machine set is provable.
+
+    Finding a few matching records does not establish completeness. In
+    particular a substring like "MTE" also finds machines outside the default
+    multiblock set. Only rely on exact, version-aware catalog identities here.
+    """
+    from ..machines import canonical_machine_name, registry
+    from .snapshot import _matches_machine_filter
+
+    original = canonical_machine_name(scope.get("machine"))
+    wanted = canonical_machine_name(machine)
+    if original.removeprefix("-").isdecimal():
+        original = str(int(original))
+    if wanted.removeprefix("-").isdecimal():
+        wanted = str(int(wanted))
+    if original == wanted:
+        return bool(found or known_machine(machine, scope.get("profile")))
+    if original in ("", "all", "*") and scope.get("include_fallback"):
+        return bool(found or known_machine(machine, scope.get("profile")))
+    if wanted in ("*", "all", "gtmachine"):
+        return False
+    if not original:
+        original = "multiblock"
+    if original == wanted:
+        return True
+    catalog = registry()
+    numeric = wanted.removeprefix("-").isdecimal()
+    if not numeric and scope.get("plugins") and wanted.casefold() not in catalog.exact_names:
+        return False
+    profile = catalog.profile_named(scope.get("profile"))
+    packs = [profile] if profile else catalog.profiles
+    seen = False
+    for pack in packs:
+        if numeric:
+            mid = int(wanted)
+            candidates = [(mid, pack.machine_for_id(mid))]
+        else:
+            candidates = pack._machines.items()
+        for mid, target in candidates:
+            if target is None:
+                continue
+            te = {"mID": mid}
+            if not numeric and not _matches_machine_filter(wanted, target, "GTMachineProfile", te):
+                continue
+            if not _matches_machine_filter(original, target, "GTMachineProfile", te):
+                return False
+            seen = True
+    return seen
+
+
+def covers_snapshot_query(scope, selector, where, rules, *, spatial, found):
+    """A bare replay asserts only the saved records. New targets need proof."""
+    if not (selector or rules or spatial):
+        return True
+    conditions = list(where or ())
+    if selector and selector.strip().removeprefix("-").isdecimal():
+        conditions.append("mID=" + selector.strip())
+    if not covers_query(scope, conditions):
+        return False
+    identities = {"mID", "machine", "machineName", "machineClass", "machineCategory",
+                  "machineDisplay", "machineDisplayZh"}
+    targets = [selector] if selector else []
+    identity_rule = False
+    for key, op, val in rules:
+        if key == "dim":
+            if op in ("=", "==") and (not isinstance(val, str) or val not in scope["dims"]):
+                return False
+            if op not in ("=", "==") and not scope.get("all_dimensions"):
+                return False
+        if key not in identities:
+            continue
+        identity_rule = True
+        if op not in ("=", "=="):
+            continue
+        if key == "mID":
+            if isinstance(val, (str, bool)) or val != int(val):
+                continue
+            val = int(val)
+        targets.append(str(val))
+    if targets:
+        # Conjunctive rules: any one exact selector can bound the others.
+        return any(covers_machine_query(scope, target, found) for target in targets)
+    if identity_rule:
+        # A range or an exclusion can span every category. A capture of
+        # just one machine type cannot prove that no others would match.
+        return (scope.get("machine") or "").casefold() in ("", "all", "*") and scope["include_fallback"]
+    return True
+
+
+def _selectors(scope):
+    from ..machines import canonical_machine_name
+    machine = canonical_machine_name(scope.get("machine"))
+    if machine in ("all", "*"):
+        machine = ""
+    if machine.removeprefix("-").isdecimal():
+        machine = str(int(machine))
+    # Worlds can have two physical dimension folders for one numeric ID.
+    # Only collapse aliases where the mapping is unambiguous.
+    aliases = set(scope.get("dimension_aliases", ()))
+    return {
+        "source": scope.get("kind"), "profile": scope.get("profile"),
+        "dims": frozenset(("folder", dim) if dim in aliases else dimension_key(str(dim))
+                          for dim in scope.get("dims", ())),
+        "machine": machine, "where": _conditions(scope),
+        "fallback": scope.get("include_fallback"), "bounds": tuple(scope.get("bounds") or ()),
+        "field": frozenset(scope.get("fields") or ()),
+        "plugins": tuple(scope.get("plugins") or ()),
+    }
+
+
+def _is_count(value):
+    return type(value) is int and value >= 0
+
+
+def _valid_selection(value):
+    if not isinstance(value, dict) or not _is_count(value.get("candidates")):
+        return False
+    available, missing = value.get("available"), value.get("missing")
+    if not isinstance(available, dict) or not isinstance(missing, dict) or available.keys() != missing.keys():
+        return False
+    unresolved = value.get("unresolved", missing)
+    if not isinstance(unresolved, dict) or unresolved.keys() != missing.keys():
+        return False
+    return all(isinstance(name, str) and _is_count(count) and _is_count(missing[name])
+               and count + missing[name] == value["candidates"]
+               and _is_count(unresolved[name]) and unresolved[name] <= missing[name]
+               and (count > 0 or unresolved[name] == missing[name])
+               for name, count in available.items())
+
+
+def _valid_scope(scope, count):
+    if (not isinstance(scope, dict) or scope.get("kind") not in ("offline", "live")
+            or scope.get("status") not in ("complete", "partial", "unknown")
+            or not _is_count(scope.get("count")) or scope["count"] != count
+            or not isinstance(scope.get("include_fallback"), bool)
+            or not isinstance(scope.get("truncated"), bool)
+            or not all(key in scope for key in ("dims", "machine", "where", "profile", "reasons"))):
+        return False
+    for key in ("dims", "where", "until", "reasons", "missing_fields", "missing_dims", "fields",
+                "plugins", "invalid_fields", "ambiguous_dims", "dimension_aliases"):
+        values = scope.get(key, [])
+        if key == "fields" and values is None:
+            continue
+        if not isinstance(values, list) or any(not isinstance(item, str) or not item.strip()
+                                               for item in values):
+            return False
+    for key in ("machine", "sort", "profile", "profile_source", "role", "tool_version",
+                "level_name", "world", "world_fingerprint"):
+        if scope.get(key) is not None and not isinstance(scope[key], str):
+            return False
+    if any(key in scope and not isinstance(scope[key], bool)
+           for key in ("fast", "fast_requested", "unverified_world", "all_dimensions")):
+        return False
+    for key in ("pid", "tick", "time"):
+        if scope.get(key) is not None and type(scope[key]) not in (str, int, float):
+            return False
+    for key in ("parse_errors", "offset", "limit", "top", "page_limit", "total_count", "max_machines",
+                "raw_count", "received_count", "ambiguous", "duplicates", "invalid"):
+        if scope.get(key) is not None and not _is_count(scope[key]):
+            return False
+    for key in ("selection", "projection", "until_selection"):
+        if key in scope and not _valid_selection(scope[key]):
+            return False
+    for key in ("ambiguous_ids", "failed_dims"):
+        ids = scope.get(key, [])
+        if not isinstance(ids, list) or any(type(mid) is not int for mid in ids):
+            return False
+    bounds = scope.get("bounds")
+    if bounds is not None and (not isinstance(bounds, list) or len(bounds) != 6
+                               or any(type(n) is not int for n in bounds)
+                               or any(bounds[i] > bounds[i + 3] for i in range(3))):
+        return False
+    stats = scope.get("stats")
+    if stats is not None and (not isinstance(stats, dict) or not all(_is_count(n) for n in stats.values())):
+        return False
+    try:
+        _selectors(scope)
+        if scope.get("until") and scope.get("role") != "trigger":
+            parse_filters(scope["until"])
+    except (ValueError, TypeError):
+        return False
+    return scope["status"] == "complete" or bool(scope["reasons"])
+
+
+def _consistent_rows(scope, entries):
+    """Verify observable invariants, not a claim that the input is authentic."""
+    from .snapshot import matches_machine
+    if scope.get("fields"):
+        return True  # A projection may intentionally lack the filter fields.
+    candidates = scope.get("selection", {}).get("candidates", len(entries))
+    if candidates < len(entries):
+        return False
+    if (scope["kind"] == "offline" and scope["status"] == "complete" and
+            not scope["where"] and not scope["truncated"] and candidates != len(entries)):
+        return False
+    dims = {dimension_key(dim) for dim in scope["dims"]}
+    bounds = scope.get("bounds")
+    machine = scope["machine"] if scope["kind"] == "offline" else None
+    aliases = {dimension_key(key) for key in scope.get("dimension_aliases", ())}
+    rules = parse_filters(scope.get("where", ()))
+    if scope.get("role") == "trigger":
+        rules += parse_filters(scope.get("until", ()))
+    for row in entries:
+        if scope["kind"] == "offline" and "fields" not in row:
+            return False
+        fields = row.get("fields") or {}
+        if (scope["kind"] == "offline" and fields.get("machineIds")
+                and type(fields.get("mID")) is not int):
+            return False
+        dim = row.get("dim")
+        if dims and dimension_key(dim) not in dims:
+            return False
+        if dimension_key(dim) in aliases and dim not in scope["dims"]:
+            return False
+        if bounds:
+            pos = row.get("pos") or ()
+            if len(pos) != 3 or any(type(v) not in (int, float) or
+                                    not bounds[i] <= v <= bounds[i+3] for i, v in enumerate(pos)):
+                return False
+        if machine and not matches_machine(row, machine, profile=scope.get("profile")):
+            return False
+        if rules:
+            try:
+                if not matches(row, rules):
+                    return False
+            except ValueError:
+                return False
+    return True
+
+
+def assess_scope(meta, count, duplicates=0, invalid=0, *, entries=None):
+    """Return a safe, independent description of a stored snapshot's coverage."""
+    if not isinstance(meta, dict):
+        meta = {"scope": None}
+    raw = meta.get("scope")
+    if _valid_scope(raw, count):
+        scope = dict(raw)
+        reasons = list(scope["reasons"])
+        duplicates = max(duplicates, scope.get("duplicates") or 0)
+        invalid = max(invalid, scope.get("invalid") or 0)
+        if entries is not None and not _consistent_rows(scope, entries):
+            reasons.append("scope_conflict")
+        if entries is not None and any(row.get("invalid_fields") for row in entries):
+            reasons.append("invalid_fields")
+        if (scope.get("failed_dims") or (scope.get("received_count") is not None
+                                         and scope["received_count"] != scope.get("raw_count"))):
+            reasons.append("incomplete_sample")
+        if scope.get("offset") or (scope.get("total_count") or 0) > count:
+            scope["truncated"] = True
+            reasons.append("pagination")
+        if scope.get("max_machines") and (scope.get("raw_count") or count) >= scope["max_machines"]:
+            scope["truncated"] = True
+            reasons.append("sample_limit")
+        if scope["truncated"] and "pagination" not in reasons:
+            reasons.append("sample_limit" if scope["kind"] == "live" else "limit_reached")
+        if scope.get("fields"):
+            reasons.append("projection")
+        if scope.get("ambiguous_ids"):
+            reasons.append("ambiguous_profile")
+        if not scope["dims"] and scope["kind"] == "offline":
+            reasons.append("missing_dims")
+        missing = set(scope.get("missing_fields", ()))
+        for key in ("selection", "projection", "until_selection"):
+            if key in scope:
+                missing.update(missing_fields(scope[key]))
+        scope["missing_fields"] = sorted(missing)
+        scope["parse_errors"] = max(scope.get("parse_errors") or 0, (scope.get("stats") or {}).get("parse_errors", 0))
+        for key in ("parse_errors", "missing_dims", "missing_fields", "invalid_fields",
+                    "unverified_world", "ambiguous_dims"):
+            if scope.get(key):
+                reasons.append(key)
+    else:
+        # Preserve only validated v1.2 provenance. Never expose a malformed
+        # selection or projection to a caller that expects a typed scope.
+        dims = meta.get("dims")
+        if not isinstance(dims, list) or not all(isinstance(dim, str) for dim in dims):
+            dims = []
+        profile = meta.get("profile")
+        scope = capture_scope(
+            kind="unknown", profile=profile if isinstance(profile, str) else None,
+            profile_source=None, dims=dims, machine=None, where=[], include_fallback=False,
+            count=count, selection={"candidates": count, "available": {}, "missing": {}},
+        )
+        scope.update(status="unknown", tool_version=None)
+        reasons = ["invalid_scope" if "scope" in meta else "missing_scope"]
+    if duplicates:
+        reasons.append("duplicate_positions")
+    if invalid:
+        reasons.append("invalid_positions")
+    scope["duplicates"] = duplicates
+    scope["invalid"] = invalid
+    scope["reasons"] = list(dict.fromkeys(reasons))
+    if reasons and scope["status"] != "unknown":
+        scope["status"] = "partial"
+    return scope
+
+
+def _shared_projection(left, right):
+    """Find paths visible on both sides, including a parent vs a projected child."""
+    if not left and not right:
+        return None
+    if not left or not right:
+        return sorted(left or right)
+
+    def visible(name, fields):
+        while name:
+            if name in fields:
+                return True
+            name = name.rpartition(".")[0]
+        return False
+
+    return sorted(name for name in left | right if visible(name, left) and visible(name, right))
+
+
+def compare_scopes(a_meta, b_meta, *, counts, one_sided, duplicates, invalid, allow_partial,
+                   rows=(None, None)):
+    """Decide if absence from a result set can be reported as addition/removal."""
+    left = assess_scope(a_meta, counts[0], duplicates["a"], invalid["a"], entries=rows[0])
+    right = assess_scope(b_meta, counts[1], duplicates["b"], invalid["b"], entries=rows[1])
+    reasons = left["reasons"] + right["reasons"]
+    unknown = "unknown" in (left["status"], right["status"])
+    selectors = (_selectors(left), _selectors(right))
+    for key, value in selectors[0].items():
+        other = selectors[1][key]
+        if unknown and (key not in ("profile", "dims") or not value or not other):
+            continue
+        if value != other:
+            reasons.append(key + "_mismatch")
+    if any(left.get(key) and right.get(key) and left[key] != right[key]
+           for key in ("level_name", "world_fingerprint")):
+        reasons.append("source_mismatch")
+    if one_sided:
+        for selected in selectors:
+            if selected["source"] == "live":
+                reasons.append("live_coverage")
+            if selected["machine"] or selected["where"]:
+                reasons.append("filtered_scope")
+    return {
+        "status": "unknown" if unknown else "partial" if reasons else "comparable",
+        "reasons": list(dict.fromkeys(reasons)),
+        "allow_partial": bool(allow_partial), "legacy": "scope" not in a_meta and "scope" not in b_meta,
+        "duplicates": duplicates, "invalid": invalid,
+        "unobserved": {"a_only": 0, "b_only": 0}, "compared": 0,
+        "projected_fields": _shared_projection(selectors[0]["field"], selectors[1]["field"]),
+    }

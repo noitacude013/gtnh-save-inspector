@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "world")
 PY = sys.executable
 TMP = tempfile.mkdtemp(prefix="gtnh-ci-")
-os.environ.setdefault("GTNH_INSPECTOR_CONFIG", os.path.join(TMP, "config.json"))
+CONFIG_PATH = os.path.join(TMP, "config.json")
 RESULTS = []
 
 
@@ -24,6 +24,7 @@ def run(args, timeout=120):
     return subprocess.run(
         [PY, "-m", "gtnh_save_inspector"] + args,
         cwd=ROOT,
+        env=dict(os.environ, GTNH_INSPECTOR_CONFIG=CONFIG_PATH),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -86,7 +87,7 @@ def main() -> int:
     check("--version", ["--version"], contains=["gtnh-save-inspector"])
     check("scan fixture", ["scan", "--world", FIXTURE], contains=["3 machine(s)"])
     check("scan fixture --all", ["scan", "--world", FIXTURE, "--all"],
-          contains=["GTMachine(ENERGY_HATCH_ULV)"])
+          contains=["MTEHatchEnergy"])
     check("scan --top", ["scan", "--world", FIXTURE, "--all", "--top", "2"],
           contains=["2 machine(s)"])
     check("scan invalid --sort", ["scan", "--world", FIXTURE, "--sort", "nope"],
@@ -94,10 +95,16 @@ def main() -> int:
     check("scan --quiet --stats", ["scan", "--world", FIXTURE, "--stats", "--quiet"],
           contains=["scan stats"])
 
+    check("machines --json", ["machines", "--json"],
+          contains=['"MTEEyeOfHarmony"', '"multiblock"'])
+    check("machines --profile 2.8.4", ["machines", "--profile", "2.8.4", "--category",
+                                       "multiblock", "--query", "turbine"],
+          contains=["MTELargeTurbineGas"])
+
     check("capabilities --json", ["capabilities", "--json"],
           contains=['"commands"', '"exit_codes"'])
     check("extractors --json", ["extractors", "--json"],
-          contains=['"priority"', "MTEEyeOfHarmony"])
+          contains=['"priority"', '"profiles"', "GTMachineProfile"])
 
     proc = run(["scan", "--world", FIXTURE, "--json", "--compact-json"])
     try:
@@ -127,6 +134,28 @@ def main() -> int:
         RESULTS.append(("fast --all equals normal --all", False, None, repr(exc)))
 
     check("diff identical", ["diff", "--a", a, "--b", b], contains=["no differences"])
+    check("capabilities probe watch", ["capabilities", "--command", "probe watch", "--json"],
+          contains=["--require-match", "--history", "INCONCLUSIVE"])
+    check("field schema", ["machines", "--profile", "2.8.4", "--query", "15410",
+                           "--schema", "--field", "progress,rocketTier", "--json"],
+          contains=["mProgresstime", "rocketTier", "tick"])
+    report = os.path.join(TMP, "check.json")
+    target = ["check", "--snapshot", a, "--machine", "15410", "--json"]
+    check("check pass", target + ["--expect-count", "1", "--expect", "progress>0", "--report", report],
+          contains=['"status": "PASS"'])
+    expect_file("check evidence", report, contains=['"report_format": 1', '"progress": 29178'])
+    check("check fail", target + ["--expect-count", "0"], expect_code=1, contains=["count_mismatch"])
+    check("check invalid input", target + ["--expect", "progress=>"], expect_code=2, contains=['"error"'])
+    check("check inconclusive", target + ["--expect", "progess>0"], expect_code=3, contains=["missing_fields"])
+    partial = os.path.join(TMP, "single.json")
+    check("bounded scan", ["scan", "--world", FIXTURE, "--machine", "15410", "--pos", "1,49,1",
+                           "--out", partial, "--summary", "--json"], contains=['"count": 1'])
+    check("strict diff mismatched scopes", ["diff", "--a", a, "--b", partial, "--strict", "--json"],
+          expect_code=3, contains=["INCONCLUSIVE", "unobserved"], not_contains=['"status": "removed"'])
+    check("strict diff zero changes", ["diff", "--a", a, "--b", b, "--max-changes", "0", "--json"],
+          contains=['"status": "comparable"', '"status": "PASS"'])
+    check("reject output collision", ["scan", "--world", FIXTURE, "--out", a, "--report", a, "--json"],
+          expect_code=2, contains=["different files"])
 
     # --ignore on a hand-written pair of snapshots
     left = os.path.join(TMP, "ignore_a.json")
@@ -161,7 +190,11 @@ def main() -> int:
     try:
         with open(meta_path, encoding="utf-8") as handle:
             payload = json.load(handle)
-        meta_ok = payload["snapshot"]["meta"] == {"pack": "ci"}
+        meta = payload["snapshot"]["meta"]
+        meta_ok = (meta.get("pack") == "ci" and meta.get("profile_source") == "auto"
+                   and meta.get("dims") == ["overworld"]
+                   and isinstance(meta.get("profile_votes"), dict)
+                   and isinstance(meta.get("ambiguous"), int))
         compact_ok = all(
             value is not None
             for entry in payload["entries"]

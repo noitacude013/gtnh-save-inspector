@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..data.mte_ids import mte_name
+from ..machines import legacy_name
 
 
 class Extractor:
@@ -11,12 +11,34 @@ class Extractor:
     name = "unknown"
     priority = 100
     description = ""
+    #: Built-in extractors keep the profile's machine label; a plugin's own
+    #: ``name`` wins when it matches, so ``--mte`` addressing stays predictable.
+    builtin = False
 
     def matches(self, te: dict) -> bool:  # pragma: no cover - interface
         raise NotImplementedError
 
     def extract(self, te: dict) -> dict:  # pragma: no cover - interface
         raise NotImplementedError
+
+    # -- resolved fast path ------------------------------------------------
+    def matches_resolved(self, te: dict, machine, profile) -> bool:
+        """``matches`` with the machine profile already resolved.
+
+        A scanner resolves the machine once and reuses it for every extractor,
+        so schema-driven extractors do not have to re-resolve the tile entity
+        (which, before an auto-lock is established, builds two schemas per
+        lookup).  The default keeps third-party plugins honest.
+        """
+        return bool(self.matches(te))
+
+    def extract_resolved(self, te: dict, machine, profile):
+        """``extract`` with the machine profile already resolved.
+
+        Returning ``None`` means "this extractor cannot use the resolved
+        machine"; the caller then falls back to :meth:`extract`.
+        """
+        return None
 
 
 def reason_key(value):
@@ -25,6 +47,13 @@ def reason_key(value):
         return value.get("key")
     if isinstance(value, str):
         return value
+    return None
+
+
+def idle_since_stop(total, last):
+    """A mistyped NBT counter cannot produce a duration, but its TE is usable."""
+    if type(total) in (int, float) and type(last) in (int, float):
+        return total - last
     return None
 
 
@@ -42,7 +71,7 @@ def common_fields(te: dict) -> dict:
     mte_id = te.get("mID")
     return {
         "mID": mte_id,
-        "machineName": mte_name(mte_id),
+        "machineName": legacy_name(te),
         "active": te.get("mActive"),
         "works": te.get("mWorks"),
         "wasShutdown": te.get("mWasShutdown"),
@@ -54,6 +83,7 @@ def common_fields(te: dict) -> dict:
         "mStoredSteam": te.get("mStoredSteam"),
         "mPollution": te.get("mPollution"),
         "mRuntime": te.get("mRuntime"),
+        "mEUT": te.get("mEUt", te.get("mEUT")),
         "shutdownID": te.get("shutDownReasonID"),
         "checkRecipeID": te.get("checkRecipeResultID"),
         "inventory": inventory_summary(te),
@@ -86,8 +116,17 @@ def inventory_summary(te: dict):
 
 
 def _first_fluid(te: dict):
-    for key in ("mFluid", "fluidTank", "mFluidStack", "mTank"):
+    """First fluid stack on a tile entity.
+
+    Offline compounds use Forge's ``FluidName``/``Amount`` spelling; the live
+    probe emits the same information as ``fluid``/``amount``.
+    """
+    for key in ("mFluid", "fluidTank", "mFluidStack", "mTank", "mOutputFluid"):
         value = te.get(key)
-        if isinstance(value, dict) and value.get("fluid") is not None:
-            return {"name": value.get("fluid"), "amount": value.get("amount")}
+        if not isinstance(value, dict):
+            continue
+        name = value.get("FluidName") or value.get("fluid")
+        amount = value.get("Amount", value.get("amount"))
+        if name is not None:
+            return {"name": name, "amount": amount}
     return None

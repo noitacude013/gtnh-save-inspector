@@ -8,13 +8,28 @@ import re
 import subprocess
 import time
 
-_GTNH = re.compile(r"GT New Horizons|GTNH|gtnh")
+_GTNH = re.compile(
+    r"GT New Horizons|GTNH|gtnh|gtnewhorizons|retrofuturabootstrap|lwjgl3ify",
+    re.IGNORECASE,
+)
 _CACHE = {"at": 0.0, "games": []}
 _CACHE_TTL = 5.0
 _JAVA = re.compile(r"[\\/]([^\\/]+)[\\/]bin[\\/]java(?:w)?\.exe", re.IGNORECASE)
-_VERSION = re.compile(r'--version\s+(?:"([^"]+)"|(.+?))(?=\s+--|$)')
+_VERSION = re.compile(r'--version\s+(?:"([^"]+)"|(.+?)(?=\s+--|$))')
 _GAMEDIR = re.compile(r'--gameDir\s+(?:"([^"]+)"|(\S+))')
 _JAR = re.compile(r'-Dminecraft\.client\.jar=(?:"([^"]+)"|(\S+))')
+
+
+class AmbiguousGameError(ValueError):
+    def __init__(self, games):
+        self.pids = [item["pid"] for item in games]
+        super().__init__("multiple game processes found (%s). Specify --pid explicitly" %
+                         ", ".join(map(str, self.pids)))
+
+
+def _is_game(command):
+    # Our own short-lived attach helper can include GTNH in its class path.
+    return bool(_GTNH.search(command)) and not re.search(r"(?:^|\s)AttachMain\s+\d+\b", command)
 
 
 def _first(match):
@@ -40,7 +55,9 @@ def _candidate(pid, memory_bytes, command):
         "java": java,
         "instance": instance,
         "game_dir": game_dir,
-        "command": command[:400],
+        # Launch arguments may include account tokens. Keep the legacy key
+        # without forwarding a raw command line to a GUI or an AI client.
+        "command": "",
     }
 
 
@@ -82,8 +99,10 @@ def _find_windows():
     items = data if isinstance(data, list) else [data]
     games = []
     for item in items:
+        if not isinstance(item, dict) or not item.get("ProcessId"):
+            continue
         command = str(item.get("CommandLine") or "")
-        if not _GTNH.search(command):
+        if not _is_game(command):
             continue
         games.append(
             _candidate(item.get("ProcessId"), item.get("WorkingSetSize") or 0, command)
@@ -95,7 +114,7 @@ def _find_windows():
 def _find_posix():
     try:
         result = subprocess.run(
-            ["ps", "-eo", "pid=,rss=,args="],
+            ["ps", "-eo", "pid=,rss=,comm=,args="],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -106,11 +125,11 @@ def _find_posix():
         return []
     games = []
     for line in (result.stdout or "").splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3:
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
             continue
-        pid, rss, command = parts
-        if not _GTNH.search(command):
+        pid, rss, executable, command = parts
+        if os.path.basename(executable).casefold() not in ("java", "javaw") or not _is_game(command):
             continue
         try:
             games.append(_candidate(pid, int(rss) * 1024, command))
@@ -122,6 +141,8 @@ def _find_posix():
 
 def find_game_pid(force: bool = False):
     games = find_games(force=force)
+    if len(games) > 1:
+        raise AmbiguousGameError(games)
     return games[0] if games else None
 
 

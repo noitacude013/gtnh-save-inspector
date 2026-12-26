@@ -32,7 +32,9 @@ dist\GTNH-Save-Inspector-Full.exe   (about 29 MB)
 ```
 
 This build embeds a `jlink` OpenJDK 17 runtime containing `jdk.attach`, so live probing
-works on machines without a separate Java installation. The runtime is generated under
+works on machines without a separate Java installation. GTNH 2.9.0 itself runs on Java 25; the
+attach helper falls back to any installed JDK 11+ if the bundled runtime cannot attach, and the
+Java path can be overridden in Settings. The runtime is generated under
 `packaging/java-runtime/` during the build and is not committed.
 
 Both builds are GUI-only (windowed, no console). The normal `gtnh-inspect` CLI remains
@@ -42,7 +44,8 @@ available from the Python install / repository.
 
 - `gtnh_save_inspector` Python package
 - `gui/static/*` frontend files
-- `live/agent/live-probe-13.jar` and `live/agent/attach/*.class`
+- `live/agent/live-probe-15.jar` (Agent 15, protocol 16) and `live/agent/attach/*.class`
+- `data/profiles/*.json` (machine profiles for GTNH 2.8.4 and 2.9.0)
 - pywebview + pythonnet + clr_loader dependencies
 - app icon
 - (full build only) jlink OpenJDK 17 runtime

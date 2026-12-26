@@ -1,5 +1,4 @@
 import os
-import tempfile
 import unittest
 
 from gtnh_save_inspector.core.world import ScanStats, open_world

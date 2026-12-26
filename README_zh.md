@@ -1,202 +1,262 @@
-# gtnh-save-inspector
+# GTNH Save Inspector v1.3 命令手册
 
-[English](README.md)
+[返回首页](README.md) · [GUI 图解](README.md#gui) · [AI 调用指南](README.md#ai) · [English](README_en.md)
 
-只读查看 **GregTech: New Horizons**（Minecraft 1.7.10）存档和运行中客户端的工具。
+下文使用 `gtnh-inspect`。在项目根目录也可以使用 `python -m gtnh_save_inspector`。路径和条件建议加引号。示例中的 `tests/fixtures/world` 是项目自带的小存档。
 
-> **兼容性说明：** 本工具基于 **GTNH 2.8.4** 开发和测试。GTNH 2.9.x 可能改动机器类名或 NBT 结构，
-> 离线扫描和在线提取在 2.9.x 上只能尽力兼容，结果请自行核对。
+## 1. 通用选项
 
-主要用在：确认机器状态到底有没有写进存档、对比两个备份之间的变化、或者不打开存档直接看当前加载的机器。
+| 参数 | 作用 |
+|---|---|
+| `-h`、`--help` | 查看当前命令的参数 |
+| `--version` | 显示程序版本 |
+| `--no-config` | 本次查询忽略已保存的默认值。用于 `gui` 时设置临时生效，手动导出仍会保留 |
+| `--json` | 向标准输出写入一个 UTF-8 JSON 文档，适用于 GUI 以外的命令 |
+| `--jsonl` | 每行一个 JSON 对象，适用于 `scan`、`diff`、`probe watch` |
+| `--compact-json` | 把 JSON 压成一行，保留空值 |
+| `--safe-integers` | JSON 输出、报告、采样历史中的超大整数转为十进制字符串。快照保留原始数字 |
+| `--plugin PATH` | 加载可信的 Python 提取器。可重复，放在子命令前 |
 
-**当前版本：v1.0**
+`--json` 和 `--jsonl` 二选一。`--compact-json`、`--safe-integers` 和 `--no-config` 可放在命令前或后。`--no-config` 不会禁用环境变量 `GTNH_INSPECTOR_PLUGINS` 指定的插件。
 
-离线解析不会修改存档；在线探针只读取已加载的区块和 TileEntity。
+## 2. 查命令、存档和字段
 
-## 功能
-
-- 直接解析 `level.dat`、维度目录和 Anvil region 文件，也支持 GTNH 的备份 zip。
-- 按维度、机器类型、坐标、字段条件扫描机器，并支持排序。
-- 把常见 GTNH 机器的原始 NBT 转成可读字段：
-  - 鸿蒙之眼：进度、总运行时间、火箭等级、存储流体、停机/配方检查状态
-  - 水线净化单元：进度和控制器坐标
-  - 量子计算机 / 数据仓：算力与无线模式
-  - 研究站：算力占用与机器类型
-  - 通用 GT 多方块和单方块机器；所有带进度字段的多方块控制器都会自动提取，
-  其余标量 NBT 字段会放进 `extra`
-- 快照保存为 JSON / gzip，支持 diff、数值差值和忽略噪声字段。
-- 扫描结果可导出 CSV。
-- 有 Java 11+ 运行时时，可以 attach 到运行中的游戏，查看已加载的机器、区块和 TileEntity。
-- 本地 GUI（浏览器或 pywebview 原生窗口）：世界浏览、机器详情、快照/diff、在线探针、chunk/TE 检查。
-- GUI 支持中英文和黑白明暗主题。
-- 后台扫描带进度和取消。
-
-## 安装
-
-```bash
-git clone https://github.com/noitacude013/gtnh-save-inspector.git
-cd gtnh-save-inspector
-python -m pip install -e .
-```
-
-需要 Python 3.9+。CLI 和离线功能只用标准库。
-
-Windows 原生窗口需要可选的 pywebview：
-
-```bash
-python -m pip install -e ".[gui]"
-```
-
-不装也可以使用浏览器模式。
-
-## 打开 GUI
-
-```bash
-gtnh-inspect gui                 # 有 pywebview 时开原生窗口，否则用浏览器
-gtnh-inspect gui --browser       # 强制浏览器
-gtnh-inspect gui --port 8765     # 固定端口（默认随机空闲端口）
-```
-
-机器结果表里点击 `PROGRESS` 或 `TOTALRUN` 表头，可在升序、降序、不排序之间切换。
-快照和 CSV 的保存路径可以在设置里单独指定，留空则使用默认 workspace。
-
-GUI 默认只监听 `127.0.0.1`，每次启动生成随机 token，并自动记住上次的存档目录和世界。不会上传任何数据。
-
-Windows 下也可以双击 `gtnh-inspector-launcher.pyw`，或运行 `launch-gui.cmd` 查看控制台日志。
-启动器会显示 GUI 日志，并提供干净的停止按钮。
-
-## Windows 单文件 exe
-
-仓库不直接附带 exe，可以用项目 `.venv` 自行打包：
+| 命令 | 选项和结果 |
+|---|---|
+| `capabilities` | 列出命令、参数、互斥关系、输出结构、机器配置包和退出码。`--command "probe watch"` 只查一项 |
+| `worlds` | `--dir PATH` 接受实例、存档目录、单个世界或 ZIP。省略时使用配置里的 `saves`，再回退到 `./saves` |
+| `machines` | `--query NAME_OR_ID` 搜索。`--profile` 选版本，`--category` 限定分类 |
+| `machines --schema` | 必须给 `--query`。`--field progress,max` 只查指定字段，可重复 |
+| `extractors` | 列出提取器、优先级和内置配置包 |
 
 ```powershell
-.venv\Scripts\python.exe -m pip install pyinstaller
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build-exe.ps1
+gtnh-inspect capabilities --command "probe watch" --json
+gtnh-inspect worlds --dir tests/fixtures --json
+gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,max,rocketTier --json
 ```
 
-有两种构建：
+`commands["probe watch"].output` 说明单帧、多帧和逐行格式。`variants` 列出各选项的返回字段，`variant_precedence` 给出组合时的优先顺序。生成命令前检查 `requires`、`mutually_exclusive` 和 `conditional_constraints`。`keys` 只列稳定字段。
 
-- **标准版**：`dist\GTNH-Save-Inspector.exe`（约 13 MB）。在线探针需要系统已安装 Java 11+ JDK。
-- **全依赖版**：`dist\GTNH-Save-Inspector-Full.exe`（约 29 MB）。内置 jlink OpenJDK 17 运行时，
-  在线探针不依赖系统 Java。
+机器分类有 `multiblock`、`machine`、`hatch`、`pipe`、`storage`、`other`，按类别精确筛选。普通目录按类合并，`ids_by_pack` 列出各版 ID。数字 ID、字段和按版本分组的查询逐版返回。跨版本测试请明确 `--profile`。遇到仅大小写不同的机型名，使用准确拼写或数字 ID。
+
+`kind` 表示类型，`key` 表示存档键，`java_field` 表示运行时字段，`source` 标明来源。单位明确时会给出 `unit`。实际可读的字段取决于机器状态和版本。
+
+`machines --json` 默认返回数组。分页后返回 `machines`、`count`、`page`。支持 `--count`、`--summary`、`--group-by category` 或 `--group-by pack`。字段定义需要逐条显示，不能和摘要一起用。
+
+## 3. 选定对象
+
+| 选项 | 用法 |
+|---|---|
+| `--world PATH` | 世界目录或 ZIP。若已设默认存档可省略 |
+| `--profile VERSION` | 固定 `2.8.4` 或 `2.9.0`。`--profile auto` 本次自动识别 |
+| `--dim DIM` | 离线支持维度名或数字 ID。可重复，省略时查全部维度 |
+| `--machine NAME_OR_ID` | 按机型、类名、类别或数字 ID 选机器。离线 `scan`、`check`、`diff` 兼容 `--mte` |
+| `--pos "X,Y,Z"` | 选择一个方块坐标。负数可写成 `--pos="-5,67,101"` |
+| `--box "X1,Y1,Z1,X2,Y2,Z2"` | `scan`、`check` 可选长方体，包含边界，端点可反向。与 `--pos` 二选一 |
+| `--where "FIELD OP VALUE"` | 按值筛选。重复条件需要同时成立 |
+| `--all` | 扫描全部 GT 机器，包括仓、总线和管线。默认查多方块，显式指定机型可直接查单方块 |
+| `--fast` | 先用 GT 特征键筛区块。加载第三方插件后自动关闭预筛选，实际状态见 `scope.fast` |
+| `--jobs N` | 并行读取区域文件，默认 1。提前停止的扫描按顺序读取 |
+
+自动选版先查 `level.dat` 中的模组版本，再用机器字段判断。`profile_source` 为 `pinned`、`detected` 或 `auto`。自动判断存在机型歧义时，可在 `scope.ambiguous_ids` 查看相关 ID。
+
+条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。支持 `stored.fluid.hydrogen` 这样的路径，实际带点的键优先。
+
+大整数和十进制阈值按数值比较。布尔值用 `true` 或 `false`，不能用作数值排序条件。`NaN` 或无穷大的读数会标为不可用。一个数字维度对应多个实际目录时，用 `--dim` 给出完整目录名。一个 ZIP 只能有一个顶层世界。
+
+`scope.selection.missing` 统计候选机器缺少的字段。`unresolved` 单列仍可能影响结果的数量。候选数为零时，用已知字段定义核对拼写。无法验证的字段会提示 `missing_fields`。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build-exe-full.ps1
+gtnh-inspect scan --world tests/fixtures/world --dim 0 --box "1,49,1,3,64,3" --where "progress>0" --where "max>=200" --json
 ```
 
-两个版本的原生窗口仍然使用 Windows 的 WebView2 运行时（Win11 自带；缺失时回退浏览器）。
-详见 [packaging/README.md](packaging/README.md)。
+## 4. 查一个坐标
 
-## CLI 快速开始
-
-```bash
-# 列出一个 saves 目录下的世界
-gtnh-inspect worlds --dir "/path/to/instance/saves"
-
-# 扫描一个维度，只保留鸿蒙之眼，并输出快照
-gtnh-inspect scan --world "/path/to/saves/Horizon" --dim 180 \
-    --mte MTEEyeOfHarmony --out current.json
-
-# 按方块坐标查看一台机器
-gtnh-inspect show --world "/path/to/saves/Horizon" \
-    --dim PERSONAL_DIM_180 --pos 104,49,104
-
-# 对比备份快照和当前扫描
-gtnh-inspect diff --a backup.json --b current.json --ignore mUpdate,mTotalRunTime
-
-# 在线探针（需要 JDK 11+）
-gtnh-inspect probe dump --pid 12345 --machine MTEEyeOfHarmony
-gtnh-inspect probe watch --pid 12345 --machine MTEEyeOfHarmony --changes
-
-# 保存当前在线状态，再和存档对比
-gtnh-inspect probe dump --pid 12345 --world "/path/to/saves/Horizon" --save live.json
-gtnh-inspect diff --a current.json --b live.json
+```powershell
+gtnh-inspect show --world tests/fixtures/world --dim 0 --pos "1,49,1" --fields progress,max --strict --json
+gtnh-inspect dump --world tests/fixtures/world --dim 0 --pos "1,49,1" --max-items 32 --json
 ```
 
-`gtnh-inspect <命令> --help` 可以查看完整参数；脚本化可以使用 `--json` / `--jsonl`。
+`show` 查看提取后的字段。`dump` 查看原始 NBT 预览，`--max-items` 默认 64。两者都支持 `--profile`。省略维度时默认取首个命中。`--strict` 要求坐标唯一。`show --strict` 还会核对字段可用性和机型版本歧义。遇到 `ambiguous_profile` 时指定 `--profile`。单点未找到返回 2。要断言不存在，用 `check --expect-count 0`。
 
-## 命令
+## 5. 批量扫描与分页
 
-| 命令 | 作用 |
-| --- | --- |
-| `worlds` | 列出 saves 目录下的世界和备份 zip |
-| `show` | 按方块坐标查看一台机器 |
-| `scan` | 扫描机器，支持过滤、排序、CSV 和快照 |
-| `diff` | 对比两个快照 |
-| `dump` | 输出单个 TileEntity 的原始（已清洗）NBT |
-| `extractors` | 列出已注册的机器提取器 |
-| `probe dump` | 从运行中的游戏取一次在线样本 |
-| `probe watch` | 持续采样，支持 change/until 过滤 |
-| `probe chunk` / `probe te` | 检查已加载区块或单个 TileEntity |
-| `probe worlds` / `probe find` | 列出在线维度或查找运行中的 GTNH JVM |
-| `probe stop` | 停止在线探针会话 |
-| `gui` | 打开本地 Web GUI |
-| `config` | 查看/设置默认 world、pid、java、saves |
-| `capabilities` | 输出机器可读的命令和退出码信息 |
-
-## 快照格式
-
-快照包含一个头部和每台机器一条记录：
-
-```json
-{
-  "format": 1,
-  "tool": "gtnh-save-inspector",
-  "tool_version": "1.0",
-  "snapshot": { "captured": "...", "source": "...", "world": "Horizon" },
-  "entries": [
-    {
-      "dim": "PERSONAL_DIM_180",
-      "chunk": [6, 6],
-      "pos": [104, 49, 104],
-      "machine": "MTEEyeOfHarmony",
-      "fields": { "progress": 29178, "max": 39850, "totalRun": 9256780 }
-    }
-  ]
-}
+```powershell
+gtnh-inspect scan --world tests/fixtures/world --sort progress --offset 0 --limit 2 --fields progress,max --out baseline.json --csv rows.csv --stats --json
 ```
 
-## 测试
+| 选项 | 行为 |
+|---|---|
+| `--count` | 只看数量和完整性。纯文本模式可直接获得数字 |
+| `--summary`、`--group-by FIELD` | 返回摘要或按字段分组。常用 `dim`、`machine`、`machineCategory`、`shutdown` |
+| `--limit N`、`--top N` | 限定结果，0 表示不限。两项同时使用时取较小的正数 |
+| `--sort FIELD` | 先扫描再排序。数值从大到小排列 |
+| `--offset N` | 从第 N 条开始，首条为 0。显式使用后扫描全部匹配项，再分页 |
+| `--fields A,B` | 裁剪显示字段，保留维度、坐标和机器标识 |
+| `--out PATH`、`--csv PATH` | 保存结构化快照或表格。两者使用独立路径 |
+| `--gzip` | 压缩 `--out` 快照。省略 `.gz` 时自动补上，直接使用 `.gz` 后缀也可压缩 |
+| `--compact` | 从 JSON 和快照中省略值为 `null` 的字段 |
+| `--meta KEY=VALUE` | 添加快照标签，可重复。与内置元数据重名的标签移到 `snapshot.meta.user` |
+| `--detail`、`--quiet` | 展开文本详情或隐藏逐台输出 |
+| `--stats` | 显示区域、区块、方块实体和解析错误统计 |
+| `--strict`、`--report PATH` | 要求证据完整。后者再写一份 JSON 判定报告 |
 
-```bash
-# 单元测试，不需要游戏或存档
-python -m unittest discover -v
+**分页从 `--offset 0 --limit 2` 开始。** 标准输出显示前两条，`--out` 和 `--csv` 仍保存全部匹配项。用 `page.next_offset` 读取下一页，值为 `null` 时结束。
 
-# 匿名测试夹具的离线检查
-python scripts/ci_offline.py
+只传 `--limit` 或 `--top` 可能提前停止，导出也只有这部分。若有 `page.restart_offset=0`，此时 `total` 和 `next_offset` 均为 `null`。需要完整结果时丢弃已读的部分，加 `--offset 0` 重读，避免重复或漏行。
 
-# GUI / 前端检查
-python scripts/gui_smoke.py
-python scripts/check_gui_static.py
-npm ci
-node tests/frontend_smoke.mjs
+`scan --json` 的记录在 `entries`，范围在 `snapshot.meta.scope`。`--summary` 把范围放在顶层 `scope`。`--jsonl` 每行一台机器，不能和汇总选项合用。
 
-# 真实存档 + 可选运行中游戏的完整 e2e
-python scripts/e2e_check.py --world "/path/to/saves/Horizon" \
-    --backup "/path/to/backups/latest.zip" --pid <游戏PID>
+## 6. 断言和复验
+
+```powershell
+gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --expect-count 1 --require-field progress,max --expect "progress>0" --report verdict.json --json
 ```
 
-CI 会在 Python 3.9 和 3.12 上运行单元、离线、GUI 和前端检查。
+- `check --world PATH` 重新扫描，支持第 3 节的范围选项。`check --snapshot PATH` 直接复验已保存的记录，可继续用 `--dim`、`--pos`、`--box`、`--machine` 和 `--where` 缩小范围。
+- `--expect-count N` 要求正好 N 台，省略时至少一台。用 `--expect-count 0` 检查没有违规项时，把违规条件写进 `--where`。
+- `--require-field A,B` 要求每台都有非空值。完整记录缺少必需字段时判失败，数字 0 和布尔假都是有效值。
+- `--expect "progress>0"` 检查每一台。多条规则可重复写。值缺失会导致无法判定。数量为 0 的断言不能同时要求字段。
+- `--report PATH` 保存报告。`check --json` 在标准输出返回同一份判定，报告中的机器样本最多 10 条。
 
-## 限制
+快照有筛选或边界时，只能证明记录范围内的情况。未采到、坐标冲突、字段缺失、解析失败、旧快照缺少范围等情况，都可能让结论变为 `INCONCLUSIVE`。
 
-- 基于 GTNH 2.8.4 开发；不保证 GTNH 2.9.x 完全兼容。
-- 只支持 1.7.10 Anvil 存档。
-- 提取器字段取决于 GTNH 版本；不存在的字段显示为 `null`，不会让扫描失败。
-- 大维度扫描比较吃 CPU/IO，可以用 `--dim`、`--mte`、`--limit`、`--top`、`--fast` 缩小范围。
-- 在线探针需要 JDK 11+ 的 `java` 和运行中的游戏；标题界面会报告 `no-server`。
-- 没有提供存档目录时，在线维度只显示 `DIM_180` 这类数字名称。
+只写 `check --snapshot 文件` 会检查已保存的记录。指定新目标时，必须能证明新范围没有扩大。比如原快照筛选了 `progress>100`，复验 `progress>200` 有效。改成 `progress>0` 需要重扫。新增机型、维度或坐标时，请一并保留原筛选条件。
 
-## 隐私
+遇到 `unknown_machine`，先用 `machines --query` 核对机型拼写。遇到 `target_not_covered`，请直接扫描目标，或用 `scan --all` 重新采集。`missing_fields` 表示缺少判断所需的字段。
 
-工具不会向任何外部服务发送数据。快照可能包含坐标、库存和玩家 UUID，分享前请自行检查。
-详见 [docs/privacy.md](docs/privacy.md)。
+| 其他原因 | 处理 |
+|---|---|
+| `scope_conflict` | 记录与声明的数量、位置或筛选条件矛盾。用原始存档重新生成快照 |
+| `unverified_world` | 世界头无效或缺失。核对路径和 `level.dat` |
+| `ambiguous_dims` | 数字 ID 对应多个维度目录。改用明确目录名 |
+| `invalid_fields` | 存在无效读数。查看 `invalid_fields` 中的路径 |
+| `plugins_mismatch` | 两次采集的插件不同。使用相同插件重新采集 |
+| `incomplete_sample` | 在线采样存在中断或漏读。检查游戏状态和 `scope.failed_dims`，再重新采样 |
 
-## 参与开发
+## 7. 比较快照
 
-机器提取器都很小，见 [docs/extractors.md](docs/extractors.md)。
-不想 fork 也可以写插件：[docs/plugins.md](docs/plugins.md)。
+沿用第 5 节的 `baseline.json`。再扫一次示例存档，生成 `after.json`。示例存档没有变化，预期为 0 条差异。
 
-## 许可证
+```powershell
+gtnh-inspect scan --world tests/fixtures/world --summary --out after.json --json
+gtnh-inspect diff --a baseline.json --b after.json --strict --summary --json
+gtnh-inspect diff --a baseline.json --b after.json --ignore idleSinceStop --allow-field progress,totalRun --max-changes 2 --report diff.json --json
+```
 
-MIT，见 [LICENSE](LICENSE)。
+要复现 GUI 教程里的两条变化，运行 `gtnh-inspect diff --a examples/before.json --b examples/after.json --strict --json`。
+
+| 选项 | 行为 |
+|---|---|
+| `--a PATH`、`--b PATH` | 旧快照和新快照，支持 JSON 或 JSON.gz |
+| `--machine NAME_OR_ID` | 新旧机型有一侧匹配就保留这条变化 |
+| `--ignore A,B` | 忽略指定字段或子字段，可重复。例 `--ignore extra.tank.amount` |
+| `--allow-field A,B` | 保留变化，仅允许指定字段或子字段改变。增删和更换机型均不通过 |
+| `--max-changes N` | 最多允许 N 条记录变化。填 0 要求无变化 |
+| `--strict` | 范围不可比时返回 3。断言和 `--report PATH` 自动要求证据完整 |
+| `--allow-partial` | 查看单边记录。`uncertain=true` 表示无法确认增删，不能据此判定通过。与 `--strict` 互斥 |
+| `--count`、`--summary`、`--group-by` | 返回数量、摘要，或按 `status`、`machine`、`dim` 分组 |
+| `--offset N`、`--limit N` | 仅限制显示。文本默认 30 条，JSON 默认全部 |
+
+比较按维度和方块坐标对齐。`comparison.status` 为 `comparable`、`partial` 或 `unknown`。先检查 `reasons`、`duplicates`、`unobserved` 和 `unobserved_fields`，再看 `changes` 中的 `before`、`after`、`delta`。断言在忽略指定字段后、分页前执行。`--jsonl` 每行一条变化。
+
+长字段只显示预览。新快照用 `preview_hashes` 核对省略内容，变化路径以 `.__omitted__` 结尾。旧快照缺摘要时留意 `preview_warning` 和 `preview_unverified`。要检查省略部分的具体值，请用 `dump` 或专用提取器。两份快照都记录世界指纹且不匹配时，比较会提示来源不同。
+
+同一坐标换了机器时，`identity_changed` 为 `true`。机型名称相同但 ID 改变时，查看 `machine_id_before` 和 `machine_id_after`。忽略 `mID` 也会保留换机记录。
+
+## 8. 在线探针
+
+先进入世界。需要可附加到目标进程的 JDK 11+。若找到多个进程，明确传入 PID。下列坐标和 PID 请换成自己的。
+
+```powershell
+gtnh-inspect probe find --json
+gtnh-inspect probe worlds --pid 12345 --json
+gtnh-inspect probe dump --pid 12345 --dim 180 --machine MTEEyeOfHarmony --save sample.json --json
+gtnh-inspect probe chunk --pid 12345 --dim 180 --x 104 --z 136 --json
+gtnh-inspect probe te --pid 12345 --dim 180 --pos "104,49,136" --json
+gtnh-inspect probe watch --pid 12345 --dim 180 --machine MTEEyeOfHarmony --samples 10 --interval 1000 --timeout 30 --until "progress>0" --require-match --jsonl --history history.jsonl --save hit.json --report watch.json
+gtnh-inspect probe stop --pid 12345 --json
+```
+
+| 子命令 | 功能和专用选项 |
+|---|---|
+| `probe find` | 列出候选进程。无候选时 `found=false`，返回 1 |
+| `probe worlds` | 已加载世界、方块实体数量和常见机型。默认等待 20 秒，支持 `--out` |
+| `probe chunk` | 传 `--dim`、`--x`、`--z`。X 和 Z 是方块坐标，默认等待 15 秒 |
+| `probe te` | 传 `--dim` 和 `--pos`。查看方块实体、字段和库存，默认等待 15 秒 |
+| `probe dump` | 单次采样，默认等待 30 秒 |
+| `probe watch` | 连续采样，默认 1 秒一次，60 秒结束 |
+| `probe stop` | 请求停止指定 PID 的探针 |
+
+除 `find` 外可传 `--pid N` 或 `--pid auto`。自动选择只接受一个候选。没有候选时返回 `no_game`，多个候选时返回 `ambiguous_pid` 和 `candidate_pids`，两者退出码均为 2。用 `probe find --json` 核对实例，再指定 PID。
+
+附加时可用 `--java PATH` 指定 JDK 的 java 程序。`--timeout` 单位为秒。再次连接或做单点查询可能接管同一 PID 的监控。
+
+`probe dump` 和 `probe watch` 支持按机型、类别或数字 ID 查询。逗号分隔表示任选其一，例如 `--machine "hatch,15410"`。默认查询多方块，`--all`、`--machine all` 或 `--machine "*"` 可查全部。
+
+**`probe dump` 和 `probe watch` 的通用选项**
+
+| 选项 | 行为 |
+|---|---|
+| `--machine`、`--dim`、`--all`、`--max` | 先限定机器和数字维度，再按采样上限取数据。维度可重复。上限默认 500，填 0 也用 500 |
+| `--where`、`--fields`、`--detail` | 在采样后筛选、裁剪显示字段或展开文本详情 |
+| `--world PATH`、`--profile VERSION` | 借用离线存档的维度名，或指定解码版本 |
+| `--save PATH` | 保存快照，保留完整字段。连续采样会更新该文件，命中时保存命中的机器 |
+| `--report PATH` | 写出最终状态、原因、采样范围和证据路径 |
+| `--out PATH` | 追加原始 Agent 日志，供排查问题使用。另有同名 `.log` 文件 |
+
+**`probe watch` 的专用选项**
+
+| 选项 | 行为 |
+|---|---|
+| `--samples N`、`--interval MS` | 样本数和间隔。样本数默认 0，表示不限次数。间隔至少 100 毫秒 |
+| `--timeout 0` | 关闭时间限制。无人值守测试建议明确设置超时 |
+| `--changes`、`--min-delta N` | 只看变化，过滤小于阈值的数值增量 |
+| `--until "progress>0"` | 任一台机器同时满足全部条件即停止。可重复 |
+| `--require-match` | 配合 `--until`，要求在观察窗口内命中 |
+| `--history PATH` | 追加 JSONL。每帧保留本次采到、尚未按 `--where` 和 `--fields` 裁剪的记录 |
+| `--jsonl` | 每帧一行，包含命中帧。`--changes` 下无变化的帧为 `changes: []` |
+| `--json` | 一帧返回对象，多帧返回数组。未采到任何帧时标准输出可能为空。持续读取优先用 `--jsonl` |
+
+达到 `--max` 时，符合 `--where` 的机器可能还没被采到。先缩小机型和维度，再酌情提高上限。`--require-match` 下，可靠命中为 0，观察充分但没命中为 1，执行错误为 2，样本不足、没有目标或证据不全为 3。外部停止和被另一会话接管共用 `stopped_or_superseded`。
+
+探针只能读取已加载维度和区块。没有在线记录不能证明存档里没有这台机器。达到上限时，`--changes` 只比较两帧中能可靠对齐的坐标。`--min-delta` 只过滤数值变化，开关状态仍会显示。普通监控在没有样本或未达到指定样本数时被停止，返回 1。
+
+`scope.missing_dims` 是请求了但没有加载的维度，`scope.failed_dims` 是读取失败的维度。只加载一部分时，`probe dump` 保留可见记录并返回 3。请求的维度全部未加载时，`dump` 返回 1，要求命中的监控返回 3。普通监控还应检查每帧的 `scope`。
+
+## 9. GUI 和配置
+
+```powershell
+gtnh-inspect gui --browser
+gtnh-inspect config path --json
+gtnh-inspect config show --sources --json
+gtnh-inspect config set profile 2.8.4
+gtnh-inspect config unset profile
+```
+
+`gui` 默认使用本机地址 `127.0.0.1` 和随机端口。`--browser` 打开浏览器，配合 `--no-open` 只打印链接。`--host`、`--port` 调整监听地址。启动时给 `--profile` 只影响本次会话。
+
+`config path` 查文件位置。`config show` 看已保存的值，`config list` 是同义写法。`--sources` 同时显示路径来源和可用键。`config set KEY VALUE` 保存，`config unset KEY` 移除。这几条命令都支持 `--json`。
+
+| 设置键 | 可用值 |
+|---|---|
+| `world`、`saves` | 默认世界和存档目录 |
+| `profile` | `2.8.4`、`2.9.0` 或 `auto` |
+| `pid`、`java` | 正整数或 `auto`，以及 JDK 的 java 路径 |
+| `snapshot_dir`、`csv_dir` | GUI 的快照和 CSV 导出目录 |
+| `language`、`theme` | `zh` / `en`，`light` / `dark` |
+
+普通查询先用显式参数，再补配置。扫描摘要和判定报告里的 `option_sources` 用 `cli` 或 `config` 标出参数来源。`GTNH_INSPECTOR_CONFIG` 可指定独立的设置文件。AI 调用建议带 `--no-config` 或明确传入存档、PID 和版本。
+
+新保存的世界和导出目录会转为绝对路径。浏览、切换和扫描不会修改默认世界。配置损坏时会停止写入，可用 `config path` 定位文件，或加 `--no-config` 临时查询。
+
+## 10. AI 读取结果
+
+1. 先判断退出码。`0` 代表执行成功，`1` 代表断言未满足或在线查询无结果，`2` 代表参数或执行错误，`3` 代表证据不足。
+2. 普通查询可能返回 `PARTIAL` 和退出码 0。做自动验收用 `check`、`diff --max-changes`、`probe watch --require-match` 或离线 `--strict`。
+3. `--json` 和 `--jsonl` 的错误、警告写到标准错误，一行一个 JSON 对象。判定失败时仍可能有标准输出，两个流要分别读取。
+4. 每次测试使用新路径。参数解析失败或输出路径冲突时可能没有新报告，旧文件不能代表本次结果。
+5. 报告的 `report_format` 为 1。读取 `status`、`reason`、`expectations`、`observations`、`scope` 或 `comparison`、`evidence`。执行错误可能只有错误信息。
+6. `--safe-integers` 处理绝对值大于 `9007199254740991` 的整数。完整的 `scan --json` 会用 `integer_paths` 标记转为字符串的整数。保留该标记，回读即可恢复数值。常规验收优先使用 `--out`。
+
+输出文件放在存档目录外。快照、CSV、报告、历史和日志使用不同路径。不要使用文件符号链接或以点、空格结尾的 Windows 文件名。一次扫描写多份文件时会先暂存，失败时尝试恢复旧文件。快照与报告可能包含坐标、物品和本机路径，分享前请检查内容。

@@ -7,25 +7,55 @@
   const state = {
     config: {},
     worlds: [],
+    worldsRequest: 0,
     world: null,
     entries: [],
+    scanRequest: 0,
+    scanWorld: null,
+    scanParams: null,
+    scanScope: null,
     jobId: null,
     jobTimer: null,
     snapshots: [],
+    snapshotsRequest: 0,
+    importRequest: 0,
+    report: null,
     diff: null,
+    diffRequest: 0,
+    diffParams: null,
+    diffEntry: null,
+    historyRequest: 0,
+    currentRequest: 0,
     live: null,
     liveTimer: null,
+    liveRequest: 0,
+    findRequest: 0,
+    watchForm: null,
+    inspectRequest: 0,
+    liveBusy: false,
+    cleanup: null,
     lang: "zh",
     theme: "light",
     selectedEntry: null,
+    detailRequest: 0,
     worldsDir: "",
+    settingsRequest: 0,
+    settingsSaving: false,
+    settingsBaseline: null,
     scanStatusKey: "",
     scanStatusExtra: "",
     scanStatusUnit: "",
-    machineCandidates: [],
+    scanProfile: "",
+    scanProfileSource: "",
+    scanAmbiguous: 0,
+    machineCandidates: new Set(),
+    machines: [],
+    profiles: [],
     version: "",
     sortKey: null,
     sortDir: null,
+    sortedEntries: null,
+    views: {},
   };
 
   const BUILTIN_MACHINE_CLASSES = [
@@ -56,6 +86,21 @@
       : "";
   }
 
+  function renderScanProfile() {
+    const node = $("browse-profile");
+    if (!node) return;
+    if (state.scanProfile) {
+      const suffix = state.scanProfileSource === "pinned"
+        ? " (" + t("browse.profilePinned") + ")"
+        : state.scanProfileSource === "detected" ? " (" + t("browse.profileDetected") + ")" : "";
+      node.textContent = t("browse.profile") + ": GTNH " + state.scanProfile + suffix;
+    } else if (state.scanAmbiguous) {
+      node.textContent = state.scanAmbiguous + " " + t("browse.ambiguous");
+    } else {
+      node.textContent = "";
+    }
+  }
+
   function updateWorldsMessage() {
     if (state.worldsDir === null || state.worldsDir === undefined) return;
     const suffix = state.worldsDir ? " · " + state.worldsDir : "";
@@ -78,6 +123,7 @@
     try {
       payload = await response.json();
     } catch (error) {
+      if (response.ok) throw new Error(t("app.invalidJson"));
       payload = null;
     }
     if (!response.ok) {
@@ -111,8 +157,8 @@
   }
 
   function asLines(value) {
-    return String(value || "")
-      .split(",")
+    // Preserve quoted values such as machine!="a,b" for the CLI parser.
+    return (String(value || "").match(/(?:[^,\n"']|"[^"]*"|'[^']*'|["'])+/g) || [])
       .map((item) => item.trim())
       .filter(Boolean);
   }
@@ -120,17 +166,52 @@
   function rememberMachineClasses(entries) {
     for (const entry of entries || []) {
       const name = entry && entry.machine;
-      if (name && name !== "GTMachine") state.machineCandidates.push(name);
+      if (name && name !== "GTMachine") state.machineCandidates.add(name);
     }
+  }
+
+  async function loadCatalog() {
+    try {
+      const data = await api("/api/machines");
+      state.machines = data.machines || [];
+      state.profiles = data.profiles || [];
+      state.profileOverride = data.profile_override || "";
+    } catch (error) {
+      state.machines = [];
+      state.profiles = [];
+    }
+    refreshMachineCandidates();
+    fillProfileSelect();
+    renderProfileOverride();
+  }
+
+  function renderProfileOverride() {
+    $("cfg-profile-hint").textContent = state.profileOverride
+      ? t("settings.override") + " " + state.profileOverride : t("settings.profileHint");
+  }
+
+  function fillProfileSelect() {
+    const select = $("cfg-profile");
+    if (!select) return;
+    const current = select.value;
+    const options = ['<option value="">' + esc(t("settings.profileAuto")) + "</option>"];
+    for (const profile of state.profiles) {
+      options.push(
+        '<option value="' + esc(profile.pack) + '">' + esc("GTNH " + profile.pack) + "</option>"
+      );
+    }
+    select.innerHTML = options.join("");
+    const wanted = state.config.profile || current || "";
+    select.value = wanted;
   }
 
   function refreshMachineCandidates() {
     const classes = new Set(BUILTIN_MACHINE_CLASSES);
-    for (const name of state.machineCandidates) classes.add(name);
-    for (const entry of state.entries) if (entry.machine) classes.add(entry.machine);
-    if (state.live && state.live.entries) {
-      for (const entry of state.live.entries) if (entry.machine) classes.add(entry.machine);
+    for (const machine of state.machines) {
+      if (machine.label) classes.add(machine.label);
+      if (machine.name && machine.name !== machine.label) classes.add(machine.name);
     }
+    for (const name of state.machineCandidates) classes.add(name);
     for (const id of ["live-machine", "browse-mte"]) {
       const element = $(id);
       if (!element) continue;
@@ -159,6 +240,264 @@
     return maximum ? current + "/" + maximum : String(current);
   }
 
+  function displayValue(value) {
+    if (value === undefined) return "—";
+    return typeof value === "object" ? JSON.stringify(value) : String(value);
+  }
+
+  function dimId(label) {
+    const text = String(label ?? "").trim();
+    if (/^(overworld|world)$/i.test(text)) return 0;
+    const match = /^(?:PERSONAL_DIM_|DIM_?)?(-?\d+)$/i.exec(text);
+    return match ? Number(match[1]) : null;
+  }
+
+  function position(entry) {
+    return (entry?.pos || []).join(",");
+  }
+
+  function entryLabel(entry) {
+    return [entry.dim, "(" + position(entry) + ")", entry.machine].join(" ");
+  }
+
+  function scopeText(scope) {
+    const status = scope?.status || "unknown";
+    const parts = [t("scope." + status)];
+    for (const reason of (Array.isArray(scope?.reasons) ? scope.reasons : [])) {
+      const key = "reason." + reason;
+      let message = t(key) === key ? String(reason) : t(key);
+      const detail = reason === "ambiguous_profile" ? scope.ambiguous_ids :
+        reason === "incomplete_sample" ? scope.failed_dims : scope[reason];
+      if (Array.isArray(detail) && detail.length) message += " (" + detail.join(", ") + ")";
+      if (typeof detail === "number" && detail) message += " (" + detail + ")";
+      parts.push(message);
+    }
+    if (scope?.kind === "live") parts.push(t("scope.loaded"));
+    return parts.join(" · ");
+  }
+
+  function renderScope(id, scope) {
+    const box = $(id);
+    box.textContent = scope ? scopeText(scope) : "";
+    box.className = scope && scope.status !== "complete" ? "warn" : "muted";
+  }
+
+  // PowerShell single-quoted strings keep paths and filter operators literal.
+  // A negative X in --pos needs the --pos=... form for argparse.
+  function option(name, value) {
+    if (value == null || value === "") return "";
+    const text = String(value);
+    const literal = /^[a-zA-Z0-9._-]+$/.test(text) ? text :
+      "'" + text.replace(/['\u2018-\u201b]/g, (quote) => quote + quote) + "'";
+    return "--" + name + (text.startsWith("-") ? "=" : " ") + literal;
+  }
+
+  function command(...parts) {
+    return ["gtnh-inspect", ...parts.flat()].filter(Boolean).join(" ");
+  }
+
+  function scanCommand() {
+    const p = state.scanParams;
+    return command("scan", option("world", p.world),
+      p.dims.map((dim) => option("dim", dim)), option("machine", p.mte),
+      p.all && "--all", p.fast && "--fast", option("jobs", p.jobs),
+      p.where.map((rule) => option("where", rule)),
+      option("profile", state.scanProfile || "auto"), "--json", "--stats");
+  }
+
+  function showCommand(entry, world, profile) {
+    return command("show", option("world", world), option("dim", entry.dim),
+      option("pos", position(entry)), option("profile", profile || "auto"), "--strict", "--json");
+  }
+
+  function diffCommand() {
+    const p = state.diffParams;
+    return command("diff", option("a", p.a), option("b", p.b), option("machine", p.machine),
+      option("ignore", p.ignore.join(",")), p.allow_partial && "--allow-partial", "--json");
+  }
+
+  function watchForm(params) {
+    return JSON.stringify([params, state.profileOverride || state.config.profile || "auto"]);
+  }
+
+  function recordedWatch() {
+    // An unchanged stopped watch is still useful as evidence. Once the user
+    // edits the form, copying must target the next watch, not the old PID.
+    return state.live?.watch && (livePending(state.live) || state.watchForm === watchForm(liveParams()))
+      ? state.live.watch : null;
+  }
+
+  function watchCommand() {
+    const recorded = recordedWatch();
+    const p = recorded || liveParams();
+    const profile = recorded
+      ? recorded.profile || state.live?.scope?.profile || "auto"
+      : state.profileOverride || state.config.profile || "auto";
+    return command("probe", "watch", option("pid", p.pid),
+      option("world", p.world), option("machine", p.machine),
+      p.dims.map((dim) => option("dim", dimId(dim) ?? dim)), option("max", p.max),
+      option("interval", p.interval), p.all && "--all", p.changes && "--changes",
+      p.changes && option("min-delta", p.min_delta),
+      p.where.map((rule) => option("where", rule)),
+      p.until.map((rule) => option("until", rule)),
+      option("profile", profile),
+      "--jsonl");
+  }
+
+  async function copyText(value) {
+    if (!value) return toast(t("app.noData"), true);
+    try {
+      await navigator.clipboard.writeText(value);
+      toast(t("copy.done"));
+    } catch (error) {
+      // Some native WebViews do not grant Clipboard API access.
+      const box = $("copy-text");
+      box.value = value;
+      const dialog = $("copy-dialog");
+      if (dialog.showModal) dialog.showModal();
+      else dialog.setAttribute("open", "");
+      box.select();
+    }
+  }
+
+  // All three lists page the actual result in memory. Filtering must never
+  // mutate the result used by the export, snapshot or CLI actions.
+  function setupTable(name, render) {
+    const root = $(name + "-controls");
+    root.appendChild($("result-controls").content.cloneNode(true));
+    const view = { root, pageIndex: 0, pages: 1, render };
+    state.views[name] = view;
+    for (const node of root.querySelectorAll("[data-part]")) {
+      node.id = name + "-" + (node.dataset.part === "status" ? "filter-status" : node.dataset.part);
+      view[node.dataset.part] = node;
+    }
+    const move = (page) => {
+      view.pageIndex = page;
+      $(name + "-table").parentElement.scrollTop = 0;
+      render();
+    };
+    view.first.onclick = () => move(0);
+    view.prev.onclick = () => move(view.pageIndex - 1);
+    view.next.onclick = () => move(view.pageIndex + 1);
+    view.last.onclick = () => move(view.pages - 1);
+    view.search.oninput = view.dim.onchange = view.status.onchange = view.size.onchange = () => move(0);
+    view.clear.onclick = () => {
+      resetTable(name);
+      render();
+      view.search.focus();
+    };
+  }
+
+  function resetTable(name) {
+    const view = state.views[name];
+    view.search.value = view.dim.value = view.status.value = "";
+    view.pageIndex = 0;
+    $(name + "-table").parentElement.scrollTop = 0;
+  }
+
+  function setOptions(select, label, choices) {
+    const markup = '<option value="">' + esc(label) + "</option>" +
+      choices.map(([value, text]) => '<option value="' + esc(value) + '">' + esc(text) + "</option>").join("");
+    if (select._options === markup) return;
+    const previous = select.value;
+    select.innerHTML = markup;
+    if (choices.some(([key]) => key === previous)) select.value = previous;
+    select._options = markup;
+  }
+
+  function matchesStatus(row, status) {
+    if (row.status) return row.status === status;
+    if (status === "recipe") return [true, 1, "1", "true"].includes(field(row, "recipeRunning"));
+    if (status === "shutdown") return Boolean(field(row, "shutdown"));
+    const active = field(row, "active");
+    if ([true, 1, "1", "true"].includes(active)) return status === "active";
+    if ([false, 0, "0", "false"].includes(active)) return status === "inactive";
+    return status === "unknown";
+  }
+
+  function fieldPaths(fields, prefix = "", paths = []) {
+    if (fields && typeof fields === "object" && !Array.isArray(fields)) {
+      for (const key of Object.keys(fields)) {
+        const path = prefix + key;
+        paths.push(path);
+        fieldPaths(fields[key], path + ".", paths);
+      }
+    }
+    return paths;
+  }
+
+  const searchIndex = new WeakMap();
+  function searchRecord(entry) {
+    if (!searchIndex.has(entry)) {
+      const text = [entry.dim, position(entry), entry.machine, entry.machine_before, field(entry, "mID"),
+        field(entry, "machineDisplay"), field(entry, "machineDisplayZh"), field(entry, "machineCategory"),
+        field(entry, "shutdown"), field(entry, "checkRecipe"),
+        entry.status ? changeText(entry) : fieldPaths(entry.fields).join(" ")]
+        .map((item) => item == null ? "" : displayValue(item)).join(" ").toLowerCase();
+      searchIndex.set(entry, text);
+    }
+    return searchIndex.get(entry);
+  }
+
+  function tablePage(name, all, changes = false) {
+    const view = state.views[name];
+    if (view.source !== all || view.lang !== state.lang || view.changes !== changes) {
+      const dims = new Set(all.map((row) => row.dim).filter(Boolean));
+      // Keep an explicitly filtered dimension through an empty live sample.
+      if (view.dim.value) dims.add(view.dim.value);
+      setOptions(view.dim, t("table.dim"), [...dims].sort().map((dim) => [dim, dim]));
+      const statuses = changes ? ["added", "removed", "changed"] :
+        ["active", "inactive", "recipe", "shutdown", "unknown"];
+      setOptions(view.status, t("table.status"), statuses.map((status) =>
+        [status, t((changes ? "snap." : "table.") + status)]));
+      view.lang = state.lang;
+      view.source = all;
+      view.changes = changes;
+    }
+    const search = view.search.value.trim().toLowerCase();
+    const coords = /^\(?\s*(-?\d+)[,\s，]+(-?\d+)[,\s，]+(-?\d+)\s*\)?$/.exec(search);
+    const pos = coords && coords.slice(1).map(Number).join(",");
+    const dim = view.dim.value;
+    const status = view.status.value;
+    const filtered = Boolean(search || dim || status);
+    const matches = !filtered ? all : all.filter((row) =>
+      (!dim || row.dim === dim) && (!status || matchesStatus(row, status)) &&
+      (!search || (pos ? position(row) === pos : searchRecord(row).includes(search))));
+    const size = Number(view.size.value);
+    view.pages = Math.max(1, Math.ceil(matches.length / size));
+    view.pageIndex = Math.max(0, Math.min(view.pageIndex, view.pages - 1));
+    const start = view.pageIndex * size;
+    const rows = matches.slice(start, start + size);
+    view.root.classList.toggle("hidden", !all.length && !filtered);
+    view.range.textContent = (matches.length ? (start + 1) + "–" + (start + rows.length) : "0") +
+      " / " + matches.length + (filtered ? " · " + t("table.total") + " " + all.length : "");
+    view.page.textContent = (view.pageIndex + 1) + " / " + view.pages;
+    view.first.disabled = view.prev.disabled = view.pageIndex === 0;
+    view.last.disabled = view.next.disabled = view.pageIndex === view.pages - 1;
+    view.clear.disabled = !filtered;
+    view.hint.classList.toggle("hidden", !filtered || name === "snap");
+    return rows;
+  }
+
+  function renderRows(table, rows, markup, choose) {
+    const body = table.querySelector("tbody");
+    const focused = body.contains(document.activeElement) ? document.activeElement.rowIndex - 1 : -1;
+    body.innerHTML = markup;
+    const select = (event) => {
+      const row = event.target.closest("tr");
+      if (!row) return;
+      if (event.type === "keydown") {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+      }
+      body.querySelector(".selected")?.classList.remove("selected");
+      row.classList.add("selected");
+      choose(rows[row.sectionRowIndex]);
+    };
+    body.onclick = body.onkeydown = select;
+    if (focused >= 0 && body.rows[focused]) body.rows[focused].focus({ preventScroll: true });
+  }
+
   // ---------------------------------------------------------------- i18n / theme
   function applyLang() {
     window.GTNH_LANG = state.lang;
@@ -171,20 +510,30 @@
     document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
       node.placeholder = t(node.dataset.i18nPlaceholder);
     });
+    document.querySelectorAll("[data-i18n-label]").forEach((node) => {
+      node.title = t(node.dataset.i18nLabel);
+      node.setAttribute("aria-label", node.title);
+    });
     $("lang-toggle").textContent = state.lang === "zh" ? "EN" : "中";
     applyTheme();
     if (state.worlds.length) renderWorlds();
-    if (state.entries.length) renderEntries();
+    if (state.scanParams) renderEntries();
     if (state.diff) renderDiff();
+    renderSnapshotInfo();
+    renderCurrentWorld();
+    renderProfileOverride();
+    renderCleanup();
+    if (state.report) renderReport();
     if (state.live) renderLive();
     updateWorldsMessage();
     if (state.scanStatusKey) {
       setScanStatus(state.scanStatusKey, state.scanStatusExtra, state.scanStatusUnit);
     }
+    renderScanProfile();
+    renderScope("browse-scope", state.scanScope);
     if (!state.snapshots.length) $("snap-status").textContent = t("snap.none");
-    if (document.getElementById("panel-settings").classList.contains("active")) {
-      loadSettings();
-    }
+    if ($("cfg-profile").options.length) $("cfg-profile").options[0].textContent = t("settings.profileAuto");
+    if (state.configPath) renderAbout();
   }
 
   function applyTheme() {
@@ -210,25 +559,31 @@
 
   // ---------------------------------------------------------------- worlds
   async function loadWorlds(directory) {
+    const request = ++state.worldsRequest;
     const dirInput = $("worlds-dir");
     const dir = directory !== undefined ? directory : dirInput.value.trim();
     $("worlds-message").textContent = t("app.loading");
     try {
-      const data = await api("/api/worlds?dir=" + encodeURIComponent(dir));
+      const preferredPath = directory !== undefined ? state.config.world : null;
+      const data = await api("/api/worlds?dir=" + encodeURIComponent(dir) +
+        (preferredPath ? "&preferred=" + encodeURIComponent(preferredPath) : ""));
+      if (request !== state.worldsRequest) return;
       state.worlds = data.worlds || [];
       state.worldsDir = data.dir || dir;
       dirInput.value = state.worldsDir;
-      if (state.world && !state.worlds.some((world) => world.path === state.world.path)) {
-        state.world = null;
-      }
-      renderWorlds();
-      fillWorldSelects();
-      updateWorldsMessage();
-      if (!state.world && state.worlds.length) {
-        const preferred = state.worlds.find((world) => world.path === state.config.world);
-        selectWorld(preferred || state.worlds[0]);
+      const current = state.world && state.worlds.find((world) => world.path === state.world.path);
+      const preferred = state.worlds.find((world) => world.path === (data.preferred || state.config.world));
+      // An explicit default may point outside the listed saves. Never silently
+      // substitute a different save when applying preferences.
+      const fromSettings = directory !== undefined;
+      if (fromSettings && state.config.world && !preferred) {
+        selectWorld(null);
+        $("worlds-message").textContent = t("worlds.outside") + " " + state.config.world;
+      } else {
+        selectWorld((fromSettings ? preferred : current || preferred) || state.worlds[0] || null);
       }
     } catch (error) {
+      if (request !== state.worldsRequest) return;
       state.worldsDir = null;
       $("worlds-message").textContent = error.message + " — " + t("worlds.hint");
       toast(error.message, true);
@@ -244,11 +599,13 @@
     list.innerHTML = state.worlds
       .map((world, index) => {
         const selected = state.world && state.world.path === world.path ? " selected" : "";
-        const kind = world.kind === "zip-backup" ? " · " + t("worlds.backup") : "";
+        const kind = world.kind === "zip-backup" || world.backup ? t("worlds.backup") : t("worlds.directory");
+        const dimensions = world.dims.length + " " +
+          t(world.dims.length === 1 ? "worlds.dimension" : "worlds.dimensions");
         return (
           '<div class="card world-card' + selected + '" role="button" tabindex="0" data-index="' + index + '">' +
           '<div class="name">' + esc(world.name) + "</div>" +
-          '<div class="meta">' + esc(world.kind) + kind + " · " + world.dims.length + " dims</div>" +
+          '<div class="meta">' + esc(kind) + " · " + esc(dimensions) + "</div>" +
           '<div class="meta">' + esc(world.path) + "</div>" +
           "</div>"
         );
@@ -267,28 +624,20 @@
   }
 
   function selectWorld(world) {
-    const changed = state.world && world && state.world.path !== world.path;
-    const firstSelection = !state.world && world;
+    const changed = (state.world && state.world.path) !== (world && world.path);
     state.world = world;
-    if (world && (changed || firstSelection)) {
-      saveConfigQuiet("world", world.path);
-    }
     if (changed) {
-      state.entries = [];
-      state.jobId = null;
-      state.selectedEntry = null;
-      state.scanWorld = null;
-      renderEntries();
-      $("detail-pos").textContent = "";
-      $("detail-body").innerHTML = '<span class="muted">' + esc(t("browse.selectHint")) + "</span>";
-      $("detail-raw-box").classList.add("hidden");
+      ++state.currentRequest;
+      $("snap-current-result").textContent = "";
+      renderCurrentWorld();
+      const previous = resetScan();
+      if (previous) cancelObsoleteJob(previous);
     }
     renderWorlds();
     fillWorldSelects();
-    if (world) {
-      $("browse-dims-hint").textContent = world.dims.join(", ");
-      updateWorldsMessage();
-    }
+    updateWatchHint();
+    $("browse-dims-hint").textContent = world ? world.dims.join(", ") : "";
+    updateWorldsMessage();
   }
 
   function fillWorldSelects() {
@@ -304,56 +653,88 @@
   }
 
   // ---------------------------------------------------------------- browse
+  async function cancelObsoleteJob(jobId) {
+    try {
+      await api("/api/jobs/" + jobId + "/cancel", { method: "POST", body: "{}" });
+    } catch (ignored) {
+      /* the previous job may already be finished */
+    }
+  }
+
+  function resetScan() {
+    const previous = state.scanStatusKey === "browse.scanning" ? state.jobId : null;
+    // Invalidate even the POST that may still be waiting for a job ID.
+    ++state.scanRequest;
+    clearTimeout(state.jobTimer);
+    state.jobTimer = null;
+    state.jobId = null;
+    state.entries = [];
+    state.sortedEntries = null;
+    state.scanScope = null;
+    state.scanParams = null;
+    renderScope("browse-scope", null);
+    resetTable("browse");
+    for (const id of ["browse-copy", "export-csv", "export-snapshot"]) $(id).disabled = true;
+    showEntryDetail(null);
+    state.scanWorld = null;
+    state.scanProfile = "";
+    state.scanProfileSource = "";
+    state.scanAmbiguous = 0;
+    setScanStatus("");
+    renderScanProfile();
+    $("browse-progress").style.width = "0%";
+    renderEntries();
+    $("browse-count").textContent = "";
+    return previous;
+  }
+
   async function startScan() {
     if (!state.world) {
       toast(t("app.noWorld"), true);
       return;
     }
-    if (state.jobId) {
-      try {
-        await api("/api/jobs/" + state.jobId + "/cancel", { method: "POST", body: "{}" });
-      } catch (ignored) {
-        /* the previous job may already be finished */
-      }
-      clearTimeout(state.jobTimer);
-      state.jobId = null;
-    }
-    state.scanWorld = $("browse-world").value || state.world.path;
+    if (!$("browse-jobs").reportValidity()) return;
+    const previous = resetScan();
+    const request = state.scanRequest;
+    state.scanWorld = state.world.path;
     setScanStatus("browse.scanning");
-    $("browse-progress").style.width = "0%";
-    $("browse-table").querySelector("tbody").innerHTML = "";
-    $("browse-count").textContent = "";
+    state.scanParams = {
+      world: state.scanWorld,
+      dims: asLines($("browse-dims").value),
+      mte: $("browse-mte").value.trim() || null,
+      where: asLines($("browse-where").value),
+      jobs: Number($("browse-jobs").value || 1),
+      all: $("browse-all").checked,
+      fast: $("browse-fast").checked,
+    };
+    const body = JSON.stringify(state.scanParams);
+    if (previous) await cancelObsoleteJob(previous);
+    if (request !== state.scanRequest) return;
     try {
-      const job = await api("/api/jobs/scan", {
-        method: "POST",
-        body: JSON.stringify({
-          world: $("browse-world").value || state.world.path,
-          dims: asLines($("browse-dims").value),
-          mte: $("browse-mte").value || null,
-          where: $("browse-where").value.trim() || null,
-          jobs: Number($("browse-jobs").value || 1),
-          all: $("browse-all").checked,
-          fast: $("browse-fast").checked,
-        }),
-      });
+      const job = await api("/api/jobs/scan", { method: "POST", body });
+      if (request !== state.scanRequest) {
+        if (job.id !== state.jobId) cancelObsoleteJob(job.id);
+        return;
+      }
       state.jobId = job.id;
-      pollScanJob();
+      pollScanJob(request, job.id);
     } catch (error) {
+      if (request !== state.scanRequest) return;
       setScanStatus("browse.scanFailed", ": " + error.message);
       toast(error.message, true);
     }
   }
 
-  async function pollScanJob() {
-    clearTimeout(state.jobTimer);
-    if (!state.jobId) return;
+  async function pollScanJob(request, jobId) {
+    if (request !== state.scanRequest || jobId !== state.jobId) return;
     try {
-      const job = await api("/api/jobs/" + state.jobId);
+      const job = await api("/api/jobs/" + jobId);
+      if (request !== state.scanRequest || jobId !== state.jobId) return;
       const percent = Math.round((job.progress || 0) * 100);
       $("browse-progress").style.width = percent + "%";
       if (job.status === "running") {
         setScanStatus("browse.scanning", percent + "%");
-        state.jobTimer = setTimeout(pollScanJob, 400);
+        state.jobTimer = setTimeout(() => pollScanJob(request, jobId), 400);
         return;
       }
       if (job.status === "error") {
@@ -369,23 +750,35 @@
         return;
       }
       state.entries = (job.result && job.result.entries) || [];
+      state.sortedEntries = null;
+      state.scanProfile = (job.result && job.result.profile) || "";
+      state.scanProfileSource = (job.result && job.result.profile_source) || "";
+      state.scanAmbiguous = (job.result && job.result.ambiguous) || 0;
+      state.scanScope = job.result?.scope || { status: "unknown" };
+      renderScope("browse-scope", state.scanScope);
+      for (const id of ["browse-copy", "export-csv", "export-snapshot"]) $(id).disabled = false;
       rememberMachineClasses(state.entries);
       refreshMachineCandidates();
       renderEntries();
       setScanStatus("browse.done", "· " + state.entries.length, "browse.entries");
+      renderScanProfile();
     } catch (error) {
+      if (request !== state.scanRequest || jobId !== state.jobId) return;
+      setScanStatus("browse.scanFailed", "· " + error.message);
       toast(error.message, true);
     }
   }
 
   function sortValue(entry, key) {
     const value = field(entry, key);
+    if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
     return typeof value === "number" && Number.isFinite(value) ? value : null;
   }
 
   function displayedEntries() {
+    if (!state.sortKey || !state.sortDir) return state.entries;
+    if (state.sortedEntries) return state.sortedEntries;
     const rows = state.entries.slice();
-    if (!state.sortKey || !state.sortDir) return rows;
     const factor = state.sortDir === "asc" ? 1 : -1;
     rows.sort((left, right) => {
       const a = sortValue(left, state.sortKey);
@@ -393,13 +786,17 @@
       if (a === null && b === null) return 0;
       if (a === null) return 1;
       if (b === null) return -1;
-      if (a === b) return 0;
+      if (a === b || (a <= b && a >= b)) return 0;
       return a < b ? -factor : factor;
     });
-    return rows;
+    state.sortedEntries = rows;
+    return state.sortedEntries;
   }
 
   function toggleSort(key) {
+    state.sortedEntries = null;
+    state.views.browse.pageIndex = 0;
+    $("browse-table").parentElement.scrollTop = 0;
     if (state.sortKey !== key) {
       state.sortKey = key;
       state.sortDir = "asc";
@@ -410,6 +807,12 @@
       state.sortDir = null;
     }
     renderEntries();
+    $("browse-table").querySelector('th[data-sort="' + key + '"]').focus({ preventScroll: true });
+  }
+
+  function column(name) {
+    const label = t("column." + name);
+    return "<th>" + esc(label === "column." + name ? name : label) + "</th>";
   }
 
   function renderEntries() {
@@ -418,7 +821,7 @@
     const columns = ["dim", "pos", "machine", "progress", "totalRun", "shutdown", "checkRecipe"];
     table.querySelector("thead").innerHTML =
       "<tr>" + columns.map((name) => {
-        if (!sortable.has(name)) return "<th>" + esc(name) + "</th>";
+        if (!sortable.has(name)) return column(name);
         const active = state.sortKey === name;
         const direction = active ? state.sortDir : null;
         const arrow = direction === "asc" ? "↓" : direction === "desc" ? "↑" : "↕";
@@ -426,8 +829,9 @@
         return '<th data-sort="' + name + '" class="sortable" role="button" tabindex="0" aria-sort="' +
           aria + '">' + esc(name) + '<span class="sort-indicator">' + arrow + "</span></th>";
       }).join("") + "</tr>";
-    const rows = displayedEntries().slice(0, 500);
-    table.querySelector("tbody").innerHTML = rows
+    const rows = tablePage("browse", displayedEntries());
+    if (state.selectedEntry && !rows.includes(state.selectedEntry)) showEntryDetail(null);
+    const markup = rows
       .map((entry, index) => {
         const cells = [
           entry.dim,
@@ -438,19 +842,16 @@
           field(entry, "shutdown"),
           field(entry, "checkRecipe"),
         ];
+        const selected = entry === state.selectedEntry ? ' class="selected"' : "";
         return (
-          '<tr data-index="' + index + '" tabindex="0">' +
-          cells.map((cell) => "<td>" + esc(cell) + "</td>").join("") +
+          '<tr data-index="' + index + '" tabindex="0"' + selected + ">" +
+          cells.map((cell) => "<td>" + esc(displayValue(cell ?? "")) + "</td>").join("") +
           "</tr>"
         );
       })
       .join("");
-    $("browse-count").textContent =
-      state.entries.length +
-      " " + t("browse.entries") +
-      (state.entries.length > rows.length
-        ? " · " + t("browse.showing") + " " + rows.length
-        : "");
+    renderRows(table, rows, markup, showEntryDetail);
+    $("browse-count").textContent = state.entries.length + " " + t("browse.entries");
     table.querySelectorAll("th[data-sort]").forEach((header) => {
       const activate = () => toggleSort(header.dataset.sort);
       header.addEventListener("click", activate);
@@ -461,54 +862,74 @@
         }
       });
     });
-    table.querySelectorAll("tbody tr").forEach((row) => {
-      const choose = () => {
-        table.querySelectorAll("tbody tr").forEach((item) => item.classList.remove("selected"));
-        row.classList.add("selected");
-        showEntryDetail(rows[Number(row.dataset.index)]);
-      };
-      row.addEventListener("click", choose);
-      row.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          choose();
-        }
-      });
-    });
   }
 
-  async function showEntryDetail(entry) {
+  function showEntryDetail(entry) {
+    // Even returning to the same entry must invalidate its old raw request.
+    ++state.detailRequest;
     state.selectedEntry = entry;
-    $("detail-pos").textContent =
-      entry.dim + " (" + (entry.pos || []).join(",") + ") " + (entry.machine || "");
+    $("detail-actions").classList.toggle("hidden", !entry);
+    $("detail-live").disabled = dimId(entry?.dim) === null;
+    $("detail-raw-box").classList.add("hidden");
+    $("detail-raw-box").textContent = "";
+    if (!entry) {
+      $("detail-pos").textContent = "";
+      $("detail-body").innerHTML = '<span class="muted" data-i18n="browse.selectHint">' +
+        esc(t("browse.selectHint")) + "</span>";
+      return;
+    }
     const fields = entry.fields || {};
-    const keys = Object.keys(fields).sort();
+    const display = fields.machineDisplay || "";
+    const category = fields.machineCategory || "";
+    $("detail-pos").textContent =
+      entryLabel(entry) +
+      (display && display !== entry.machine ? " · " + display : "") +
+      (category ? " · " + category : "");
+    const preferred = ["progress", "max", "totalRun", "lastWorkingTick", "idleSinceStop",
+      "mEUT", "mEfficiency", "shutdown", "checkRecipe", "active", "works"];
+    const rank = (key) => {
+      const index = preferred.indexOf(key);
+      return index === -1 ? preferred.length : index;
+    };
+    const keys = Object.keys(fields).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
     const rows = keys
       .filter((key) => fields[key] !== undefined)
       .map(
         (key) =>
           '<div class="k">' + esc(key) + '</div><div class="v">' +
-          esc(JSON.stringify(fields[key])) + "</div>"
+          esc(typeof fields[key] === "string" && /^-?\d{16,}$/.test(fields[key]) ? fields[key] : JSON.stringify(fields[key])) + "</div>"
       )
       .join("");
-    $("detail-body").innerHTML = '<div class="kv">' + rows + "</div>";
-    $("detail-raw-box").classList.add("hidden");
+    const omitted = Object.keys(entry.preview_hashes || {});
+    const notes = [
+      entry.invalid_fields?.length ? t("reason.invalid_fields") + " · " + entry.invalid_fields.join(", ") : "",
+      omitted.length ? t("browse.preview") + " · " + omitted.join(", ") : "",
+    ].filter(Boolean).map((message) => '<div class="warn">' + esc(message) + "</div>").join("");
+    $("detail-body").innerHTML = notes + '<div class="kv">' + rows + "</div>";
   }
 
   async function showRawNbt() {
     const entry = state.selectedEntry;
     if (!entry) return;
+    const request = ++state.detailRequest;
     try {
       const worldPath = state.scanWorld || (state.world ? state.world.path : "");
       const detail = await api(
         "/api/entry?world=" + encodeURIComponent(worldPath) +
         "&dim=" + encodeURIComponent(entry.dim) +
-        "&pos=" + encodeURIComponent((entry.pos || []).join(","))
+        "&pos=" + encodeURIComponent((entry.pos || []).join(",")) +
+        "&profile=" + encodeURIComponent(state.scanProfile || "unresolved")
       );
+      if (request !== state.detailRequest) return;
       const box = $("detail-raw-box");
       box.textContent = JSON.stringify(detail.raw, null, 2);
       box.classList.toggle("hidden");
     } catch (error) {
+      if (request !== state.detailRequest) return;
+      // Never leave an old successful value visible after a failed re-read.
+      const box = $("detail-raw-box");
+      box.textContent = "";
+      box.classList.add("hidden");
       toast(error.message, true);
     }
   }
@@ -540,42 +961,93 @@
   }
 
   // ---------------------------------------------------------------- snapshots
+  function selectedSnapshot(side) {
+    const path = $("snap-" + side).value;
+    return state.snapshots.find((snapshot) => snapshot.path === path);
+  }
+
+  function diffParams() {
+    return {
+      a: $("snap-a").value, b: $("snap-b").value, require_distinct: true,
+      a_revision: selectedSnapshot("a")?.revision,
+      b_revision: selectedSnapshot("b")?.revision,
+      ignore: asLines($("snap-ignore").value),
+      machine: $("snap-machine").value.trim() || null,
+      allow_partial: $("snap-partial").checked,
+    };
+  }
+
+  function renderSnapshotInfo() {
+    for (const side of ["a", "b"]) {
+      const snapshot = selectedSnapshot(side);
+      const info = $("snap-info-" + side);
+      const select = $("snap-" + side);
+      $("snap-download-" + side).disabled = !snapshot;
+      select.title = snapshot?.path || "";
+      info.textContent = snapshot ? [
+        snapshot.managed === false ? t("snap.external") : t("snap.kept"),
+        snapshot.world || snapshot.source, snapshot.captured, scopeText(snapshot.scope || snapshot.meta?.scope),
+      ].filter(Boolean).join(" · ") : "";
+      $("snap-label-" + side).textContent = snapshot ?
+        t("snap." + side) + " · " + snapshot.path.split(/[\\/]/).pop() : t("snap." + side);
+    }
+    const a = $("snap-a").value;
+    const b = $("snap-b").value;
+    $("snap-diff").disabled = !a || !b || a === b;
+    if (state.snapshots.length && $("snap-diff").disabled) $("snap-status").textContent = t("snap.distinct");
+  }
+
+  function clearDiff() {
+    ++state.diffRequest;
+    state.diff = null;
+    state.diffParams = null;
+    $("snap-copy").disabled = $("snap-copy-summary").disabled = true;
+    closeHistory();
+    resetTable("snap");
+    state.views.snap.source = null;
+    $("snap-results").classList.add("hidden");
+    $("snap-status").textContent = state.snapshots.length ? "" : t("snap.none");
+    for (const id of ["snap-meta-body", "snap-summary", "snap-scope"]) $(id).textContent = "";
+    $("snap-meta").open = false;
+    $("snap-table").querySelector("tbody").replaceChildren();
+    renderSnapshotInfo();
+  }
+
   async function refreshSnapshots() {
+    const request = ++state.snapshotsRequest;
     try {
       const data = await api("/api/snapshots");
+      if (request !== state.snapshotsRequest) return;
+      // Read the current selection *after* the fetch so a pending refresh
+      // cannot revert a choice the user made while the list was loading.
+      const before = diffParams();
+      const previousCount = state.snapshots.length;
       state.snapshots = data.snapshots || [];
-      const options = state.snapshots
-        .map(
-          (snapshot) =>
-            '<option value="' + esc(snapshot.path) + '">' +
-            esc(snapshot.path.split(/[\\/]/).pop()) +
-            " · " + snapshot.entries + " " + t("browse.entries") + "</option>"
-        )
-        .join("");
-      for (const id of ["snap-a", "snap-b"]) {
-        const select = $(id);
-        const previous = select.value;
+      const options = state.snapshots.map((snapshot) =>
+        '<option value="' + esc(snapshot.path) + '">' +
+        esc(snapshot.path.split(/[\\/]/).pop()) + " · " + esc(snapshot.entries) + "</option>"
+      ).join("");
+      for (const side of ["a", "b"]) {
+        const select = $("snap-" + side);
         select.innerHTML = options;
-        if (previous) select.value = previous;
+        if (select.options.length) {
+          // The second import can be the older file. Initialize *both*
+          // sides from capture order when the first pair becomes available.
+          const expand = previousCount < 2 && state.snapshots.length > 1;
+          if (!expand && state.snapshots.some((snapshot) => snapshot.path === before[side])) {
+            select.value = before[side];
+          } else if (!expand && previousCount >= 2 && state.snapshots.length >= 2) {
+            // Replacing a missing side with an arbitrary file changes the test.
+            select.selectedIndex = -1;
+          } else {
+            select.selectedIndex = side === "a" ? 0 : select.options.length - 1;
+          }
+        }
       }
-      const paths = state.snapshots.map((snapshot) => snapshot.path);
-      const valid = new Set(paths);
-      let a = $("snap-a").value;
-      let b = $("snap-b").value;
-      if (!valid.has(a) || !valid.has(b) || a === b) {
-        const ordered = [...state.snapshots].sort((left, right) =>
-          String(left.captured || "").localeCompare(String(right.captured || ""))
-        );
-        $("snap-a").value = ordered.length ? ordered[0].path : "";
-        $("snap-b").value = ordered.length ? ordered[ordered.length - 1].path : "";
-      }
-      if (!state.snapshots.length) {
-        $("snap-status").textContent = t("snap.none");
-      } else if ($("snap-status").textContent === t("snap.none")) {
-        $("snap-status").textContent = "";
-      }
+      if (!state.snapshots.length || JSON.stringify(before) !== JSON.stringify(diffParams())) clearDiff();
+      else renderSnapshotInfo();
     } catch (error) {
-      toast(error.message, true);
+      if (request === state.snapshotsRequest) toast(error.message, true);
     }
   }
 
@@ -587,6 +1059,7 @@
       return;
     }
     const url = "/api/download?path=" + encodeURIComponent(path) +
+      "&revision=" + encodeURIComponent(selectedSnapshot(which)?.revision || "") +
       "&token=" + encodeURIComponent(TOKEN);
     const link = document.createElement("a");
     link.href = url;
@@ -599,164 +1072,372 @@
   async function importSnapshot() {
     const path = $("snap-import-path").value.trim();
     if (!path) return;
+    const request = ++state.importRequest;
     try {
-      await api("/api/snapshots/import", {
-        method: "POST",
-        body: JSON.stringify({ path }),
+      const data = await api("/api/snapshots/import", {
+        method: "POST", body: JSON.stringify({ path }),
       });
-      $("snap-import-path").value = "";
+      if (request !== state.importRequest) return;
+      if ($("snap-import-path").value.trim() === path) $("snap-import-path").value = "";
+      if (data.report) {
+        state.report = data;
+        renderReport();
+        return;
+      }
       await refreshSnapshots();
       toast(t("snap.imported"));
     } catch (error) {
-      toast(error.message, true);
+      if (request === state.importRequest) toast(error.message, true);
     }
   }
 
-  async function runDiff() {
-    const a = $("snap-a").value;
-    const b = $("snap-b").value;
-    if (!a || !b) {
-      toast(t("snap.none"), true);
-      return;
+  function renderReport() {
+    const { path, report } = state.report;
+    $("snap-report").classList.remove("hidden");
+    $("report-summary").textContent = [report.command, report.status, report.reason,
+      report.exit_code == null ? null : "exit " + report.exit_code, report.captured]
+      .filter(Boolean).join(" · ");
+    $("report-path").textContent = path;
+    renderScope("report-scope", report.scope || null);
+    // Report contents, including any paths, are untrusted text. Never open
+    // a referenced file or change a comparison automatically.
+    const files = $("report-files");
+    files.replaceChildren();
+    for (const key of ["snapshot", "a", "b", "history"]) {
+      const target = report.evidence?.[key] ?? report[key];
+      if (!target || typeof target !== "string") continue;
+      const row = document.createElement("div");
+      row.className = "row";
+      const button = document.createElement("button");
+      button.textContent = t("report.copyPath");
+      button.onclick = () => copyText(target);
+      row.append(key + " · " + target, button);
+      files.appendChild(row);
     }
+    $("report-body").textContent = JSON.stringify(report, null, 2);
+  }
+
+  async function runDiff() {
+    clearDiff();
+    const params = diffParams();
+    if (!params.a || !params.b || params.a === params.b) return toast(t("snap.distinct"), true);
+    const request = state.diffRequest;
+    const body = JSON.stringify(params);
+    const current = () => request === state.diffRequest && body === JSON.stringify(diffParams());
     $("snap-status").textContent = t("app.loading");
     try {
-      const result = await api("/api/diff", {
-        method: "POST",
-        body: JSON.stringify({
-          a,
-          b,
-          ignore: asLines($("snap-ignore").value),
-          machine: $("snap-machine").value.trim() || null,
-        }),
-      });
+      const result = await api("/api/diff", { method: "POST", body });
+      if (!current()) return;
       state.diff = result;
+      state.diffParams = params;
+      $("snap-copy").disabled = $("snap-copy-summary").disabled = false;
       renderDiff();
     } catch (error) {
+      if (!current()) return;
       $("snap-status").textContent = error.message;
       toast(error.message, true);
     }
   }
 
+  function numericDelta(before, after) {
+    // Large NBT integers arrive as text. Do not lose their low digits while
+    // expanding nested field changes into human-readable paths.
+    const integer = (value) => Number.isSafeInteger(value) ||
+      (typeof value === "string" && /^-?\d{16,}$/.test(value));
+    if (integer(before) && integer(after)) return BigInt(after) - BigInt(before);
+    if (typeof before === "number" && typeof after === "number") return after - before;
+    return null;
+  }
+
+  function fieldLines(lines, path, before, after, delta, depth = 0) {
+    if (before === after) return;
+    const object = (value) => value !== null && typeof value === "object";
+    const sameShape = object(before) && object(after) && Array.isArray(before) === Array.isArray(after);
+    if (depth < 32 && (sameShape || (before == null && object(after)) || (after == null && object(before)))) {
+      const keys = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+      const value = (obj, key) =>
+        obj && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+      if (keys.size) {
+        for (const key of keys) {
+          const label = Array.isArray(before ?? after) ? "[" + key + "]" : "." + key;
+          fieldLines(lines, path + label, value(before, key), value(after, key), null, depth + 1);
+        }
+        return;
+      }
+      if (sameShape) return;
+    }
+    const difference = delta ?? numericDelta(before, after);
+    const suffix = difference == null ? "" : " (" + (difference > 0 ? "+" : "") + difference + ")";
+    lines.push(path + " " + displayValue(before) + " → " + displayValue(after) + suffix);
+  }
+
+  function changeText(change) {
+    const lines = [];
+    if (change.machine_before != null && change.machine_before !== change.machine_after) {
+      lines.push("machine " + change.machine_before + " → " + change.machine_after);
+    }
+    const raw = change.fields?.raw;
+    const idField = change.fields?.mID || change.fields?.["raw.mID"];
+    if (change.identity_changed && change.machine_id_before !== change.machine_id_after &&
+        !idField && raw?.before?.mID === raw?.after?.mID) {
+      lines.push("mID " + displayValue(change.machine_id_before) + " → " + displayValue(change.machine_id_after));
+    }
+    for (const [name, values] of Object.entries(change.fields || {})) {
+      if (!values) continue;
+      if (values.preview_path) {
+        lines.push(values.preview_path + " · " + t("snap.omitted"));
+      } else {
+        fieldLines(lines, name, values.before, values.after, values.delta);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function changeRows(table, rows, selected, choose) {
+    table.querySelector("thead").innerHTML =
+      "<tr>" + ["status", "dim", "pos", "machine", "fields"].map(column).join("") + "</tr>";
+    const markup = rows.map((change) =>
+      '<tr tabindex="0"' + (selected(change) ? ' class="selected"' : "") + ">" +
+      '<td><span class="badge ' + esc(change.status) + '">' +
+      esc(t("snap." + change.status)) + (change.uncertain ? " ?" : "") + "</span></td>" +
+      "<td>" + esc(change.dim) + "</td><td>(" + esc(position(change)) + ")</td>" +
+      "<td>" + esc(change.machine) + '</td><td class="change-fields">' +
+      esc(changeText(change)) + "</td></tr>"
+    ).join("");
+    renderRows(table, rows, markup, choose);
+  }
+
+  function comparisonText(comparison, changes) {
+    const info = comparison || { status: "unknown" };
+    const parts = [scopeText(info)];
+    if (info.preview_warning && !info.reasons?.includes("preview_unverified")) {
+      const count = info.preview_unverified ? " (" + info.preview_unverified + ")" : "";
+      parts.push(t("reason.preview_unverified") + count);
+    }
+    if (info.compared != null) parts.push(t("scope.compared") + " " + info.compared);
+    const missing = info.unobserved || {};
+    if (info.unobserved_fields) parts.push(t("scope.missingValues") + " " + info.unobserved_fields);
+    if (missing.a_only || missing.b_only) {
+      parts.push(t("scope.oneSide") + " A " + (missing.a_only || 0) + " / B " + (missing.b_only || 0));
+    }
+    if (info.status !== "comparable") {
+      parts.push(changes.some((row) => row.uncertain) ? t("scope.caution") : t("scope.intersection"));
+    }
+    return parts.join(" · ");
+  }
+
   function renderDiff() {
     const result = state.diff;
+    if (!result) return;
     const changes = result.changes || [];
-    const added = changes.filter((change) => change.status === "added").length;
-    const removed = changes.filter((change) => change.status === "removed").length;
-    const changed = changes.filter((change) => change.status === "changed").length;
-    $("snap-summary").textContent =
-      changes.length + " " + t("snap.summary") + " · " +
-      added + " " + t("snap.added") + " · " +
-      removed + " " + t("snap.removed") + " · " +
-      changed + " " + t("snap.changed");
+    const counts = { added: 0, removed: 0, changed: 0 };
+    for (const change of changes) counts[change.status]++;
+    $("snap-results").classList.remove("hidden");
+    $("snap-summary").textContent = changes.length + " " + t("snap.summary") + " · " +
+      Object.entries(counts).map(([status, count]) => count + " " + t("snap." + status)).join(" · ");
+    $("snap-scope").className = result.comparison?.status === "comparable" && !result.comparison.preview_warning ? "muted" : "warn";
+    $("snap-scope").textContent = comparisonText(result.comparison, changes);
     const metaDiff = result.meta_diff || {};
-    const metaKeys = Object.keys(metaDiff);
-    const meta = $("snap-meta");
-    if (metaKeys.length) {
-      meta.classList.remove("hidden");
-      meta.textContent = t("snap.metaWarn") + ": " + metaKeys
-        .map((key) => key + " " + JSON.stringify(metaDiff[key].a) + " → " +
-             JSON.stringify(metaDiff[key].b))
-        .join("; ");
-    } else {
-      meta.classList.add("hidden");
-    }
-    const table = $("snap-table");
-    table.querySelector("thead").innerHTML =
-      "<tr><th>status</th><th>dim</th><th>pos</th><th>machine</th><th>fields</th></tr>";
-    table.querySelector("tbody").innerHTML = changes
-      .slice(0, 500)
-      .map((change) => {
-        let fields = change.fields
-          ? Object.entries(change.fields)
-              .map(([name, values]) => name + ": " + values.before + " → " + values.after)
-              .join("; ")
-          : "";
-        if (change.machine_before && change.machine_before !== change.machine_after) {
-          fields = "machine: " + change.machine_before + " → " + change.machine_after +
-            (fields ? "; " + fields : "");
-        }
-        return (
-          "<tr><td><span class=\"badge " + esc(change.status) + "\">" + esc(change.status) + "</span></td>" +
-          "<td>" + esc(change.dim) + "</td>" +
-          "<td>(" + esc((change.pos || []).join(",")) + ")</td>" +
-          "<td>" + esc(change.machine) + "</td>" +
-          "<td>" + esc(fields) + "</td></tr>"
-        );
-      })
-      .join("");
+    $("snap-meta").classList.toggle("hidden", !Object.keys(metaDiff).length);
+    $("snap-meta-body").textContent = JSON.stringify(metaDiff, null, 2);
+    const rows = tablePage("snap", changes, true);
+    if (state.diffEntry && !rows.includes(state.diffEntry)) closeHistory();
+    changeRows($("snap-table"), rows, (entry) => entry === state.diffEntry, showHistory);
+    let status = "";
     if (!changes.length) {
-      $("snap-status").textContent = asLines($("snap-ignore").value).length
-        ? t("snap.noDiffIgnore")
-        : t("snap.noDiff");
-    } else {
-      $("snap-status").textContent = "";
+      status = result.comparison?.status !== "comparable" ? t("snap.noComparableDiff") :
+        result.comparison.preview_warning ? t("snap.noPreviewDiff") :
+        t(state.diffParams.ignore.length ? "snap.noDiffIgnore" : "snap.noDiff");
+    }
+    $("snap-status").textContent = status;
+  }
+
+  function closeHistory() {
+    ++state.historyRequest;
+    ++state.currentRequest;
+    state.diffEntry = null;
+    $("snap-detail").classList.add("hidden");
+    $("snap-table").querySelector(".selected")?.classList.remove("selected");
+    for (const id of ["snap-detail-pos", "snap-before", "snap-after", "snap-current-result"]) {
+      $(id).textContent = "";
+    }
+  }
+
+  function renderCurrentWorld() {
+    $("snap-current-world").textContent = state.world?.path || t("app.noWorld");
+    $("snap-current").disabled = $("snap-copy-show").disabled = !state.world;
+  }
+
+  function showHistory(entry) {
+    const request = ++state.historyRequest;
+    ++state.currentRequest;
+    state.diffEntry = entry;
+    $("snap-detail").classList.remove("hidden");
+    $("snap-current-result").textContent = "";
+    $("snap-detail-pos").textContent = entryLabel(entry);
+    $("snap-live").disabled = dimId(entry.dim) === null;
+    renderCurrentWorld();
+    for (const side of ["a", "b"]) {
+      const box = side === "a" ? $("snap-before") : $("snap-after");
+      box.textContent = t("app.loading");
+      const params = new URLSearchParams({
+        path: state.diffParams[side], dim: entry.dim, pos: position(entry),
+        revision: state.diff.revisions?.[side] || state.diffParams[side + "_revision"] || "",
+      });
+      api("/api/snapshots/entry?" + params).then((data) => {
+        if (request !== state.historyRequest) return;
+        box.textContent = data.entry ? JSON.stringify(data.entry, null, 2) : t("snap.absent");
+      }).catch((error) => {
+        if (request === state.historyRequest) box.textContent = t("app.error") + " · " + error.message;
+      });
+    }
+    $("snap-detail").scrollIntoView?.({ block: "nearest" });
+  }
+
+  async function readCurrent() {
+    const entry = state.diffEntry;
+    if (!entry || !state.world) return;
+    const request = ++state.currentRequest;
+    const params = new URLSearchParams({
+      world: state.world.path, dim: entry.dim, pos: position(entry),
+    });
+    const box = $("snap-current-result");
+    box.textContent = t("app.loading");
+    try {
+      const result = await api("/api/entry?" + params);
+      if (request === state.currentRequest) box.textContent = JSON.stringify(result.raw, null, 2);
+    } catch (error) {
+      if (request === state.currentRequest) box.textContent = t("app.error") + " · " + error.message;
     }
   }
 
   // ---------------------------------------------------------------- live
   async function findGames() {
+    const request = ++state.findRequest;
+    const original = $("live-pid").value;
     try {
-      const data = await api("/api/probe/find");
+      const data = await api("/api/probe/find?refresh=1");
+      if (request !== state.findRequest) return;
       const games = data.games || [];
+      const host = $("live-games");
+      host.replaceChildren();
       if (!games.length) {
-        $("live-games").textContent = t("live.noGame");
+        host.textContent = t("live.noGame");
         return;
       }
-      $("live-games").textContent = games
-        .map((game) => "pid " + game.pid + " · " + (game.instance || "GTNH"))
-        .join(" | ");
-      $("live-pid").value = String(games[0].pid);
+      const label = (game) => "PID " + game.pid + " · " + (game.instance || "GTNH");
+      if (games.length > 1) {
+        const prompt = document.createElement("span");
+        prompt.dataset.i18n = "live.chooseGame";
+        prompt.textContent = t("live.chooseGame");
+        host.appendChild(prompt);
+        for (const game of games) {
+          const choice = document.createElement("button");
+          choice.type = "button";
+          choice.className = "ghost";
+          choice.textContent = label(game);
+          choice.title = game.game_dir || "";
+          choice.onclick = () => setLivePid(game.pid);
+          host.appendChild(choice);
+        }
+        return;
+      }
+      host.textContent = label(games[0]);
+      if (original === $("live-pid").value && !state.liveBusy && !livePending(state.live)) {
+        setLivePid(games[0].pid);
+      }
     } catch (error) {
-      toast(error.message, true);
+      if (request === state.findRequest) toast(error.message, true);
     }
+  }
+
+  function setLivePid(pid) {
+    if ($("live-pid").value === String(pid)) return;
+    $("live-pid").value = String(pid);
+    ++state.findRequest;
+    resetInspection();
+    updateWatchHint();
+  }
+
+  function liveParams() {
+    const minDelta = $("live-min-delta").value || "0";
+    const numericDelta = Number(minDelta);
+    return {
+      pid: $("live-pid").value.trim() || "auto",
+      world: $("live-world").value || null,
+      machine: $("live-machine").value.trim() || null,
+      dims: asLines($("live-dims").value),
+      max: Number($("live-max").value || 200),
+      interval: Number($("live-interval").value || 1000),
+      all: $("live-all").checked,
+      changes: $("live-changes").checked,
+      min_delta: Number.isSafeInteger(numericDelta) ? numericDelta : minDelta,
+      where: asLines($("live-where").value),
+      until: asLines($("live-until").value),
+    };
+  }
+
+  function setLiveBusy(busy) {
+    const started = busy && !state.liveBusy;
+    state.liveBusy = busy;
+    if (started) {
+      clearTimeout(state.liveTimer);
+      ++state.liveRequest;
+    }
+    for (const id of ["live-connect", "live-stop", "inspect-chunk", "inspect-te"]) {
+      $(id).disabled = busy || state.live?.status === "stopping";
+    }
+    $("live-changes").disabled = busy || livePending(state.live);
+    $("live-save").disabled = busy || !state.live?.entries?.length || state.live?.status === "stopping";
   }
 
   async function connectLive() {
-    const pidValue = $("live-pid").value.trim();
-    if (pidValue && pidValue !== "auto" && !/^\d+$/.test(pidValue)) {
-      toast(t("live.pid") + ": " + pidValue, true);
-      return;
+    const params = liveParams();
+    const form = watchForm(params);
+    if (params.pid !== "auto" && !/^\d+$/.test(params.pid)) {
+      return toast(t("live.pid") + " · " + params.pid, true);
     }
     refreshMachineCandidates();
+    ++state.findRequest;
+    setLiveBusy(true);
     try {
-      const data = await api("/api/probe/connect", {
-        method: "POST",
-        body: JSON.stringify({
-          pid: pidValue || "auto",
-          world: $("live-world").value || (state.world ? state.world.path : null),
-          machine: $("live-machine").value.trim() || null,
-          dims: asLines($("live-dims").value),
-          max: Number($("live-max").value || 200),
-          interval: Number($("live-interval").value || 1000),
-          all: $("live-all").checked,
-          changes: $("live-changes").checked,
-          min_delta: Number($("live-min-delta").value || 0),
-          until: asLines($("live-until").value),
-        }),
+      state.live = await api("/api/probe/connect", {
+        method: "POST", body: JSON.stringify(params),
       });
-      state.live = data;
-      pollLive();
+      state.watchForm = form;
+      resetTable("live");
+      resetInspection();
+      renderLive();
     } catch (error) {
       toast(error.message, true);
-      await pollLive();
+    } finally {
+      setLiveBusy(false);
+      await pollLive({ retryOnError: true });
     }
   }
 
-  async function pollLive() {
+  const livePending = (data) =>
+    data && ["running", "connecting", "no-server", "stopping"].includes(data.status);
+
+  async function pollLive({ retryOnError = false } = {}) {
     clearTimeout(state.liveTimer);
+    const request = ++state.liveRequest;
     const previous = state.live;
     try {
       const data = await api("/api/probe/state");
+      if (request !== state.liveRequest) return;
       state.live = data;
       renderLive();
-      if (["running", "connecting", "no-server"].includes(data.status)) {
+      if (livePending(data)) {
         state.liveTimer = setTimeout(pollLive, 1000);
-      } else if (previous && ["running", "connecting", "no-server"].includes(previous.status)) {
+      } else if (data.status === "disconnected" && livePending(previous)) {
         // Do not let a transient "disconnected" during inspect/attach freeze the UI.
         state.liveTimer = setTimeout(pollLive, 1500);
       }
     } catch (error) {
+      if (request !== state.liveRequest) return;
+      // A one-shot inspection can leave a pending stop even without a prior watch.
+      if (retryOnError || livePending(previous)) state.liveTimer = setTimeout(pollLive, 1500);
       toast(error.message, true);
     }
   }
@@ -766,17 +1447,31 @@
     const key = "live.status." + data.status;
     const translated = t(key);
     const label = translated === key ? data.status : translated;
+    updateWatchHint();
     $("live-status").textContent =
       label + (data.tick !== undefined && data.tick !== null ? " · tick " + data.tick : "") +
       (data.pid ? " · pid " + data.pid : "") +
       (data.error ? " · " + data.error : "");
-    const active = ["running", "connecting", "no-server"].includes(data.status);
-    $("live-changes").disabled = active;
+    setLiveBusy(state.liveBusy);
+    renderScope("live-scope", data.scope);
+    if (livePending(data) && data.watch?.profile &&
+        data.watch.profile !== (state.profileOverride || state.config.profile || "auto")) {
+      $("live-status").textContent += " · " + data.watch.profile + " · " + t("live.reconnect");
+    }
+    if (data.status !== "running" && data.entries?.length) {
+      $("live-scope").className = "warn";
+      $("live-scope").textContent = t("live.last") + " · " + $("live-scope").textContent;
+    }
     const alert = $("live-alert");
     if (data.alert) {
       alert.classList.remove("hidden");
       alert.textContent = t("live.alert") + " · tick " + data.alert.tick +
         " · " + data.alert.count + " " + t("browse.entries");
+      const hit = data.alert.machines?.[0];
+      if (hit) {
+        const evidence = Object.entries(hit.values || {}).map(([key, value]) => key + "=" + displayValue(value));
+        alert.textContent += " · " + [entryLabel(hit), ...evidence].join(" · ");
+      }
     } else {
       alert.classList.add("hidden");
     }
@@ -787,147 +1482,194 @@
     const useChanges = data.changes_enabled !== undefined
       ? data.changes_enabled
       : $("live-changes").checked;
-    const columns = useChanges
-      ? ["status", "dim", "pos", "machine"]
-      : ["dim", "pos", "machine", "progress", "totalRun", "shutdown"];
-    table.querySelector("thead").innerHTML =
-      "<tr>" + columns.map((name) => "<th>" + esc(name) + "</th>").join("") + "</tr>";
-    const rows = useChanges ? changes.slice(0, 500) : entries.slice(0, 500);
-    table.querySelector("tbody").innerHTML = rows
-      .map((item) => {
-        const cells = useChanges
-          ? [item.status, item.dim, "(" + (item.pos || []).join(",") + ")", item.machine]
-          : [item.dim, "(" + (item.pos || []).join(",") + ")", item.machine,
-             progressText(item), field(item, "totalRun"), field(item, "shutdown")];
-        return "<tr>" + cells.map((cell) => "<td>" + esc(cell) + "</td>").join("") + "</tr>";
-      })
-      .join("");
-    $("live-count").textContent =
-      useChanges
-        ? rows.length + " " + t("live.changesCount")
-        : entries.length + " " + t("browse.entries") +
-          (data.samples ? " · " + data.samples + " " + t("live.samples") : "");
+    const source = useChanges ? changes : entries;
+    const rows = tablePage("live", source, useChanges);
+    const selected = (entry) => String(dimId(entry.dim)) === $("inspect-dim").value &&
+      position(entry) === $("inspect-pos").value;
+    if (useChanges) {
+      changeRows(table, rows, selected, jumpLive);
+    } else {
+      table.querySelector("thead").innerHTML =
+        "<tr>" + ["dim", "pos", "machine", "progress", "totalRun", "shutdown"].map(column).join("") + "</tr>";
+      const markup = rows.map((item) => {
+        const cells = [item.dim, "(" + position(item) + ")", item.machine,
+          progressText(item), field(item, "totalRun"), field(item, "shutdown")];
+        return '<tr tabindex="0"' + (selected(item) ? ' class="selected"' : "") + ">" +
+          cells.map((cell) => "<td>" + esc(displayValue(cell ?? "")) + "</td>").join("") + "</tr>";
+      }).join("");
+      renderRows(table, rows, markup, jumpLive);
+    }
+    $("live-count").textContent = source.length + " " +
+      t(useChanges ? "live.changesCount" : "browse.entries") +
+      (data.samples ? " · " + data.samples + " " + t("live.samples") : "");
+  }
+
+  function updateWatchHint() {
+    const rules = recordedWatch()?.until || asLines($("live-until").value);
+    $("live-until-hint").classList.toggle("hidden", rules.length === 0);
   }
 
   async function stopLive() {
+    setLiveBusy(true);
+    state.live = { ...state.live, status: "stopping" };
+    renderLive();
     try {
       state.live = await api("/api/probe/stop", { method: "POST", body: "{}" });
-      clearTimeout(state.liveTimer);
+      setLiveBusy(false);
       renderLive();
+      if (livePending(state.live)) state.liveTimer = setTimeout(pollLive, 500);
     } catch (error) {
+      setLiveBusy(false);
       toast(error.message, true);
+      await pollLive();
     }
   }
 
   async function saveLive() {
     try {
-      await api("/api/probe/save", { method: "POST", body: "{}" });
+      const result = await api("/api/probe/save", {
+        method: "POST", body: JSON.stringify({ frame_id: state.live?.frame_id }),
+      });
       await refreshSnapshots();
-      toast(t("live.saved"));
+      toast(t("live.saved") + (result.path ? " · " + result.path : ""));
     } catch (error) {
       toast(error.message, true);
     }
   }
 
-  async function inspectChunk() {
-    if (!$("inspect-dim").value || !$("inspect-x").value || !$("inspect-z").value) {
-      toast(t("app.noData"), true);
-      return;
-    }
-    try {
-      const result = await api("/api/probe/chunk", {
-        method: "POST",
-        body: JSON.stringify({
-          pid: $("live-pid").value.trim() || "auto",
-          dim: Number($("inspect-dim").value),
-          x: Number($("inspect-x").value),
-          z: Number($("inspect-z").value),
-        }),
-      });
-      $("inspect-result").textContent = JSON.stringify(result, null, 2);
-      if (result.watch_resumed) {
-        toast(t("live.watchResumed"));
-      } else if (result.watch_stopped) {
-        toast(t("live.watchStopped"), true);
-      }
-      await pollLive();
-    } catch (error) {
-      $("inspect-result").textContent = t("app.error") + ": " + error.message;
-      toast(error.message, true);
-    }
+  function resetInspection() {
+    ++state.inspectRequest;
+    $("inspect-result").textContent = "";
   }
 
-  async function inspectTe() {
-    if (!$("inspect-dim").value || !$("inspect-pos").value.trim()) {
-      toast(t("app.noData"), true);
-      return;
-    }
+  function jumpLive(entry) {
+    const dim = dimId(entry.dim);
+    if (dim == null || entry.pos?.length !== 3) return toast(t("app.noData"), true);
+    resetInspection();
+    $("inspect-dim").value = dim;
+    $("inspect-x").value = entry.pos[0];
+    $("inspect-z").value = entry.pos[2];
+    $("inspect-pos").value = position(entry);
+    showTab("live");
+    $("inspect-pos").focus();
+  }
+
+  async function inspect(kind) {
+    const chunk = kind === "chunk";
+    const dim = $("inspect-dim").value;
+    const pos = $("inspect-pos").value.trim();
+    const x = $("inspect-x").value;
+    const z = $("inspect-z").value;
+    if (!dim || (chunk ? !x || !z : !pos)) return toast(t("app.noData"), true);
+    const request = ++state.inspectRequest;
+    const body = JSON.stringify({
+      pid: $("live-pid").value.trim() || "auto", dim: Number(dim),
+      ...(chunk ? { x: Number(x), z: Number(z) } : { pos }),
+    });
+    setLiveBusy(true);
+    $("inspect-result").textContent = t("app.loading");
     try {
-      const result = await api("/api/probe/te", {
-        method: "POST",
-        body: JSON.stringify({
-          pid: $("live-pid").value.trim() || "auto",
-          dim: Number($("inspect-dim").value),
-          pos: $("inspect-pos").value.trim(),
-        }),
-      });
-      $("inspect-result").textContent = JSON.stringify(result, null, 2);
-      if (result.watch_resumed) {
-        toast(t("live.watchResumed"));
-      } else if (result.watch_stopped) {
-        toast(t("live.watchStopped"), true);
-      }
-      await pollLive();
+      const result = await api("/api/probe/" + kind, { method: "POST", body });
+      if (request === state.inspectRequest) $("inspect-result").textContent = JSON.stringify(result, null, 2);
+      if (result.watch_resumed) toast(t("live.watchResumed"));
+      else if (result.watch_stopped) toast(t("live.watchStopped"), true);
     } catch (error) {
-      $("inspect-result").textContent = t("app.error") + ": " + error.message;
-      toast(error.message, true);
+      if (request === state.inspectRequest) {
+        $("inspect-result").textContent = t("app.error") + " · " + error.message;
+        toast(error.message, true);
+      }
+    } finally {
+      setLiveBusy(false);
+      await pollLive({ retryOnError: true });
     }
   }
 
   // ---------------------------------------------------------------- settings
+  function renderCleanup() {
+    const data = state.cleanup;
+    $("cfg-clean-preview").classList.toggle("hidden", !data);
+    if (!data) return;
+    const counts = data.counts;
+    $("cfg-clean-stats").textContent = [
+      data.workspace,
+      t("cfg.remove") + " " + data.candidates + " · " +
+        t("cfg.probe") + " " + counts.probe + " / " + t("cfg.inspect") + " " + counts.inspect +
+        " / " + t("cfg.logs") + " " + counts.logs,
+      t("cfg.keep") + " · JSON " + counts.snapshots + " / CSV " + counts.exports +
+        " / " + t("cfg.active") + " " + counts.active,
+    ].join("\n");
+    $("cfg-clean").disabled = !data.candidates;
+  }
+
+  async function previewWorkspace() {
+    $("cfg-preview").disabled = true;
+    $("settings-status").textContent = "";
+    try {
+      state.cleanup = await api("/api/workspace");
+      renderCleanup();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      $("cfg-preview").disabled = false;
+    }
+  }
+
   async function cleanWorkspace() {
-    if (!window.confirm(t("cfg.cleanConfirm"))) return;
+    if (!state.cleanup?.candidates || !state.cleanup.revision) return;
+    const revision = state.cleanup.revision;
+    state.cleanup = null;
+    renderCleanup();
     try {
       const result = await api("/api/workspace/clean", {
-        method: "POST",
-        body: JSON.stringify({ keep: 0 }),
+        method: "POST", body: JSON.stringify({ keep: 0, revision }),
       });
-      $("settings-status").textContent = t("cfg.cleaned") + ": " + result.removed;
-      await refreshSnapshots();
+      $("settings-status").textContent = t("cfg.cleaned") + " " + result.removed + " / " + result.candidates;
     } catch (error) {
       toast(error.message, true);
     }
   }
 
-  function saveConfigQuiet(key, value) {
-    const body = {};
-    body[key] = value;
-    api("/api/config", { method: "POST", body: JSON.stringify(body) })
-      .then((data) => {
-        state.config = data.config || state.config;
-      })
-      .catch(() => {
-        /* normal UI must not fail because a best-effort preference write failed */
-      });
+  function lockSettings(locked) {
+    for (const field of document.querySelectorAll("#panel-settings input, #cfg-profile, #cfg-save")) {
+      field.disabled = locked;
+    }
+  }
+
+  function fillSettings(config) {
+    state.settingsBaseline = {};
+    for (const key of ["world", "saves", "snapshot_dir", "csv_dir", "pid", "java", "profile"]) {
+      const field = $("cfg-" + key.replace("_", "-"));
+      field.value = config[key] ?? "";
+      state.settingsBaseline[key] = field.value.trim();
+    }
   }
 
   async function loadSettings() {
+    if (state.settingsSaving) return;
+    const request = ++state.settingsRequest;
+    lockSettings(true);
+    state.settingsBaseline = null;
+    $("settings-status").textContent = "";
     try {
       const data = await api("/api/config");
+      if (request !== state.settingsRequest) return;
       state.config = data.config || {};
-      $("cfg-world").value = state.config.world || "";
-      $("cfg-saves").value = state.config.saves || "";
-      $("cfg-snapshot-dir").value = state.config.snapshot_dir || "";
-      $("cfg-csv-dir").value = state.config.csv_dir || "";
-      $("cfg-pid").value = state.config.pid !== undefined ? state.config.pid : "";
-      $("cfg-java").value = state.config.java || "";
-      $("about").innerHTML =
-        "<strong>" + esc(t("settings.about")) + "</strong><br>" +
-        "gtnh-save-inspector <span class='muted'>v" + esc(state.version) + "</span><br>" +
-        "<span class='muted'>" + esc(data.path) + "</span>";
+      fillSettings(state.config);
+      state.configPath = data.path;
+      renderAbout();
+      lockSettings(false);
     } catch (error) {
+      if (request !== state.settingsRequest) return;
+      $("settings-status").textContent = error.message;
       toast(error.message, true);
     }
+  }
+
+  function renderAbout() {
+    $("about").innerHTML =
+      "<strong>" + esc(t("settings.about")) + "</strong><br>" +
+      "gtnh-save-inspector <span class='muted'>v" + esc(state.version) + "</span><br>" +
+      "<span class='muted'>" + esc(state.configPath) + "</span>";
   }
 
   async function savePreference(key, value) {
@@ -942,25 +1684,48 @@
   }
 
   async function saveSettings() {
-    const pidText = $("cfg-pid").value.trim();
-    if (pidText && !/^\d+$/.test(pidText)) {
+    if (!state.settingsBaseline || state.settingsSaving) return;
+    const pidText = $("cfg-pid").value.trim().toLowerCase();
+    if (pidText && pidText !== "auto" &&
+        (!/^\d+$/.test(pidText) || Number(pidText) < 1 || Number(pidText) > 2147483647)) {
       toast(t("settings.pid") + ": " + pidText, true);
       return;
     }
+    state.settingsSaving = true;
+    lockSettings(true);
     try {
       const body = {
         world: $("cfg-world").value.trim(),
         saves: $("cfg-saves").value.trim(),
         snapshot_dir: $("cfg-snapshot-dir").value.trim(),
         csv_dir: $("cfg-csv-dir").value.trim(),
-        pid: pidText ? Number(pidText) : null,
+        pid: pidText === "auto" ? "auto" : pidText ? Number(pidText) : null,
         java: $("cfg-java").value.trim(),
+        profile: $("cfg-profile") ? $("cfg-profile").value : "",
       };
+      for (const key of Object.keys(body)) {
+        if (String(body[key] ?? "") === state.settingsBaseline[key]) delete body[key];
+      }
       const data = await api("/api/config", { method: "POST", body: JSON.stringify(body) });
       state.config = data.config || {};
+      fillSettings(state.config);
+      if ("world" in body || "saves" in body) {
+        state.worlds = [];
+        selectWorld(null);
+        const dir = state.config.saves || "";
+        $("worlds-dir").value = dir;
+        await loadWorlds(dir);
+      }
+      if ("snapshot_dir" in body) await refreshSnapshots();
+      if (!livePending(state.live)) setLivePid(state.config.pid || "auto");
+      await loadCatalog();
+      if (livePending(state.live)) renderLive();
       toast(t("settings.saved"));
     } catch (error) {
       toast(error.message, true);
+    } finally {
+      state.settingsSaving = false;
+      lockSettings(false);
     }
   }
 
@@ -983,30 +1748,47 @@
       state.lang = state.config.language || "zh";
       state.theme = state.config.theme || "light";
     } catch (error) {
+      $("settings-status").textContent = error.message;
+      toast(error.message, true);
       state.lang = "zh";
       state.theme = "light";
     }
     applyLang();
     applyTheme();
+    await loadCatalog();
+    fillProfileSelect();
     const saves = state.config.saves || "";
+    $("live-pid").value = state.config.pid || "auto";
     $("worlds-dir").value = saves;
-    await loadWorlds(saves);
-    await refreshSnapshots();
-    await pollLive();
-    $("browse-world").addEventListener("change", () => {
-      const found = state.worlds.find((world) => world.path === $("browse-world").value);
-      if (found) selectWorld(found);
-    });
-    $("live-world").addEventListener("change", () => {
-      const found = state.worlds.find((world) => world.path === $("live-world").value);
-      if (found) selectWorld(found);
-    });
+    await Promise.all([loadWorlds(saves), refreshSnapshots(), pollLive()]);
   }
 
   // ---------------------------------------------------------------- events
-  document.querySelectorAll(".tab").forEach((tab) => {
+  setupTable("browse", renderEntries);
+  setupTable("snap", renderDiff);
+  setupTable("live", renderLive);
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+  tabs.forEach((tab, index) => {
+    tab.id = "tab-" + tab.dataset.tab;
+    tab.setAttribute("aria-controls", "panel-" + tab.dataset.tab);
+    $("panel-" + tab.dataset.tab).setAttribute("aria-labelledby", tab.id);
     tab.addEventListener("click", () => showTab(tab.dataset.tab));
+    tab.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const offset = event.key === "ArrowLeft" ? -1 : 1;
+      const next = event.key === "Home" ? 0 : event.key === "End" ?
+        tabs.length - 1 : (index + offset + tabs.length) % tabs.length;
+      tabs[next].focus();
+      tabs[next].click();
+    });
   });
+  for (const id of ["browse-world", "live-world"]) {
+    $(id).addEventListener("change", () => {
+      const found = state.worlds.find((world) => world.path === $(id).value);
+      selectWorld(found || null);
+    });
+  }
   $("worlds-load").addEventListener("click", () => loadWorlds());
   $("lang-toggle").addEventListener("click", () => {
     state.lang = state.lang === "zh" ? "en" : "zh";
@@ -1020,15 +1802,29 @@
   });
   $("browse-scan").addEventListener("click", startScan);
   $("browse-cancel").addEventListener("click", async () => {
-    if (!state.jobId) return;
+    if (state.scanStatusKey !== "browse.scanning") return;
+    if (!state.jobId) {
+      resetScan();
+      toast(t("live.cancelled"));
+      return;
+    }
+    const request = state.scanRequest;
+    const jobId = state.jobId;
     try {
-      await api("/api/jobs/" + state.jobId + "/cancel", { method: "POST", body: "{}" });
-      toast(t("live.cancelling"));
+      await api("/api/jobs/" + jobId + "/cancel", { method: "POST", body: "{}" });
+      if (request === state.scanRequest && state.scanStatusKey === "browse.scanning") {
+        toast(t("live.cancelling"));
+      }
     } catch (error) {
-      toast(error.message, true);
+      if (request === state.scanRequest) toast(error.message, true);
     }
   });
   $("detail-raw").addEventListener("click", showRawNbt);
+  $("browse-copy").onclick = () => copyText(scanCommand());
+  $("detail-copy-pos").onclick = () => copyText(position(state.selectedEntry));
+  $("detail-copy-show").onclick = () =>
+    copyText(showCommand(state.selectedEntry, state.scanWorld, state.scanProfile));
+  $("detail-live").onclick = () => jumpLive(state.selectedEntry);
   $("export-csv").addEventListener("click", () => exportCurrent("csv"));
   $("export-snapshot").addEventListener("click", () => exportCurrent("snapshot"));
   $("snap-refresh").addEventListener("click", refreshSnapshots);
@@ -1036,15 +1832,55 @@
   $("snap-download-a").addEventListener("click", () => downloadSnapshot("a"));
   $("snap-download-b").addEventListener("click", () => downloadSnapshot("b"));
   $("snap-diff").addEventListener("click", runDiff);
+  for (const id of ["snap-a", "snap-b", "snap-ignore", "snap-machine", "snap-partial"]) {
+    $(id).addEventListener("input", clearDiff);
+    $(id).addEventListener("change", clearDiff);
+  }
+  $("report-close").onclick = () => {
+    state.report = null;
+    $("snap-report").classList.add("hidden");
+  };
+  $("report-copy").onclick = () => copyText([
+    $("report-summary").textContent, state.report.path, $("report-scope").textContent,
+    JSON.stringify(state.report.report.observations || {}),
+  ].filter(Boolean).join("\n"));
+  $("snap-copy").onclick = () => copyText(diffCommand());
+  $("snap-copy-summary").onclick = () => copyText([
+    "A · " + state.diffParams.a, "B · " + state.diffParams.b,
+    $("snap-summary").textContent, $("snap-scope").textContent,
+    state.diffEntry ? [entryLabel(state.diffEntry), changeText(state.diffEntry)].join("\n") : "",
+  ].filter(Boolean).join("\n"));
+  $("snap-copy-pos").onclick = () => copyText(position(state.diffEntry));
+  $("snap-copy-show").onclick = () => copyText(showCommand(state.diffEntry,
+    state.world.path, state.profileOverride || state.config.profile));
+  $("snap-live").onclick = () => jumpLive(state.diffEntry);
+  $("snap-current").onclick = readCurrent;
+  $("snap-detail-close").onclick = closeHistory;
   $("live-find").addEventListener("click", findGames);
   $("live-connect").addEventListener("click", connectLive);
   $("live-machine").addEventListener("focus", refreshMachineCandidates);
+  $("live-pid").addEventListener("input", () => { ++state.findRequest; });
+  for (const id of ["live-pid", "live-machine", "live-dims", "live-max", "live-interval",
+                    "live-all", "live-changes", "live-min-delta", "live-where", "live-until"]) {
+    $(id).addEventListener("input", updateWatchHint);
+  }
   $("browse-mte").addEventListener("focus", refreshMachineCandidates);
   $("live-stop").addEventListener("click", stopLive);
   $("live-save").addEventListener("click", saveLive);
-  $("inspect-chunk").addEventListener("click", inspectChunk);
-  $("inspect-te").addEventListener("click", inspectTe);
+  $("live-copy").onclick = () => copyText(watchCommand());
+  $("live-copy-pos").onclick = () => copyText($("inspect-pos").value.trim());
+  $("inspect-chunk").onclick = () => inspect("chunk");
+  $("inspect-te").onclick = () => inspect("te");
+  for (const id of ["inspect-dim", "inspect-x", "inspect-z", "inspect-pos", "live-pid"]) {
+    $(id).addEventListener("input", resetInspection);
+  }
   $("cfg-save").addEventListener("click", saveSettings);
+  $("cfg-preview").onclick = previewWorkspace;
+  $("cfg-clean").onclick = cleanWorkspace;
+  $("cfg-cancel").onclick = () => {
+    state.cleanup = null;
+    renderCleanup();
+  };
 
   window.addEventListener("beforeunload", () => {
     if (state.live && ["running", "connecting", "no-server"].includes(state.live.status)) {
@@ -1053,5 +1889,6 @@
   });
 
   refreshMachineCandidates();
+  lockSettings(true);
   boot();
 })();

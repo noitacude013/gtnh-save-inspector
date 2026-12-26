@@ -1,0 +1,173 @@
+{
+  "format": 1,
+  "tool": "gtnh-save-inspector",
+  "tool_version": "1.3",
+  "snapshot": {
+    "captured": "2026-12-20T00:21:14.943534+08:00",
+    "source": "FixtureWorld (demo)",
+    "world": "world",
+    "meta": {
+      "profile": "2.8.4",
+      "profile_source": "pinned",
+      "profile_votes": {},
+      "ambiguous": 0,
+      "dims": [
+        "overworld"
+      ],
+      "scope": {
+        "tool_version": "1.3",
+        "kind": "offline",
+        "profile": "2.8.4",
+        "profile_source": "pinned",
+        "dims": [
+          "overworld"
+        ],
+        "machine": null,
+        "where": [],
+        "include_fallback": false,
+        "bounds": null,
+        "sort": null,
+        "top": null,
+        "limit": null,
+        "fields": null,
+        "count": 3,
+        "truncated": false,
+        "stats": {
+          "regions": 1,
+          "chunks": 1,
+          "chunks_skipped": 0,
+          "chunks_parsed": 1,
+          "parse_errors": 0,
+          "tile_entities": 4
+        },
+        "parse_errors": 0,
+        "selection": {
+          "candidates": 3,
+          "available": {},
+          "missing": {}
+        },
+        "missing_fields": [],
+        "missing_dims": [],
+        "status": "complete",
+        "reasons": [],
+        "fast": true,
+        "ambiguous": 0,
+        "ambiguous_ids": [],
+        "level_name": "FixtureWorld",
+        "duplicates": 0,
+        "invalid": 0
+      },
+      "example": true
+    }
+  },
+  "entries": [
+    {
+      "dim": "overworld",
+      "chunk": [
+        0,
+        0
+      ],
+      "pos": [
+        1,
+        49,
+        1
+      ],
+      "machine": "MTEEyeOfHarmony",
+      "fields": {
+        "mID": 15410,
+        "shutDownReason": {
+          "key": "structure_incomplete"
+        },
+        "shutDownReason.key": "structure_incomplete",
+        "progress": 29378,
+        "max": 39850,
+        "totalRun": 9256980,
+        "lastWorkingTick": 9222292,
+        "checkRecipeResult": {
+          "key": "success"
+        },
+        "checkRecipeResult.key": "success",
+        "recipeRunning": true,
+        "parallelAmount": 1,
+        "astralArrayAmount": 0,
+        "pityChance": 0.2102,
+        "idleSinceStop": 34688,
+        "shutdown": "structure_incomplete",
+        "checkRecipe": "success",
+        "stored": {
+          "fluid.hydrogen": 1000
+        },
+        "recipeSuccessChance": 0.2229,
+        "rocketTier": 5,
+        "machineName": "MTEEyeOfHarmony",
+        "machineDisplay": "Eye of Harmony",
+        "machineCategory": "multiblock",
+        "machineIds": [
+          15410
+        ]
+      }
+    },
+    {
+      "dim": "overworld",
+      "chunk": [
+        0,
+        0
+      ],
+      "pos": [
+        2,
+        64,
+        2
+      ],
+      "machine": "MTEPurificationUnitClarifier",
+      "fields": {
+        "mID": 9403,
+        "progress": 148,
+        "max": 200,
+        "mEfficiency": 10000,
+        "totalRun": 5048,
+        "lastWorkingTick": 4900,
+        "controller": [
+          10,
+          64,
+          10
+        ],
+        "idleSinceStop": 148,
+        "machineName": "MTEPurificationUnitClarifier",
+        "machineDisplay": "Clarifier Purification Unit",
+        "machineCategory": "multiblock",
+        "machineIds": [
+          9403
+        ]
+      }
+    },
+    {
+      "dim": "overworld",
+      "chunk": [
+        0,
+        0
+      ],
+      "pos": [
+        3,
+        64,
+        3
+      ],
+      "machine": "MTEBrickedBlastFurnace",
+      "fields": {
+        "mID": 140,
+        "progress": 36,
+        "max": 47,
+        "machineName": "MTEBrickedBlastFurnace",
+        "machineDisplay": "Bricked Blast Furnace",
+        "machineCategory": "multiblock",
+        "machineIds": [
+          140
+        ],
+        "extra": {
+          "mTotalRunTime": 62089140,
+          "mLastWorkingTick": 62089104,
+          "mEfficiency": 10000
+        }
+      }
+    }
+  ]
+}

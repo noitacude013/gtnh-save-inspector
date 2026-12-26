@@ -13,7 +13,7 @@ from gtnh_save_inspector.extractors.base import Extractor, reason_key, stored_fi
 
 
 class MyMachineExtractor(Extractor):
-    name = "MTEMyMachine"          # shown by scan / used by --mte
+    name = "MTEMyMachine"          # shown by scan / used by --machine
     priority = 50                  # lower runs first (EoH=10, generic=90)
     description = "My machine"
 
@@ -42,17 +42,52 @@ GTNH_INSPECTOR_PLUGINS=./my_plugin.py gtnh-inspect scan --world saves/Horizon
 Plugins are loaded before the subcommand runs and the registry is re-sorted by `priority`, so a
 plugin can take precedence over built-ins (lower priority value wins).
 
+With a plugin loaded, the scanner disables the GT-only chunk prefilter. Snapshots
+record the ordered plugin names, priorities and source fingerprints. If these differ,
+`diff` flags `plugins_mismatch`. Keep the same plugin version across captures.
+For a GT machine, the scanner preserves the original numeric ID even if the plugin
+returns only custom fields.
+
 ## Rules
 
 - `matches(te)` is called for every TileEntity, so keep it cheap and reliable.
-- Return JSON-serialisable values; missing fields should be `None`, not exceptions.
+- Return a dictionary with nonempty string keys and JSON-serialisable values.
+  Use `None` for missing fields. A plugin exception produces exit code 2 with
+  `reason=plugin_error`. In JSON mode incidental plugin output is captured as a
+  bounded diagnostic on stderr.
 - Byte arrays from NBT can be converted with `nbt.sanitize()` or decoded manually
   (`int.from_bytes(value, "little")` for BigIntegers).
 - The plugin file must define at least one `Extractor` subclass, otherwise loading fails with an
   error.
-- For the **live probe**, the agent dumps Java field names. Fields whose names equal the persisted
-  NBT keys work out of the box; machines that rename fields on save need an entry in
-  `gtnh_save_inspector/live/convert.py::EOH_FIELD_MAP` (this is a code change, not a plugin).
+- Your plugin's `name` is what appears in the `machine` column and what `--machine` selects, so give it
+  the machine class name you want to type.
+- For the **live probe**, the agent dumps Java field names and the pack profile maps them onto NBT
+  keys, so a machine the profile knows needs no plugin work on the live side either.
+
+## Optional: reuse the scanner's resolution
+
+A scan resolves the machine profile once per tile entity and offers it to every extractor. If you
+want that instead of resolving again, override the resolved variants:
+
+```python
+class MyMachineExtractor(Extractor):
+    name = "MTEMyMachine"
+    priority = 50
+
+    def matches(self, te):
+        return "mMyMachineField" in te
+
+    def extract(self, te):
+        ...  # fallback when no profile is available
+
+    def matches_resolved(self, te, machine, profile):
+        return machine is not None and machine.label == "MTEMyMachine"
+
+    def extract_resolved(self, te, machine, profile):
+        return {...}   # return None to fall back to extract()
+```
+
+`matches_resolved` defaults to `matches(te)`; `extract_resolved` defaults to returning `None`.
 
 ## How loading works
 

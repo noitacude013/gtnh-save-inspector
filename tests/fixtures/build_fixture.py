@@ -15,7 +15,6 @@ import json
 import os
 import struct
 import sys
-import zipfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,7 +74,7 @@ TILE_ENTITIES = [
         "x": 3,
         "y": 64,
         "z": 3,
-        "mID": 1,
+        "mID": 140,
         "mProgresstime": 36,
         "mMaxProgresstime": 47,
         "mTotalRunTime": 62089140,
@@ -92,8 +91,11 @@ def build_region(chunk) -> bytes:
     payload = zlib.compress(nbt_root(chunk))
     chunk_bytes = struct.pack(">i", len(payload) + 1) + b"\x02" + payload
     sector_count = (len(chunk_bytes) + 4095) // 4096
-    header[0:3] = next_sector.to_bytes(3, "big")
-    header[3] = sector_count
+    level = chunk.get("Level", {})
+    slot = (level.get("xPos", 0) & 31) + 32 * (level.get("zPos", 0) & 31)
+    offset = 4 * slot
+    header[offset:offset + 3] = next_sector.to_bytes(3, "big")
+    header[offset + 3] = sector_count
     body += chunk_bytes.ljust(sector_count * 4096, b"\x00")
     return bytes(header) + bytes(body)
 

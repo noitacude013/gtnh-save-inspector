@@ -55,7 +55,7 @@
           <label data-i18n="browse.dims" for="browse-dims">维度</label>
           <input id="browse-dims" class="grow" data-i18n-placeholder="browse.dimsPlaceholder" placeholder="overworld, PERSONAL_DIM_180 (留空=全部)">
           <label data-i18n="browse.mte" for="browse-mte">机器类型</label>
-          <input id="browse-mte" class="grow" list="browse-machine-options" autocomplete="off" data-i18n-placeholder="browse.mtePlaceholder" placeholder="输入或选择机器类型（留空=全部）">
+          <input id="browse-mte" class="grow" list="browse-machine-options" autocomplete="off" data-i18n-placeholder="browse.mtePlaceholder" placeholder="机型、类别或 ID（默认多方块）">
           <datalist id="browse-machine-options"></datalist>
           <label data-i18n="browse.where" for="browse-where">过滤</label>
           <input id="browse-where" class="grow" data-i18n-placeholder="browse.wherePlaceholder" placeholder="progress>0">
@@ -69,7 +69,9 @@
           <button id="browse-cancel" class="ghost" data-i18n="browse.cancel">取消</button>
         </div>
         <div class="progress"><div id="browse-progress" class="progress-bar"></div></div>
-        <div id="browse-status" class="muted"></div>
+        <div id="browse-status" class="muted" role="status"></div>
+        <div id="browse-profile" class="muted"></div>
+        <div id="browse-scope" class="muted"></div>
       </div>
       <div class="split">
         <div class="card table-card">
@@ -77,15 +79,22 @@
             <strong data-i18n="browse.results">结果</strong>
             <span id="browse-count" class="muted"></span>
             <span class="spacer"></span>
-            <button id="export-csv" data-i18n="browse.exportCsv">导出 CSV</button>
-            <button id="export-snapshot" data-i18n="browse.exportSnapshot">保存快照</button>
+            <button id="browse-copy" data-i18n="copy.scan" disabled>复制扫描命令</button>
+            <button id="export-csv" data-i18n="browse.exportCsv" disabled>导出 CSV</button>
+            <button id="export-snapshot" data-i18n="browse.exportSnapshot" disabled>保存快照</button>
           </div>
+          <div id="browse-controls" class="table-controls hidden"></div>
           <div class="table-wrap"><table id="browse-table"><thead></thead><tbody></tbody></table></div>
         </div>
         <div class="card detail-card">
           <div class="row"><strong data-i18n="browse.detail">详情</strong><span id="detail-pos" class="muted"></span></div>
           <div id="detail-body" class="detail-body"><span class="muted" data-i18n="browse.selectHint">点击左侧一行查看详情</span></div>
-          <div class="row"><button id="detail-raw" class="ghost" data-i18n="browse.raw">原始 NBT</button></div>
+          <div class="row hidden" id="detail-actions">
+            <button id="detail-raw" class="ghost" data-i18n="browse.raw">原始 NBT</button>
+            <button id="detail-copy-pos" data-i18n="copy.pos">复制坐标</button>
+            <button id="detail-copy-show" data-i18n="copy.show">复制查询命令</button>
+            <button id="detail-live" data-i18n="live.jump">带入单点检查</button>
+          </div>
           <pre id="detail-raw-box" class="raw-box hidden"></pre>
         </div>
       </div>
@@ -95,38 +104,90 @@
     <section role="tabpanel" id="panel-snapshots" class="panel">
       <div class="card">
         <div class="row wrap">
-          <label data-i18n="snap.import" for="snap-import-path">导入快照路径</label>
+          <label data-i18n="snap.import" for="snap-import-path">快照或 CLI 报告路径</label>
           <input id="snap-import-path" class="grow" data-i18n-placeholder="snap.importPlaceholder" placeholder="C:\\...\\snapshot.json">
           <button id="snap-import" data-i18n="snap.importBtn">导入</button>
           <button id="snap-refresh" class="ghost" data-i18n="app.refresh">刷新</button>
         </div>
+        <div id="snap-report" class="hidden">
+          <div class="row">
+            <strong data-i18n="report.title">CLI 测试报告</strong>
+            <span id="report-summary"></span>
+            <span class="spacer"></span>
+            <button id="report-copy" data-i18n="copy.summary">复制摘要</button>
+            <button id="report-close" data-i18n="app.close">关闭</button>
+          </div>
+          <div id="report-path" class="muted"></div>
+          <div id="report-scope"></div>
+          <div id="report-files"></div>
+          <pre id="report-body" class="history" tabindex="0"></pre>
+          <div class="muted" data-i18n="report.hint">报告只展示测试证据。要对比完整数据，请手动导入对应的快照。</div>
+        </div>
         <div class="split-small">
-          <div>
+          <div class="snap-source">
             <label data-i18n="snap.a" for="snap-a">A（旧）</label>
             <select id="snap-a" class="grow"></select>
+            <button id="snap-download-a" data-i18n="snap.downloadA">下载 A</button>
+            <div class="muted" id="snap-info-a"></div>
           </div>
-          <div>
+          <div class="snap-source">
             <label data-i18n="snap.b" for="snap-b">B（新）</label>
             <select id="snap-b" class="grow"></select>
+            <button id="snap-download-b" data-i18n="snap.downloadB">下载 B</button>
+            <div class="muted" id="snap-info-b"></div>
           </div>
-        </div>
-        <div class="row wrap">
-          <button id="snap-download-a" data-i18n="snap.downloadA">下载 A</button>
-          <button id="snap-download-b" data-i18n="snap.downloadB">下载 B</button>
         </div>
         <div class="row wrap">
           <label data-i18n="snap.ignore" for="snap-ignore">忽略字段</label>
           <input id="snap-ignore" class="grow" placeholder="mUpdate,mTotalRunTime">
           <label data-i18n="snap.machine" for="snap-machine">机器</label>
-          <input id="snap-machine" placeholder="MTEEyeOfHarmony">
+          <input id="snap-machine" list="browse-machine-options" placeholder="MTEEyeOfHarmony">
+          <label class="check"><input id="snap-partial" type="checkbox"> <span data-i18n="snap.allowPartial">范围不同时也显示单侧记录</span></label>
           <button id="snap-diff" class="primary" data-i18n="snap.diff">对比</button>
         </div>
-        <div id="snap-status" class="muted"></div>
+        <div id="snap-status" class="muted" role="status"></div>
       </div>
-      <div class="card">
-        <div id="snap-meta" class="warn hidden"></div>
-        <div id="snap-summary" class="muted"></div>
+      <div class="card hidden" id="snap-results">
+        <div class="row">
+          <strong id="snap-summary"></strong>
+          <span class="spacer"></span>
+          <button id="snap-copy" data-i18n="copy.diff">复制对比命令</button>
+          <button id="snap-copy-summary" data-i18n="copy.summary">复制摘要</button>
+        </div>
+        <div id="snap-scope"></div>
+        <details id="snap-meta" class="muted hidden">
+          <summary data-i18n="snap.metaWarn">两份快照的元数据不一致</summary>
+          <pre id="snap-meta-body"></pre>
+        </details>
+        <div id="snap-controls" class="table-controls hidden"></div>
         <div class="table-wrap"><table id="snap-table"><thead></thead><tbody></tbody></table></div>
+        <div id="snap-detail" class="hidden">
+          <div class="row">
+            <strong data-i18n="snap.history">历史记录</strong>
+            <span class="muted" id="snap-detail-pos"></span>
+            <span class="spacer"></span>
+            <button id="snap-copy-pos" data-i18n="copy.pos">复制坐标</button>
+            <button id="snap-live" data-i18n="live.jump">带入单点检查</button>
+            <button id="snap-detail-close" data-i18n="app.close">关闭</button>
+          </div>
+          <div class="split-small">
+            <div>
+              <strong id="snap-label-a"></strong>
+              <pre id="snap-before" class="history" tabindex="0"></pre>
+            </div>
+            <div>
+              <strong id="snap-label-b"></strong>
+              <pre id="snap-after" class="history" tabindex="0"></pre>
+            </div>
+          </div>
+          <div class="row">
+            <strong data-i18n="snap.current">当前存档</strong>
+            <span id="snap-current-world" class="muted"></span>
+            <button id="snap-current" data-i18n="snap.currentNbt">读取当前 NBT</button>
+            <button id="snap-copy-show" data-i18n="copy.show">复制查询命令</button>
+          </div>
+          <pre id="snap-current-result" class="raw-box"></pre>
+        </div>
       </div>
     </section>
 
@@ -135,7 +196,7 @@
       <div class="card">
         <div class="row wrap">
           <button id="live-find" data-i18n="live.find">查找游戏</button>
-          <span id="live-games" class="muted"></span>
+          <span id="live-games" class="muted row wrap" aria-live="polite"></span>
           <label data-i18n="live.pid" for="live-pid">PID</label>
           <input id="live-pid" placeholder="auto" value="auto">
           <label data-i18n="live.world" for="live-world">世界</label>
@@ -143,7 +204,7 @@
         </div>
         <div class="row wrap">
           <label data-i18n="live.machine" for="live-machine">机器类</label>
-          <input id="live-machine" list="live-machine-options" autocomplete="off" data-i18n-placeholder="live.machinePlaceholder" placeholder="输入或选择机器类（留空=全部）">
+          <input id="live-machine" list="live-machine-options" autocomplete="off" data-i18n-placeholder="live.machinePlaceholder" placeholder="机型、类别或 ID（默认多方块）">
           <datalist id="live-machine-options"></datalist>
           <label data-i18n="live.dims" for="live-dims">维度</label>
           <input id="live-dims" data-i18n-placeholder="live.dimsPlaceholder" placeholder="180, overworld">
@@ -157,18 +218,26 @@
           <label class="check"><input id="live-changes" type="checkbox"> <span data-i18n="live.changes">只看变化</span></label>
           <label data-i18n="live.minDelta" for="live-min-delta">最小增量</label>
           <input id="live-min-delta" type="number" value="0">
+          <label data-i18n="browse.where" for="live-where">过滤</label>
+          <input id="live-where" data-i18n-placeholder="browse.wherePlaceholder" placeholder="progress&gt;0">
           <label data-i18n="live.until" for="live-until">告警条件</label>
           <input id="live-until" data-i18n-placeholder="live.untilPlaceholder" placeholder="progress>30000">
+        </div>
+        <div class="row">
           <button id="live-connect" class="primary" data-i18n="live.connect">连接</button>
           <button id="live-stop" class="ghost" data-i18n="live.stop">停止</button>
-          <button id="live-save" data-i18n="live.save">保存快照</button>
+          <button id="live-save" data-i18n="live.save" disabled>保存快照</button>
+          <button id="live-copy" data-i18n="copy.watch">复制监控命令</button>
+          <span id="live-status" class="muted"></span>
         </div>
-        <div id="live-status" class="muted"></div>
+        <div id="live-scope" class="muted"></div>
+        <div id="live-until-hint" class="muted hidden" data-i18n="live.untilHint">GUI 只告警，命令行监控在命中时退出。</div>
         <div id="live-alert" class="warn hidden"></div>
       </div>
       <div class="split">
         <div class="card table-card">
           <div class="row"><strong data-i18n="live.machines">机器</strong><span id="live-count" class="muted"></span></div>
+          <div id="live-controls" class="table-controls hidden"></div>
           <div class="table-wrap"><table id="live-table"><thead></thead><tbody></tbody></table></div>
         </div>
         <div class="card">
@@ -183,6 +252,7 @@
           <div class="row wrap">
             <span class="field"><label data-i18n="live.pos" for="inspect-pos">方块坐标 (x,y,z)</label><input id="inspect-pos" data-i18n-placeholder="live.posPlaceholder" placeholder="104,49,136"></span>
             <button id="inspect-te" data-i18n="live.te">查 TE</button>
+            <button id="live-copy-pos" data-i18n="copy.pos">复制坐标</button>
           </div>
           <pre id="inspect-result" class="raw-box"></pre>
         </div>
@@ -207,6 +277,11 @@
           <input id="cfg-csv-dir" class="grow" data-i18n-placeholder="settings.dirPlaceholder" placeholder="留空 = 默认 workspace">
         </div>
         <div class="row wrap">
+          <label data-i18n="settings.profile" for="cfg-profile">机器配置包</label>
+          <select id="cfg-profile"></select>
+          <span id="cfg-profile-hint" class="muted" data-i18n="settings.profileHint">可按存档自动识别。在线监控重连后生效。</span>
+        </div>
+        <div class="row wrap">
           <label data-i18n="settings.pid" for="cfg-pid">默认 PID</label>
           <input id="cfg-pid">
           <label data-i18n="settings.java" for="cfg-java">Java 路径</label>
@@ -218,11 +293,54 @@
         <div id="settings-status" class="muted"></div>
       </div>
       <div class="card">
+        <div class="row">
+          <strong data-i18n="cfg.workspace">工作区</strong>
+          <span data-i18n="cfg.cleanHint" class="muted">仅清理已结束的探针会话，保留快照、CSV 和正在使用的文件。</span>
+          <span class="spacer"></span>
+          <button id="cfg-preview" data-i18n="cfg.cleanWorkspace">预览临时文件</button>
+        </div>
+        <div id="cfg-clean-preview" class="hidden">
+          <div id="cfg-clean-stats" class="muted" role="status"></div>
+          <div class="row">
+            <button id="cfg-clean" data-i18n="cfg.cleanConfirm">确认清理临时文件</button>
+            <button id="cfg-cancel" data-i18n="browse.cancel">取消</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
         <div id="about"></div>
       </div>
     </section>
   </main>
 
+  <template id="result-controls">
+    <div class="row filters">
+      <input data-part="search" type="search" data-i18n-placeholder="table.search" data-i18n-label="table.search">
+      <select data-part="dim" data-i18n-label="table.dim"></select>
+      <select data-part="status" data-i18n-label="table.status"></select>
+      <button data-part="clear" data-i18n="table.clear">重置</button>
+    </div>
+    <div class="row pager">
+      <span data-part="range" class="muted"></span>
+      <span class="spacer"></span>
+      <select data-part="size" data-i18n-label="table.size">
+        <option value="50">50</option><option value="100">100</option><option value="250">250</option>
+      </select>
+      <button data-part="first" data-i18n-label="table.first">«</button>
+      <button data-part="prev" data-i18n-label="table.prev">‹</button>
+      <span data-part="page"></span>
+      <button data-part="next" data-i18n-label="table.next">›</button>
+      <button data-part="last" data-i18n-label="table.last">»</button>
+    </div>
+    <div data-part="hint" class="muted hidden" data-i18n="table.hint">筛选仅影响当前列表，导出与快照保留全部结果。</div>
+  </template>
+  <dialog id="copy-dialog">
+    <form method="dialog">
+      <label for="copy-text" data-i18n="copy.manual">请按 Ctrl+C 复制</label>
+      <textarea id="copy-text" rows="5" readonly></textarea>
+      <button data-i18n="app.close">关闭</button>
+    </form>
+  </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>

@@ -1,5 +1,4 @@
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +9,8 @@ from gtnh_save_inspector.live.changes import diff_entries, filter_changes, forma
 
 EOH_MACHINE = {
     "class": "MTEEyeOfHarmony",
+    "fullClass": "tectech.thing.metaTileEntity.multi.MTEEyeOfHarmony",
+    "mID": 15410,
     "dim": 180,
     "x": 104,
     "y": 49,
@@ -52,28 +53,27 @@ GENERIC_MACHINE = {
 
 
 class ConvertTest(unittest.TestCase):
-    def test_eoh_pseudo_nbt_mapping(self):
-        pseudo = convert.to_pseudo_nbt(EOH_MACHINE["fields"])
-        self.assertEqual(pseudo["eyeOfHarmonyOutputrecipeRunning"], True)
-        self.assertEqual(pseudo["eyeOfHarmonyOutputrocketTier"], 5)
-        self.assertEqual(pseudo["eyeOfHarmonyOutputusedEU"], 51075998174623996)
-        # BigInt strings become ints, other fields are kept as-is.
-        self.assertEqual(pseudo["mProgresstime"], 29178)
+    def test_live_java_fields_become_canonical_names(self):
+        entry = convert.machine_to_entry(EOH_MACHINE)
+        fields = entry["fields"]
+        self.assertEqual(fields["progress"], 29178)
+        self.assertEqual(fields["max"], 39850)
+        self.assertEqual(fields["recipeRunning"], True)
+        self.assertEqual(fields["rocketTier"], 5)
+        self.assertEqual(fields["recipeSuccessChance"], 0.2229)
+        # BigInteger values arrive as strings from the probe
+        self.assertEqual(fields["usedEU"], 51075998174623996)
 
     def test_eoh_entry(self):
         entry = convert.machine_to_entry(EOH_MACHINE)
         self.assertEqual(entry["machine"], "MTEEyeOfHarmony")
         self.assertEqual(entry["dim"], "DIM_180")
-        self.assertEqual(entry["fields"]["progress"], 29178)
-        self.assertEqual(entry["fields"]["max"], 39850)
-        self.assertEqual(entry["fields"]["recipeRunning"], True)
-        self.assertEqual(entry["fields"]["rocketTier"], 5)
         self.assertEqual(entry["fields"]["shutdown"], "structure_incomplete")
         self.assertTrue(entry["chunk_modified"])
 
     def test_generic_entry(self):
         entry = convert.machine_to_entry(GENERIC_MACHINE)
-        self.assertEqual(entry["machine"], "GTMultiblock")
+        self.assertEqual(entry["machine"], "MTEAssemblyLine")
         self.assertEqual(entry["fields"]["progress"], 36)
         self.assertFalse(entry["chunk_modified"])
 
@@ -81,6 +81,7 @@ class ConvertTest(unittest.TestCase):
         entry = convert.machine_to_entry(
             {
                 "class": "MTEHatchMuffler",
+                "mID": 30001,
                 "dim": 180,
                 "x": 1,
                 "y": 2,
@@ -99,12 +100,12 @@ class ConvertTest(unittest.TestCase):
             {"slots": 2, "slotsUsed": 1, "itemCount": 5},
         )
 
-    def test_unknown_machine_uses_fallback_name(self):
+    def test_unknown_machine_uses_class_name(self):
         entry = convert.machine_to_entry(
             {"class": "MTEUnknown", "dim": -1, "x": 0, "y": 0, "z": 0, "fields": {"a": 1}}
         )
-        self.assertEqual(entry["machine"], "GTMachine")
-        self.assertEqual(entry["fields"]["class"], "MTEUnknown")
+        self.assertEqual(entry["machine"], "MTEUnknown")
+        self.assertEqual(entry["fields"]["raw"]["a"], 1)
         self.assertEqual(entry["dim"], "DIM_-1")
 
 
@@ -160,57 +161,59 @@ class TecTechConvertTest(unittest.TestCase):
     def test_research_station_fields(self):
         machine = {
             "class": "MTEResearchStation",
+            "mID": 15331,
             "dim": 180,
             "x": 1,
             "y": 2,
             "z": 3,
             "fields": {
-                "machineType": "Assembly line",
                 "computationRemaining": 0,
-                "computationRequired": 0,
+                "computationRequired": 100,
                 "mProgresstime": 0,
                 "mMaxProgresstime": 0,
             },
         }
         entry = convert.machine_to_entry(machine)
-        self.assertEqual(entry["machine"], "ResearchStation")
-        self.assertEqual(entry["fields"]["machineType"], "Assembly line")
+        self.assertEqual(entry["machine"], "MTEResearchStation")
+        self.assertEqual(entry["fields"]["computationRequired"], 100)
 
-    def test_quantum_computer_eavailable_maps_to_computation(self):
+    def test_quantum_computer_computation(self):
         machine = {
             "class": "MTEQuantumComputer",
+            "mID": 15311,
             "dim": 93,
             "x": 140,
             "y": 82,
             "z": 31,
             "fields": {
-                "wirelessModeEnabled": True,
-                "eAvailableData": 107448,
+                "computation": 107448.0,
                 "mProgresstime": 7,
                 "mMaxProgresstime": 20,
             },
         }
         entry = convert.machine_to_entry(machine)
-        self.assertEqual(entry["machine"], "QuantumComputer")
-        self.assertEqual(entry["fields"]["computation"], 107448)
+        self.assertEqual(entry["machine"], "MTEQuantumComputer")
+        self.assertEqual(entry["fields"]["computation"], 107448.0)
 
     def test_data_bank(self):
         machine = {
             "class": "MTEDataBank",
+            "mID": 15313,
             "dim": 180,
             "x": 9,
             "y": 44,
             "z": 36,
-            "fields": {"wirelessModeEnabled": True, "mProgresstime": 0, "mMaxProgresstime": 0},
+            "fields": {"mProgresstime": 0, "mMaxProgresstime": 0},
         }
         entry = convert.machine_to_entry(machine)
-        self.assertEqual(entry["machine"], "DataBank")
+        self.assertEqual(entry["machine"], "MTEDataBank")
 
 
 class PurificationConvertTest(unittest.TestCase):
-    def test_controller_fields_become_pseudo_nbt(self):
+    def test_controller_fields_become_coordinates(self):
         machine = {
             "class": "MTEPurificationUnitClarifier",
+            "mID": 9403,
             "dim": 180,
             "x": 1,
             "y": 2,
@@ -225,7 +228,7 @@ class PurificationConvertTest(unittest.TestCase):
             },
         }
         entry = convert.machine_to_entry(machine)
-        self.assertEqual(entry["machine"], "PurificationUnit")
+        self.assertEqual(entry["machine"], "MTEPurificationUnitClarifier")
         self.assertEqual(entry["fields"]["controller"], [10, 64, 10])
 
 
@@ -259,6 +262,7 @@ class ArtifactsTest(unittest.TestCase):
     def test_packaged_agent_present(self):
         jar, attach_dir = attach.default_artifact_paths()
         self.assertTrue(jar.is_file(), "missing agent jar: %s" % jar)
+        self.assertEqual(jar.name, "live-probe-15.jar")
         self.assertTrue((attach_dir / "AttachMain.class").is_file())
 
 

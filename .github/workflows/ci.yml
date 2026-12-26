@@ -23,6 +23,8 @@ jobs:
         run: python -m unittest discover -v
       - name: Check CLI entry point
         run: python -m gtnh_save_inspector --version
+      - name: Machine profile integrity
+        run: python scripts/check_profiles.py
       - name: Offline e2e (fixture)
         run: python scripts/ci_offline.py
       - name: GUI API smoke
@@ -39,6 +41,8 @@ jobs:
           names = zipfile.ZipFile(wheel).namelist()
           assert any('gui/static/app.js' in n for n in names)
           assert any('gui/static/i18n.js' in n for n in names)
+          assert any('data/profiles/gtnh-2.9.0.json' in n for n in names)
+          assert any('live/agent/live-probe-15.jar' in n for n in names)
           print('wheel static assets OK')
           PY
       - name: Install frontend test deps

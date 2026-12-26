@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import tempfile
 from typing import Iterable, List
+
+from .core.world import ensure_output_target
 
 BASE_COLUMNS = ("dim", "chunk_x", "chunk_z", "x", "y", "z", "machine")
 
@@ -38,6 +42,7 @@ def _flatten_row(entry: dict) -> dict:
 
 
 def write_csv(path: str, entries: Iterable[dict]) -> int:
+    ensure_output_target(path)
     rows = [_flatten_row(entry) for entry in entries]
     columns: List[str] = list(BASE_COLUMNS)
     seen = set(columns)
@@ -46,9 +51,20 @@ def write_csv(path: str, entries: Iterable[dict]) -> int:
             if key not in seen:
                 seen.add(key)
                 columns.append(key)
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+    # Opening the destination with "w" would truncate any hard-linked input
+    # before the first row is serialized. Publish only fully written exports.
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, staged = tempfile.mkstemp(prefix=".csv-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        ensure_output_target(path)
+        os.replace(staged, path)
+    finally:
+        try:
+            os.unlink(staged)
+        except FileNotFoundError:
+            pass
     return len(rows)

@@ -309,26 +309,15 @@ class GuiApiTest(unittest.TestCase):
         status, _ = self.request("POST", "/api/snapshots/import", {"path": bad})
         self.assertEqual(status, 400)
 
-    def test_worlds_scan_persists_saves_path(self):
-        status, _ = self.request(
-            "GET", "/api/worlds?dir=" + urllib.parse.quote(FIXTURE_ROOT)
-        )
+    def test_browsing_and_scanning_do_not_overwrite_cli_defaults(self):
+        status, saved = self.request("POST", "/api/config", {"world": "preferred", "saves": "elsewhere"})
         self.assertEqual(status, 200)
-        status, payload = self.request("GET", "/api/config")
+        self.assertEqual(saved["config"]["world"], os.path.abspath("preferred"))
+        self.assertEqual(saved["config"]["saves"], os.path.abspath("elsewhere"))
+        status, _ = self.request("GET", "/api/worlds?dir=" + urllib.parse.quote(FIXTURE_ROOT))
         self.assertEqual(status, 200)
-        self.assertEqual(
-            os.path.normcase(payload["config"]["saves"]),
-            os.path.normcase(os.path.abspath(FIXTURE_ROOT)),
-        )
-
-    def test_scan_persists_world(self):
         self.scan({"world": FIXTURE})
-        status, payload = self.request("GET", "/api/config")
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            os.path.normcase(payload["config"]["world"]),
-            os.path.normcase(os.path.abspath(FIXTURE)),
-        )
+        self.assertEqual(self.request("GET", "/api/config")[1]["config"], saved["config"])
 
     def test_world_version_and_direct_bad_zip(self):
         status, payload = self.request(
@@ -476,7 +465,8 @@ class GuiApiTest(unittest.TestCase):
 
     def test_workspace_clean(self):
         for index in range(5):
-            with open(os.path.join(self.workspace, "probe-%d.jsonl" % index), "w") as handle:
+            session = "probe-2147483647-%d.jsonl" % (1700000000000000000 + index)
+            with open(os.path.join(self.workspace, session), "w") as handle:
                 handle.write("x")
         status, payload = self.request("POST", "/api/workspace/clean", {"keep": 2})
         self.assertEqual(status, 200)
@@ -510,7 +500,7 @@ class GuiApiTest(unittest.TestCase):
                                   "limit": "abc"}
         )
         self.assertEqual(status, 400)
-        job = self.scan({"world": FIXTURE})
+        self.scan({"world": FIXTURE})
         status, _ = self.request(
             "POST", "/api/export", {"job_id": [1], "format": "csv"}
         )

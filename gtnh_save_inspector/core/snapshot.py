@@ -4,17 +4,142 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import io
 import json
+import marshal
+import math
 import os
+import tempfile
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from .. import __version__
-from ..dimensions import dimension_key
-from ..filters import matches as entry_matches
-from .world import WorldSource
+from ..dimensions import ambiguous_dimensions, dimension_key
+from ..filters import field_path, matches as entry_matches, normalize_measurements, resolve_field
+from .preview import preview_changes
+from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query
+from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_tile_entities
 
 SNAPSHOT_FORMAT = 1
+JS_SAFE_INTEGER = (1 << 53) - 1
+
+# Saves without Forge metadata may have a long prefix before the first
+# decisive machine. Keep this much of the replay data in memory at most.
+_PROFILE_BUFFER_BYTES = 4 * 1024 * 1024
+
+
+def _json_default(value):
+    """Serialise values NBT can produce but JSON cannot."""
+    if isinstance(value, (bytes, bytearray)):
+        return {"hex": bytes(value).hex()}
+    if isinstance(value, (set, tuple)):
+        return list(value)
+    return str(value)
+
+
+def machine_id(entry):
+    """A class may implement many distinct registered meta tile entities."""
+    fields = entry.get("fields") or {}
+    mid = fields.get("mID")
+    if mid is None and isinstance(fields.get("raw"), dict):
+        mid = fields["raw"].get("mID")
+    return mid if type(mid) is int else None
+
+
+def identity_changed(change):
+    return bool(change.get("identity_changed") or
+                change.get("machine_before") != change.get("machine_after"))
+
+
+def _without_paths(value, names):
+    """Copy just the branches being masked, including literal dotted keys."""
+    if not isinstance(value, dict):
+        return value
+    result = value.copy()
+    for name in names:
+        path = field_path(value, name)
+        if not path:
+            continue
+        node = result
+        for key in path[:-1]:
+            if key not in node:
+                break  # an earlier path already masked the parent
+            node[key] = node[key].copy()
+            node = node[key]
+        else:
+            node.pop(path[-1], None)
+    return result
+
+
+def _has_compound(entry, pack, name):
+    """Only the schema extractor flattens scalar compound children into aliases."""
+    from ..machines import registry
+
+    if entry.get("machine") != (entry.get("fields") or {}).get("machineName"):
+        return False
+    catalog = registry()
+    profile = catalog.profile_named(pack) if isinstance(pack, str) else None
+    for candidate in ([profile] if profile else reversed(catalog.profiles)):
+        machine = candidate.machine_for_id(machine_id(entry))
+        if machine and machine.label == entry.get("machine"):
+            return any(spec.name == name and spec.kind in ("tag", "list") and not spec.container
+                       for spec in candidate.schema(machine))
+    return False
+
+
+def _mirrored_child(parent, child, key):
+    """Both sides must mirror the scalar; a missing child may have been removed."""
+    for side in ("before", "after"):
+        container = parent.get(side)
+        if not isinstance(container, dict):
+            return False
+        scalar = container.get(key)
+        value = child.get(side)
+        if type(scalar) is not type(value) or isinstance(scalar, (dict, list)) or scalar != value:
+            return False
+    return True
+
+
+def remaining_fields(changes, ignored):
+    """Apply the same field masks to diff display and allow-list assertions."""
+    result = {}
+    for name, values in changes.items():
+        if name in ignored or values.get("alias_of") in ignored or (values.get("preview_path") and any(
+                values["preview_path"] == key or values["preview_path"].startswith(key + ".")
+                for key in ignored)):
+            continue
+        nested = []
+        for key in ignored:
+            if key.startswith(name + "."):
+                child = key[len(name) + 1:]
+                if key not in changes or changes[key].get("alias_of") == name:
+                    nested.append(child)
+        if nested:
+            old = _without_paths(values.get("before"), nested)
+            new = _without_paths(values.get("after"), nested)
+            if old == new:
+                continue
+            values = dict(values, before=old, after=new)
+        result[name] = values
+    return result
+
+
+def changed_paths(fields):
+    """Describe unexpected changes using the same dotted paths as queries."""
+    def walk(name, old, new):
+        if isinstance(old, dict) and isinstance(new, dict):
+            for key in sorted(old.keys() | new.keys()):
+                path = name + "." + key
+                if key not in old or key not in new:
+                    yield path
+                elif old[key] != new[key]:
+                    yield from walk(path, old[key], new[key])
+        else:
+            yield name
+
+    for name, values in fields.items():
+        yield from walk(name, values.get("before"), values.get("after"))
 
 
 def filter_diff_changes(changes, ignore_fields=None):
@@ -27,13 +152,8 @@ def filter_diff_changes(changes, ignore_fields=None):
         if change.get("status") != "changed":
             result.append(change)
             continue
-        fields = {
-            key: value
-            for key, value in (change.get("fields") or {}).items()
-            if key not in ignored
-        }
-        machine_changed = change.get("machine_before") != change.get("machine_after")
-        if not fields and not machine_changed:
+        fields = remaining_fields(change.get("fields") or {}, ignored)
+        if not fields and not identity_changed(change):
             continue
         filtered = dict(change)
         filtered["fields"] = fields
@@ -51,18 +171,31 @@ def _compact_entry(entry: dict) -> dict:
     return result
 
 
+class _CompactEntries(list):
+    """List view for json.dump, compacting one entry at a time during writes."""
+
+    def __init__(self, entries):
+        self._entries = entries
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __iter__(self):
+        return (_compact_entry(entry) for entry in self._entries)
+
+
 def now_iso() -> str:
-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.datetime.now().astimezone().isoformat(timespec="microseconds")
 
 
 def make_entry(dim: str, chunk, pos, machine: str, fields: dict) -> dict:
-    return {
+    return normalize_measurements({
         "dim": dim,
         "chunk": list(chunk) if chunk is not None else None,
         "pos": list(pos) if pos is not None else None,
         "machine": machine,
         "fields": fields,
-    }
+    })
 
 
 @dataclass
@@ -92,41 +225,246 @@ class Snapshot:
         }
 
     def save(self, path: str, compress=None, compact: bool = False) -> None:
-        directory = os.path.dirname(os.path.abspath(path))
-        if directory:
-            os.makedirs(directory, exist_ok=True)
+        path = os.path.abspath(path)
+        ensure_output_target(path)
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
         if compress is None:
             compress = str(path).lower().endswith(".gz")
-        payload = json.dumps(self.to_dict(compact=compact), indent=1, ensure_ascii=False) + "\n"
-        if compress:
-            with gzip.open(path, "wt", encoding="utf-8") as handle:
-                handle.write(payload)
-        else:
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(payload)
+        payload = self.to_dict()
+        if compact:
+            payload["entries"] = _CompactEntries(self.entries)
+        fd, temporary = tempfile.mkstemp(prefix=".snapshot-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as raw:
+                stream = gzip.GzipFile(filename="", mode="wb", fileobj=raw) if compress else raw
+                with io.TextIOWrapper(stream, encoding="utf-8", newline="\n") as handle:
+                    try:
+                        json.dump(payload, handle, indent=1, ensure_ascii=False,
+                                  allow_nan=False, default=_json_default)
+                    except ValueError as exc:
+                        raise ValueError("cannot encode snapshot %s as JSON: %s" % (path, exc)) from exc
+                    handle.write("\n")
+            # Never truncate a working snapshot on encoding, compression or I/O errors.
+            ensure_output_target(path)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
+def _restore_integer_paths(payload):
+    """Reverse --safe-integers only at explicitly tagged snapshot locations."""
+    paths = payload.pop("integer_paths", [])
+    if not isinstance(paths, list):
+        raise ValueError("snapshot integer_paths must be an array")
+    for path in paths:
+        if (not isinstance(path, list) or len(path) < 2 or path[0] not in ("entries", "snapshot")):
+            raise ValueError("invalid snapshot integer path")
+        node = payload
+        for key in path:
+            if ((isinstance(node, dict) and isinstance(key, str) and key in node)
+                    or (isinstance(node, list) and type(key) is int and 0 <= key < len(node))):
+                parent, node = node, node[key]
+            else:
+                raise ValueError("invalid snapshot integer path")
+        if not isinstance(node, str) or not node.removeprefix("-").isdecimal():
+            raise ValueError("invalid encoded snapshot integer")
+        number = int(node)
+        if str(number) != node or abs(number) <= JS_SAFE_INTEGER:
+            raise ValueError("invalid encoded snapshot integer")
+        parent[key] = number
 
 
 def load(path: str) -> dict:
+    def finite_number(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError("%s contains a non-finite JSON number" % path)
+        exact = Decimal(text)
+        if exact != Decimal(str(value)):
+            if exact == exact.to_integral_value():
+                return int(exact)
+            raise ValueError("%s contains a JSON number that would lose precision: %s" % (path, text))
+        return value
+
     with open(path, "rb") as probe:
         gzipped = probe.read(2) == b"\x1f\x8b"
     opener = gzip.open if gzipped else open
-    with opener(path, "rt", encoding="utf-8") as handle:
-        payload = json.load(handle)
-    if "entries" not in payload:
+    # Binary input lets json.load recognize UTF-8 BOM and Windows PowerShell
+    # UTF-16 redirects as well as the native UTF-8 snapshot writer.
+    with opener(path, "rb") as handle:
+        payload = json.load(handle, parse_constant=finite_number, parse_float=finite_number)
+    if not isinstance(payload, dict) or "entries" not in payload:
         raise ValueError("%s does not look like a gtnh-save-inspector snapshot" % path)
+    _restore_integer_paths(payload)
     return payload
 
 
-def _entry_key(entry: dict) -> Tuple:
-    return (dimension_key(entry.get("dim")), tuple(entry.get("pos") or ()))
+def _valid_position(dim, position):
+    if (not isinstance(dim, str) or not dim.strip() or dim == "DIM_unknown"
+            or not isinstance(position, (tuple, list)) or len(position) != 3
+            or any(type(v) is not int and not (type(v) is float and v.is_integer())
+                   for v in position)):
+        return False
+    return True
 
 
-def diff(a: dict, b: dict) -> dict:
-    """Compare two snapshots and return a list of changes per machine field."""
-    amap = {_entry_key(entry): entry for entry in a.get("entries", [])}
-    bmap = {_entry_key(entry): entry for entry in b.get("entries", [])}
+def _physical_dims(meta):
+    """Keep separate folders distinct only when their numeric IDs collide."""
+    scope = meta.get("scope") if isinstance(meta, dict) else None
+    if isinstance(scope, dict) and scope.get("kind") == "offline":
+        labels = scope.get("dimension_aliases")
+        if isinstance(labels, list) and all(isinstance(label, str) for label in labels):
+            return frozenset(labels)
+    return frozenset()
+
+
+def _entry_key(entry: dict, physical=()) -> Optional[Tuple]:
+    dim = entry.get("dim")
+    position = entry.get("pos")
+    if not _valid_position(dim, position):
+        return None
+    key = ("folder", dim) if dim in physical else dimension_key(dim)
+    return key, tuple(position)
+
+
+def snapshot_entry(payload, dim, pos):
+    """Look up one unambiguous position using the same key as diff."""
+    physical = _physical_dims((payload.get("snapshot") or {}).get("meta"))
+    if ambiguous_dimensions([str(dim)], physical):
+        raise ValueError("ambiguous dimension %s, specify a folder" % dim)
+    key = _entry_key({"dim": str(dim) if dim is not None else None, "pos": pos}, physical)
+    if key is None:
+        raise ValueError("invalid dimension or coordinates")
+    match = None
+    for entry in payload.get("entries", ()):
+        if _entry_key(entry, physical) == key:
+            if match is not None:
+                raise ValueError("duplicate snapshot position: %s %s" % (dim, pos))
+            match = entry
+    return match
+
+
+def _index_entries(entries, physical=()):
+    index = {}
+    duplicate = set()
+    invalid = 0
+    for entry in entries:
+        key = _entry_key(entry, physical)
+        if key is None:
+            invalid += 1
+        elif key in index:
+            duplicate.add(key)
+        else:
+            index[key] = entry
+    return index, duplicate, invalid
+
+
+def position_issues(entries, *, ordered=False, physical=()):
+    if not ordered:
+        _, duplicate, invalid = _index_entries(entries, physical)
+        return len(duplicate), invalid
+    # collect already puts aliases of a coordinate next to each other. Avoid
+    # constructing a second full position index for large offline saves.
+    previous = None
+    repeated = False
+    duplicates = invalid = 0
+    for entry in entries:
+        key = _entry_key(entry, physical)
+        if key is None:
+            invalid += 1
+        elif key != previous:
+            previous, repeated = key, False
+        elif not repeated:
+            duplicates += 1
+            repeated = True
+    return duplicates, invalid
+
+
+class _CandidatePositions:
+    """Remember identities before filtering, without retaining every decoded row."""
+
+    def __init__(self):
+        self.seen = {}
+        self.repeated = set()
+        self.invalid = 0
+
+    def observe(self, dim, te, target):
+        position = te.get("x"), te.get("y"), te.get("z")
+        if not _valid_position(dim, position):
+            self.invalid += int(target)
+            return False
+        # Offline enumeration already uses the resolved physical folder.
+        key = dim, position
+        if key in self.seen:
+            self.repeated.add(key)
+        self.seen[key] = target or self.seen.get(key, False)
+        return True
+
+    def issues(self, other):
+        # Replayable and permanent candidates are disjoint except for actual
+        # overlaps. Never materialise the union of all positions in the world.
+        conflicts = self.repeated | other.repeated | (self.seen.keys() & other.seen.keys())
+        duplicates = sum(bool(self.seen.get(key) or other.seen.get(key)) for key in conflicts)
+        return duplicates, self.invalid + other.invalid
+
+
+def assess_snapshot(payload):
+    """Check scope and coordinate coverage without copying the entry list."""
+    entries = payload.get("entries", [])
+    meta = (payload.get("snapshot") or {}).get("meta") or {}
+    duplicates, invalid = position_issues(entries, physical=_physical_dims(meta))
+    return assess_scope(meta, len(entries), duplicates, invalid, entries=entries)
+
+
+def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True) -> dict:
+    """Compare two snapshots and return a list of changes per machine field.
+
+    Existing in-memory callers (including consecutive JVM samples) pass two
+    unscoped lists. File comparisons opt out of their legacy set semantics.
+    """
+    a_meta = (a.get("snapshot") or {}).get("meta") or {}
+    b_meta = (b.get("snapshot") or {}).get("meta") or {}
+    a_entries, b_entries = a.get("entries", []), b.get("entries", [])
+    amap, a_duplicates, a_invalid = _index_entries(a_entries, _physical_dims(a_meta))
+    bmap, b_duplicates, b_invalid = _index_entries(b_entries, _physical_dims(b_meta))
+    # Ambiguous positions cannot safely be compared even in explicit raw mode.
+    positions = amap.keys() | bmap.keys()
+    positions.difference_update(a_duplicates, b_duplicates)
+    if machine:
+        keys = sorted(key for key in positions
+                      if (matches_machine(amap.get(key), machine, a_meta.get("profile"))
+                          or matches_machine(bmap.get(key), machine, b_meta.get("profile"))))
+    else:
+        keys = sorted(positions)
+    del positions
+    comparison = compare_scopes(
+        a_meta, b_meta, counts=(len(a_entries), len(b_entries)),
+        rows=(a_entries, b_entries),
+        one_sided=any(key not in amap or key not in bmap for key in keys),
+        duplicates={"a": len(a_duplicates), "b": len(b_duplicates)},
+        invalid={"a": a_invalid, "b": b_invalid}, allow_partial=allow_partial,
+    )
+    reasons = comparison["reasons"]
+    if machine and comparison["status"] == "comparable":
+        if not all(covers_snapshot_query(meta["scope"], machine, (), (), spatial=False, found=bool(keys))
+                   for meta in (a_meta, b_meta)):
+            comparison["status"] = "partial"
+            reasons.append("target_not_covered")
+    # Two legacy snapshots retain their v1.2 set diff, marked unknown. A known
+    # conflict (including a legacy dimension mismatch) still suppresses it.
+    legacy = preserve_legacy and comparison["legacy"] and reasons == ["missing_scope"]
+    uncertain = comparison["status"] != "comparable"
+    common_fields = bool(set(reasons) & {
+        "projection", "field_mismatch", "source_mismatch", "profile_mismatch", "invalid_scope",
+    })
+    comparison["unobserved_fields"] = 0
+    projected = comparison["projected_fields"]
+    visible_roots = set(projected or ())
+    visible_roots.update(name.split(".", 1)[0] for name in projected or ())
     changes = []
-    for key in sorted(set(amap) | set(bmap)):
+    for key in keys:
         before = amap.get(key)
         after = bmap.get(key)
         display = after or before or {}
@@ -135,47 +473,84 @@ def diff(a: dict, b: dict) -> dict:
             "pos": list(display.get("pos") or ()),
             "chunk": display.get("chunk"),
         }
-        if before is None:
-            record["status"] = "added"
+        if before is None or after is None:
+            if uncertain:
+                comparison["unobserved"]["b_only" if before is None else "a_only"] += 1
+                if not (legacy or allow_partial):
+                    continue
+                record["uncertain"] = True
+            record["status"] = "added" if before is None else "removed"
             record["machine"] = display.get("machine")
             changes.append(record)
             continue
-        if after is None:
-            record["status"] = "removed"
-            record["machine"] = display.get("machine")
-            changes.append(record)
-            continue
+        comparison["compared"] += 1
         field_changes = {}
         before_fields = before.get("fields") or {}
         after_fields = after.get("fields") or {}
-        for name in sorted(set(before_fields) | set(after_fields)):
-            old = before_fields.get(name)
-            new = after_fields.get(name)
-            if old == new:
+        if projected is not None:
+            # Compare the selected paths, not their containing dictionaries:
+            # projecting stored.fluid must not look like the loss of stored.items.
+            comparison["unobserved_fields"] += len(
+                (before_fields.keys() | after_fields.keys()) - visible_roots
+            )
+            names = projected
+        elif common_fields:
+            names = before_fields.keys() & after_fields.keys()
+            comparison["unobserved_fields"] += len(before_fields.keys() ^ after_fields.keys())
+        else:
+            names = before_fields.keys() | after_fields.keys()
+            field_changes.update(preview_changes(before, after, comparison))
+        for name in sorted(names):
+            if projected is None:
+                old = before_fields.get(name)
+                new = after_fields.get(name)
+            else:
+                old = resolve_field({"fields": before_fields}, name)
+                new = resolve_field({"fields": after_fields}, name)
+                if old is None or new is None:
+                    comparison["unobserved_fields"] += int(old != new)
+                    continue
+            if old == new and isinstance(old, bool) == isinstance(new, bool):
                 continue
             delta = None
-            if isinstance(old, (int, float)) and isinstance(new, (int, float)):
-                delta = new - old
+            if type(old) in (int, float) and type(new) in (int, float):
+                # Two valid, finite values can still overflow a float delta.
+                try:
+                    delta = new - old
+                except OverflowError:
+                    delta = None
+                if isinstance(delta, float) and not math.isfinite(delta):
+                    delta = None
             field_changes[name] = {"before": old, "after": new, "delta": delta}
+        for name, values in field_changes.items():
+            parent, dot, child = name.partition(".")
+            if (dot and parent in field_changes
+                    and _mirrored_child(field_changes[parent], values, child)
+                    and _has_compound(before, a_meta.get("profile"), parent)
+                    and _has_compound(after, b_meta.get("profile"), parent)):
+                values["alias_of"] = parent
         old_dirty = before.get("chunk_modified")
         new_dirty = after.get("chunk_modified")
         if old_dirty is not None and new_dirty is not None and old_dirty != new_dirty:
             field_changes["chunk_modified"] = {"before": old_dirty, "after": new_dirty, "delta": None}
-        machine_changed = before.get("machine") != after.get("machine")
+        old_id, new_id = machine_id(before), machine_id(after)
+        id_changed = old_id is not None and new_id is not None and old_id != new_id
+        machine_changed = id_changed or before.get("machine") != after.get("machine")
         if field_changes or machine_changed:
             record["status"] = "changed"
             record["machine"] = after.get("machine")
             record["fields"] = field_changes
             if machine_changed:
+                record["identity_changed"] = True
                 record["machine_before"] = before.get("machine")
                 record["machine_after"] = after.get("machine")
+                if id_changed:
+                    record.update(machine_id_before=old_id, machine_id_after=new_id)
             changes.append(record)
-    a_meta = (a.get("snapshot") or {}).get("meta") or {}
-    b_meta = (b.get("snapshot") or {}).get("meta") or {}
     meta_diff = {
         key: {"a": a_meta.get(key), "b": b_meta.get(key)}
         for key in sorted(set(a_meta) | set(b_meta))
-        if a_meta.get(key) != b_meta.get(key)
+        if key != "scope" and a_meta.get(key) != b_meta.get(key)
     }
     return {
         "a": {
@@ -189,8 +564,106 @@ def diff(a: dict, b: dict) -> dict:
             "meta": b_meta,
         },
         "meta_diff": meta_diff,
+        "comparison": comparison,
         "changes": changes,
     }
+
+
+def preserve_machine_identity(fields, te, machine, extractor):
+    """Keep the plugin payload and the original numeric selector, even outside GT."""
+    if getattr(extractor, "builtin", False) or type(te.get("mID")) is not int:
+        return fields
+    fields = dict(fields, mID=te["mID"])
+    if machine is not None:
+        fields.update(machineCategory=machine.category, machineClass=machine.class_name)
+    return fields
+
+
+def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, aliases=()) -> bool:
+    from ..machines import canonical_machine_name, registry
+    wanted = canonical_machine_name(text)
+    if not wanted or wanted in ("all", "*"):
+        return True
+
+    def normalise(value):
+        return "".join(ch for ch in str(value).lower() if ch.isalnum())
+
+    if wanted.removeprefix("-").isdecimal():
+        return type(te.get("mID")) is int and te["mID"] == int(wanted)
+    if wanted in ("multiblock", "machine", "hatch", "pipe", "storage", "other"):
+        category = machine.category if machine is not None else te.get("machineCategory")
+        return category == wanted
+    if wanted.casefold() in registry().ambiguous_names:
+        if machine is not None:
+            return wanted in (machine.label, machine.class_name, machine.class_name.rsplit(".", 1)[-1])
+        return wanted in (extractor_name, te.get("machineClass"), te.get("machineName"))
+    candidates = {extractor_name.casefold()}
+    candidates.update(alias.casefold() for alias in aliases if isinstance(alias, str))
+    if machine is not None:
+        candidates.update({
+            machine.label.casefold(),
+            machine.class_name.casefold(),
+            machine.class_name.split(".")[-1].casefold(),
+            machine.category.casefold(),
+        })
+        if machine.display:
+            candidates.add(machine.display.casefold())
+        if machine.display_zh:
+            candidates.add(machine.display_zh.casefold())
+    legacy = te.get("machineName")
+    if isinstance(legacy, str):
+        candidates.add(legacy.casefold())
+    mte_id = te.get("mID")
+    if isinstance(mte_id, int):
+        candidates.add(str(mte_id))
+    if wanted in candidates:
+        return True
+    if wanted.casefold() in registry().exact_names:
+        return False
+    # Accept the historical short names too: "QuantumComputer" should select
+    # MTEQuantumComputer, and "turbine" every turbine class.
+    needle = normalise(wanted)
+    if not needle:
+        return False
+    return any(needle in normalise(candidate) for candidate in candidates)
+
+
+def matches_machine(entry, wanted, profile=None):
+    """Apply scan's ID, label, class, translation and short-name matching to a saved row."""
+    if not entry:
+        return False
+    fields = entry.get("fields") or {}
+    label = entry.get("machine") or ""
+    if "mID" not in fields and isinstance(fields.get("raw"), dict):
+        fields = {**fields, "mID": fields["raw"].get("mID")}
+    if not wanted or wanted.strip().removeprefix("-").isdecimal():
+        return _matches_machine_filter(wanted, None, label, fields)
+
+    from ..machines import registry
+    catalog = registry()
+    if isinstance(profile, str):
+        profile = catalog.profile_named(profile)
+    elif not hasattr(profile, "machine_for_id"):
+        profile = None
+    aliases = [fields.get(key) for key in (
+        "machineDisplay", "machineDisplayZh", "machineCategory", "machineClass",
+    )]
+    # A numeric ID may identify a different class in another pack. Match the
+    # saved identity before borrowing names from an installed profile.
+    resolved = None
+    for pack in ([profile] if profile else reversed(catalog.profiles)):
+        machine = pack.machine_for_id(fields.get("mID")) if type(fields.get("mID")) is int else None
+        if machine and (label in (machine.label, machine.class_name)
+                        or fields.get("machineClass") == machine.class_name):
+            resolved = machine
+            break
+        machine = pack.machine_for_class(label)
+        if machine and not machine.factory:
+            resolved = machine
+            break
+    if resolved is not None:
+        aliases.append("GTMachineProfile")
+    return _matches_machine_filter(wanted, resolved, label, fields, aliases)
 
 
 def collect(
@@ -199,43 +672,192 @@ def collect(
     extractor_for,
     machine_filter: Optional[str] = None,
     limit: Optional[int] = None,
-    needle: bytes = None,
+    needle: ChunkNeedle = None,
     jobs: int = 1,
     filter_rules=None,
     include_fallback: bool = False,
     stats=None,
     cancel=None,
     progress=None,
+    report: dict = None,
+    dimension_progress=None,
+    bounds=None,
 ) -> Snapshot:
-    """Walk a world and collect every tile entity matched by an extractor."""
-    snapshot = Snapshot(source=str(world.path), world_name=world.name)
-    count = 0
-    from .world import iter_tile_entities
+    """Walk a world and collect every tile entity matched by an extractor.
 
-    for dim, chunk_x, chunk_z, te in iter_tile_entities(
-        world, dims, needle=needle, jobs=jobs, stats=stats, cancel=cancel,
-        progress=progress,
-    ):
-        extractor = extractor_for(te)
-        if extractor is None:
-            continue
-        if not include_fallback and extractor.name == "GTMachine":
-            continue
-        if machine_filter and extractor.name.lower() != machine_filter.lower():
-            continue
-        fields = extractor.extract(te)
-        entry = make_entry(
-            dim,
-            (chunk_x, chunk_z),
-            (te.get("x"), te.get("y"), te.get("z")),
-            extractor.name,
-            fields,
-        )
+    ``include_fallback=False`` keeps only real multiblocks; single machines and
+    hatches are available with ``--all``.
+
+    Resolve a machine once and pass the result to its extractor. If a save
+    lacks version metadata, earlier candidates may need re-evaluation when
+    machine evidence selects a profile. Never pre-read a later region just
+    to infer the version of a limited result.
+    """
+    from ..machines import (
+        canonical_machine_name, finish_profile_detection, gt_identity, prepare_scan_profile,
+        registry, resolve_machine, scan_report, scan_scope,
+    )
+
+    snapshot = Snapshot(source=str(world.path), world_name=world.name)
+    wanted = canonical_machine_name(machine_filter)
+    names = [rule[0] for rule in (filter_rules or ())]
+    selection = Selection(names, filter_rules)
+    provisional = Selection(names, filter_rules)
+    tentative_ids = set()
+    positions = _CandidatePositions()
+    pending_positions = _CandidatePositions()
+    # An explicit --mte/--machine filter is the user saying "I want this one",
+    # so it overrides the default multiblocks-only gate (otherwise asking for a
+    # hatch silently returns nothing).
+    explicit = bool(wanted and wanted.lower() not in ("all", "*"))
+
+    def rows():
+        # A capped walk must not enqueue the remaining regions speculatively.
+        options = dict(needle=needle, jobs=1 if limit else jobs, stats=stats, cancel=cancel)
+        # Unknown versions can depend on votes outside the requested box.
+        # Once pinned by the caller or level.dat, unrelated chunks are irrelevant.
+        if bounds is not None and not detecting:
+            options["bounds"] = bounds
+        if dimension_progress is None:
+            yield from iter_tile_entities(world, dims, progress=progress, **options)
+            return
+        for index, dim in enumerate(dims):
+            def update(done, total, index=index, dim=dim):
+                fraction = (index + done / max(1, total)) / len(dims)
+                dimension_progress(fraction, dim, len(snapshot.entries))
+
+            yield from iter_tile_entities(world, [dim], progress=update, **options)
+            update(1, 1)
+
+    def possibly_inside(te):
+        # Known coordinates can rule a row out. Unknown ones must still
+        # reach the target and position audit before dropping the row.
+        for index, axis in enumerate(("x", "y", "z")):
+            value = te.get(axis)
+            if (type(value) is int or type(value) is float and value.is_integer()) and not (
+                    bounds[index] <= value <= bounds[index + 3]):
+                return False
+        return True
+
+    def entry_for(row, machine, profile, *, replayable=False):
+        dim, chunk_x, chunk_z, te = row
+        try:
+            extractor = extractor_for(te, machine, profile)
+        except TypeError:
+            # Third-party callable that only accepts the tile entity.
+            extractor = extractor_for(te)
+        target = extractor is not None and (
+            not wanted or _matches_machine_filter(wanted, machine, extractor.name, te))
+        if target and not include_fallback and not explicit:
+            if machine is not None and machine.category != "multiblock":
+                target = False
+            if machine is None and extractor.name == "GTMachine":
+                target = False
+        if report is not None:
+            valid = (pending_positions if replayable else positions).observe(dim, te, target)
+        elif bounds is not None:
+            valid = _valid_position(dim, (te.get("x"), te.get("y"), te.get("z")))
+        if not target:
+            return None
+        if bounds is not None and not valid:
+            return None
+        label = (machine.label if machine is not None and getattr(extractor, "builtin", False)
+                 else extractor.name)
+        fields = extractor.extract_resolved(te, machine, profile)
+        if fields is None:
+            fields = extractor.extract(te)
+        fields = preserve_machine_identity(fields, te, machine, extractor)
+        entry = make_entry(dim, (chunk_x, chunk_z), (te.get("x"), te.get("y"), te.get("z")),
+                           label, fields)
+        if report is not None:
+            (provisional if replayable else selection).observe(entry)
         if filter_rules and not entry_matches(entry, filter_rules):
-            continue
-        snapshot.entries.append(entry)
-        count += 1
-        if limit is not None and count >= limit:
-            break
-    snapshot.entries.sort(key=lambda entry: (dimension_key(entry.get("dim")), tuple(entry.get("pos") or ())))
+            return None
+        return entry
+
+    with scan_scope(), tempfile.SpooledTemporaryFile(max_size=_PROFILE_BUFFER_BYTES) as history:
+        detecting = prepare_scan_profile(world)
+        pending = []
+        for row in rows():
+            te = row[3]
+            selected = bounds is None or possibly_inside(te)
+            if not selected and not detecting:
+                continue
+            machine, profile = resolve_machine(te)
+            candidate = detecting and type(te.get("mID")) is int and gt_identity(te)
+            if candidate:
+                if report is not None and selected:
+                    tentative_ids.add(te["mID"])
+                # Include earlier filter misses too. A name may change when
+                # evidence from another dimension pins the pack. Only the
+                # primitive NBT rows we encode here are ever unmarshalled.
+                if selected:
+                    pending.append(history.write(marshal.dumps(row)))
+                if finish_profile_detection():
+                    detecting = False
+                    snapshot.entries.clear()
+                    # Replay can change both the label and the available fields.
+                    # Keep non-GT plugin observations, discard provisional GT ones.
+                    provisional = Selection(names, filter_rules)
+                    pending_positions = _CandidatePositions()
+                    history.seek(0)
+                    for item in pending:
+                        if cancel is not None and cancel.is_set():
+                            raise ScanCancelled()
+                        if isinstance(item, int):
+                            original = marshal.loads(history.read(item))
+                            entry = entry_for(original, *resolve_machine(original[3]))
+                        else:
+                            entry = item
+                        if entry is not None:
+                            snapshot.entries.append(entry)
+                        if limit and len(snapshot.entries) >= limit:
+                            break
+                    pending.clear()
+                    history.close()
+                    if limit and len(snapshot.entries) >= limit:
+                        break
+                    continue
+            if not selected:
+                continue
+            entry = entry_for(row, machine, profile, replayable=candidate)
+            if entry is not None:
+                if detecting and not candidate:
+                    # Preserve non-GT plugin results without calling them twice.
+                    pending.append(entry)
+                snapshot.entries.append(entry)
+            if limit and len(snapshot.entries) >= limit:
+                break
+        # Captured before the scope closes: end_scan() clears the auto-detection
+        # state, so reading the report afterwards would always be empty.
+        if report is not None:
+            report.update(scan_report())
+            report["selection"] = selection.summary(provisional)
+            # An ID common to several versions need not be ambiguous: only
+            # different identities make a tie consequential for selection.
+            ambiguous_ids = []
+            if detecting and report.get("ambiguous"):
+                profiles = registry().profiles
+                for mid in tentative_ids:
+                    variants = {(machine.class_name, machine.label) for pack in profiles
+                                if (machine := pack.machine_for_id(mid)) is not None}
+                    if len(variants) > 1:
+                        ambiguous_ids.append(mid)
+            report["ambiguous_ids"] = sorted(ambiguous_ids)
+            report["resolved"] = int(report.get("resolved") or 0) + len(snapshot.entries)
+    snapshot.entries.sort(key=_entry_sort_key)
+    if report is not None:
+        report["duplicates"], report["invalid"] = positions.issues(pending_positions)
     return snapshot
+
+
+def _entry_sort_key(entry):
+    """Stable ordering that tolerates missing/mistyped coordinates."""
+    position = entry.get("pos") or ()
+    parts = []
+    for value in position:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            parts.append((0, value))
+        else:
+            parts.append((1, str(value)))
+    return dimension_key(entry.get("dim")), tuple(parts)

@@ -81,3 +81,12 @@ def dimension_key(label) -> Tuple[str, object]:
     if dimension_id is not None:
         return ("id", dimension_id)
     return ("label", str(label).lower())
+
+
+def ambiguous_dimensions(requested, folders):
+    """An exact physical folder wins. A bare alias must identify one folder."""
+    folders = set(folders)
+    return list(dict.fromkeys(
+        name for name in requested if name not in folders and
+        sum(dimension_key(name) == dimension_key(folder) for folder in folders) > 1
+    ))

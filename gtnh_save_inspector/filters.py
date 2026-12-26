@@ -8,9 +8,13 @@ combined with AND.
 
 from __future__ import annotations
 
+import math
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, Optional, Tuple
 
 OPERATORS = ("<=", ">=", "!=", "==", "=", "<", ">")
+_OPERATOR = re.compile("|".join(map(re.escape, OPERATORS)))
 
 
 def _coerce(text: str):
@@ -22,23 +26,31 @@ def _coerce(text: str):
     except ValueError:
         pass
     try:
-        return float(text)
-    except ValueError:
+        return Decimal(text)
+    except InvalidOperation:
         pass
-    return text.strip("\"'")
+    return text
 
 
 def parse_where(expression: str) -> Tuple[str, str, object]:
     """Parse ``FIELD OP VALUE`` into (field, operator, expected)."""
-    for operator in OPERATORS:
-        index = expression.find(operator)
-        if index <= 0:
-            continue
-        field = expression[:index].strip()
-        raw = expression[index + len(operator) :].strip()
-        if not field:
-            continue
-        return field, operator, _coerce(raw)
+    # Split on the first operator, preferring the longest at that position.
+    # A quoted value can itself contain operators or be the empty string.
+    op = _OPERATOR.search(expression) if isinstance(expression, str) else None
+    if op:
+        field = expression[:op.start()].strip()
+        raw = expression[op.end():].strip()
+        if field and "!" not in field and raw:
+            quoted = raw[0] in "\"'"
+            valid = (len(raw) >= 2 and raw[-1] == raw[0] if quoted
+                     else raw[0] not in "<>=!" and not _OPERATOR.search(raw))
+            if valid:
+                value = raw[1:-1] if quoted else _coerce(raw)
+                if isinstance(value, Decimal) and (not value.is_finite() or not math.isfinite(float(value))):
+                    raise ValueError("invalid --where expression %r (number must be finite)" % expression)
+                if op.group() in ("<", "<=", ">", ">=") and type(value) not in (int, Decimal):
+                    raise ValueError("invalid --where expression %r (expected a numeric threshold)" % expression)
+                return field, op.group(), value
     raise ValueError(
         "invalid --where expression %r (expected FIELD OP VALUE, e.g. progress>0)" % expression
     )
@@ -48,28 +60,81 @@ def parse_filters(expressions: Optional[Iterable[str]]) -> List[Tuple[str, str, 
     return [parse_where(expression) for expression in expressions or []]
 
 
+def normalize_measurements(entry):
+    """Preserve gaps and preview metadata, including in saved evidence."""
+    missing = set(entry.get("invalid_fields") or ())
+
+    def clean(value, path):
+        if type(value) is float and not math.isfinite(value):
+            missing.add(path)
+            return None
+        if isinstance(value, (dict, list, tuple)):
+            result = value
+            data = value.items() if isinstance(value, dict) else enumerate(value)
+            for key, child in data:
+                if type(child) not in (float, dict, list, tuple):
+                    continue
+                fixed = clean(child, ("%s.%s" % (path, key)) if path else str(key))
+                if fixed is not child:
+                    if result is value:
+                        result = value.copy() if isinstance(value, dict) else list(value)
+                    result[key] = fixed
+            return result
+        return value
+
+    fields = entry.get("fields")
+    if fields:
+        if isinstance(fields.get("_preview_hashes"), dict):
+            fields = fields.copy()
+            entry["preview_hashes"] = fields.pop("_preview_hashes")
+        entry["fields"] = clean(fields, "")
+    if missing:
+        entry["invalid_fields"] = sorted(missing)
+    return entry
+
+
+def field_path(fields, field):
+    """Find the actual keys, including GT keys with dots inside a container."""
+    path = []
+    while isinstance(fields, dict):
+        if field in fields:
+            return tuple(path + [field])
+        part, dot, field = field.partition(".")
+        if not dot or part not in fields:
+            break
+        path.append(part)
+        fields = fields[part]
+    return None
+
+
 def resolve_field(entry: dict, field: str):
     if field in entry:
         return entry[field]
     value = entry.get("fields") or {}
     if field in value:
         return value[field]
-    for part in field.split("."):
-        if isinstance(value, dict) and part in value:
-            value = value[part]
-        else:
-            return None
+    path = field_path(value, field)
+    if not path:
+        return None
+    for part in path:
+        value = value[part]
     return value
 
 
 def _compare(actual, operator: str, expected) -> bool:
-    if actual is None:
+    if actual is None or (type(actual) is float and not math.isfinite(actual)):
         return False
+    if (type(actual) is bool) != (type(expected) is bool):
+        return operator == "!="
+    if type(expected) in (int, Decimal) and type(actual) is float:
+        # Use the decimal spelling seen in JSON. Integer readings compare
+        # directly to Decimal, without a lossy conversion to double.
+        actual = Decimal(str(actual))
     if operator in ("=", "=="):
         return actual == expected
     if operator == "!=":
         return actual != expected
-    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+    if type(actual) in (int, float, Decimal) and type(expected) in (int, float, Decimal):
         if operator == "<":
             return actual < expected
         if operator == "<=":
@@ -82,10 +147,15 @@ def _compare(actual, operator: str, expected) -> bool:
 
 
 def matches(entry: dict, rules) -> bool:
+    matched = True
     for field, operator, expected in rules:
-        if not _compare(resolve_field(entry, field), operator, expected):
-            return False
-    return True
+        actual = resolve_field(entry, field)
+        if (operator in ("<", "<=", ">", ">=") and actual is not None
+                and type(actual) not in (int, float, Decimal)):
+            raise ValueError("field %r cannot be ordered numerically" % field)
+        if not _compare(actual, operator, expected):
+            matched = False
+    return matched
 
 
 def filter_entries(entries: List[dict], rules) -> List[dict]:

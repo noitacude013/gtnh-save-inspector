@@ -4,23 +4,52 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-Available in **v1.0**.
+**v1.3** uses Agent 15 and protocol 16. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+
+## Sampling budget and what gets sampled
+
+The agent's `--max` value is a budget for the machines it **emits**, not for the tile entities it
+walks. Unless `--all` (or an explicit `--machine`) is given, pipes, cables and hatches are skipped
+inside the JVM before the budget is consumed — a base with thousands of cables would otherwise
+exhaust it long before a single multiblock controller was reached. An explicit `--machine` always
+wins over that pre-filter, so `--machine MTEHatchInput` really returns the hatches.
+
+The six category names work with `probe dump` and `probe watch`. For example,
+`--machine "hatch,15410"` accepts hatches or the specified ID. Use `--all`,
+`--machine all` or `--machine "*"` to select every category.
+
+Each attach creates its own session inside the agent. Attaching again (a reconnect, or `probe te` /
+`probe chunk` while a watch is running) invalidates the previous session, so a slow old sampler can
+no longer append stale samples to the new output file or close it.
+
+Fluid stacks are reported by `getName()` — the value Forge writes into a save — so a live fluid
+matches the offline snapshot instead of differing only by `fluid.tile.` prefixes. Multiblocks that
+keep their state in a small delegate object (`*Data`, `*Handler`, `*State`, ...) are expanded one
+bounded level, so those machines have live fields at all; the expansion is namespace-gated and
+capped, and can be turned off with `delegates=false` in the agent arguments.
 
 ## Requirements
 
 - A **JDK 11+** `java` executable (the attach API lives in `jdk.attach`). The game itself may run on
-  any supported Java version.
+  any supported Java version; GTNH 2.9.0 runs on Java 25.
+- The attach helper tries the configured java first and then every other installed JDK 11+ (the
+  full EXE bundles JDK 17), so a version mismatch on one runtime does not block the probe.
 - The game must be running (ideally in a world; on the title screen there is no server and the probe
   reports `no-server`).
 
 ## Usage
+
+To test the whole probe workflow without a game, run `python scripts/check_live_fixture.py`
+from a checkout. Put both `javac` and `java` from a JDK 11+ on PATH. The script compiles
+test doubles in a temporary folder, starts its own JVM and attaches the existing agent
+only to that PID. It uses an anonymous save and checks that the sampler threads stop.
 
 ```bash
 # one sample, then detach
 gtnh-inspect probe dump --pid 12345 --machine MTEEyeOfHarmony
 
 # stream samples every second until Ctrl+C
-gtnh-inspect probe watch --pid 12345 --interval 1000 --machine MTEEyeOfHarmony
+gtnh-inspect probe watch --pid 12345 --interval 1000 --timeout 0 --machine MTEEyeOfHarmony
 
 # only print machines whose fields changed (with numeric deltas)
 gtnh-inspect probe watch --pid 12345 --changes
@@ -57,43 +86,101 @@ All probe commands accept `--java /path/to/jdk/bin/java` if the right JDK is not
 machine types — useful to find which dimension and machine class to watch. `probe dump` prints a
 table (or `--json`); `probe watch` prints one table per sample and `--detail` gives the full field
 block. `--dim <id>` (repeatable) limits sampling to those dimensions and `--max N` caps machines per
-sample (default 500). `--machine` matches Java class names exactly, by prefix or by suffix, so
-`--machine MTEPurificationUnit` matches every waterline unit class. Both accept `--interval` (ms) and `--timeout` (seconds).
+sample (default 500). `--machine` accepts numeric IDs, registered names and class filters.
+For example, `--machine MTEPurificationUnit` selects waterline unit classes.
+Both commands accept `--timeout` in seconds. Only `watch` accepts `--interval` in milliseconds.
 `--world <save>` maps the JVM's numeric dimension ids to save folder names (otherwise entries use
 `DIM_<id>`), and `--save <file>` writes the sample as a regular snapshot for `diff`.
 `probe dump/watch` hide fallback `GTMachine` entries by default so live and offline `scan`
 select the same machines; add `--all` to include hatches/buses.
 `--where "progress>0"` filters entries by field (repeatable, AND) for `probe dump` and
-`probe watch`.
+`probe watch`. Both `--where` and `--until` require a field, one comparison
+operator and a value. Quote a string inside the expression to match an empty
+string or a value containing an operator, for example `--where 'label="A=B"'`.
+The CLI checks filters and numeric limits before attaching. Keep the snapshot
+path (`--save`) separate from the raw JSONL stream (`--out`) and its `.log` file.
+
+### Automated checks
+
+```bash
+gtnh-inspect probe watch --pid 12345 --machine 15410 --dim 180 --until "progress>0" --require-match --samples 10 --timeout 30 --jsonl --save hit.json --history frames.jsonl --report verdict.json
+```
+
+With `--require-match`, one unambiguous witness must satisfy every `--until` rule
+in the same frame. The matched frame is emitted before exit. A timeout with too few
+requested samples, absent targets, or an interrupted watch can leave the test inconclusive.
+
+| Exit | Verdict | Meaning |
+|---|---|---|
+| 0 | PASS | A valid target met the condition |
+| 1 | FAIL | Adequate observations, condition never met |
+| 2 | ERROR | Invalid input, attachment or execution error |
+| 3 | INCONCLUSIVE | The evidence cannot decide the test |
+
+`--save` writes a snapshot of the last selected machines or the matched witnesses.
+Check the report before treating a file as a hit. `--history` appends complete sampled
+frames before `--where` and `--fields`. `--out` appends the raw agent stream. Use
+separate file paths. `--jsonl` includes frames with zero changes.
+
+Without `--require-match`, `--until` controls when to stop. A timeout or external stop
+with no frames or fewer than requested returns 1. An observed data gap can return 3.
+`--timeout 0` disables the time limit.
+An explicit stop and a newer session can both produce `stopped_or_superseded`.
+
+The probe sees loaded chunks only. Use an offline scan to verify absence.
+The agent reports unloaded requested dimensions in `missingDims` and failed
+reads in `failedDims`. Reports use `scope.missing_dims` and `scope.failed_dims`.
+A mixed loaded/unloaded dump returns visible rows and exits 3. An entirely
+unloaded request keeps the no-target exit code 1 for `dump` and 3 for
+`watch --require-match`. A missed condition after a read failure or a server interruption
+is inconclusive. A valid observed match can still prove that a condition occurred.
+
+When a sample reaches the cap, changes are compared only at reliable shared
+positions. `--min-delta` affects numbers. Boolean switches remain visible.
 
 ## What it samples
 
 For every GregTech `BaseMetaTileEntity` in the loaded worlds:
 
-- machine class (simple name), dimension id, block position, chunk coordinates
-- `chunkModified` — `Chunk.isModified` of the machine's chunk
-- primitive/enum/String fields of the meta tile entity (up to 120 per machine), including
-  `mProgresstime`, `mMaxProgresstime`, `mTotalRunTime`, `mLastWorkingTick`, `mEfficiency`, `mEUT`, ...
-- `shutDownReason` / `checkRecipeResult` as `{"key": ...}`
-- `BigInteger` fields as decimal strings (the Python side converts them back to ints)
+- machines **and** pipes (`BaseMetaTileEntity` / `BaseMetaPipeEntity`)
+- numeric meta tile id (`getMetaTileID`), simple **and** fully qualified class name
+- dimension id, block position, chunk coordinates, `chunkModified`
+- primitive/enum/String/BigInteger/primitive-array fields from **both** the meta tile entity and
+  its backing tile entity, so `mActive`, `mWorks`, `mStoredEnergy`, `mOwnerName`, `mFacing`, `mMuffler` and the
+  shutdown reason are present (they live on `BaseMetaTileEntity`, not on the MTE)
+- `shutDownReason` (from `lastShutDownReason` too) / `checkRecipeResult` as `{"key": ...}`
+- TecTech `Parameters$Group$ParameterOut` values (e.g. the quantum computer's available computation)
 - stored fluids from `validFluidMap` as `stored.<fluid>`
 - `mInventory` summary (`slots`, `slotsUsed`, `itemCount`, first items) and FluidStack fields
-  (`{"fluid": ..., "amount": ...}`)
 
-The Python side maps Java field names onto the same pseudo-NBT keys the offline extractors use
-(`gtnh_save_inspector/live/convert.py`), so `show`/`scan`/`diff`-style formatting is shared.
+The Python side resolves the machine from the same profile the offline path uses and runs the same
+schema extractor, so a live sample and a save scan produce identical field names
+(`gtnh_save_inspector/live/convert.py`).
 
 ## How it works
 
-1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe.jar`) and attach helper
+1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-15.jar`) and attach helper
    (`live/agent/attach/AttachMain.class`).
 2. It runs `java --add-modules jdk.attach -cp <attach dir> AttachMain <pid> <agent.jar> <args>`.
-3. The agent starts a daemon thread: finds `MinecraftServer` through
+   Long or non-ASCII options travel in a temporary UTF-8 file. The `file64=`
+   argument contains its encoded path. The agent reads the file during attach.
+   If Windows holds the file open, cleanup retries for up to two seconds.
+3. The agent starts a daemon thread: finds every loaded copy of `MinecraftServer` through
    `Instrumentation#getAllLoadedClasses()` (never `Class.forName`, which breaks under modded class
-   loaders), walks the loaded worlds and tile entities by reflection, and appends one JSON line per
-   sample to the output file.
-4. The CLI tails that file and prints samples. Stopping is file-based: the CLI creates
-   `<tmp>/gtnh-save-inspector/probe-<pid>.stop`, which the agent checks each iteration.
+   loaders; GTNH 2.9.0's `RfbSystemClassLoader` can expose more than one), walks the loaded worlds
+   and tile entities by reflection, and appends one JSON line per sample to the output file.
+4. Readers consume complete UTF-8 lines. Each attach has a unique stop flag.
+   Raw JSONL records carry an internal `_session` tag derived from that flag. A
+   reader starts at the original file size and uses only its own session, so
+   successive clients can append to the same `--out` log. An active session
+   ignores untagged records, including stop acknowledgements. The tag is
+   removed from the CLI and GUI results.
+5. The sampler writes a terminal `done` or `stopped` record even when another
+   client takes over. It closes its streams and removes its stop flag. A slow
+   stop leaves the request in place. The GUI continues polling until it sees
+   confirmation or the JVM exits. A superseded inspection leaves the newer
+   watch running. The standalone `probe stop` command uses the shared
+   `probe-<pid>.stop` file.
 
 If you **rebuild the agent while the game is running**, the JVM keeps the previously loaded
 `LiveProbeAgent` class; restarting the game is required to load a new build (or use a new agent
@@ -103,30 +190,35 @@ inherit a previous `--machine`/`--samples` filter.
 Agent arguments are a semicolon-separated list:
 
 ```text
-out=<jsonl path>;stop=<stop flag path>;interval=<ms>;filter=<class>[,<class>...];samples=<n>;log=<path>
+out=<jsonl path>;stop=<stop flag path>;interval=<ms>;filter=<class>[,<class>...];samples=<n>;log=<path>;maxfields=<n>
 ```
 
 ## Safety
 
 - The probe **never writes to the world save** and never retransforms classes.
-- It is read-only reflection; the only side effect is a JSONL file under the temp directory.
+- The agent reads live data and writes local sample, log and session files. It leaves world data unchanged.
 - If a future experiment needs to modify state (e.g. forcing `Chunk.isModified`), it must live in a
   separate, clearly marked build with an explicit opt-in flag.
 
 ## Limitations
 
-- Dimension labels: without `--world`, live entries use `DIM_<id>`. `diff` normalises
-  `PERSONAL_DIM_180`, `DIM180` and `DIM_180` to the same numeric id, so cross offline/live
-  diffs work; pass `--world <save>` to print save-folder names directly.
-- Only GregTech meta tile entities are sampled; other mods' tile entities are ignored.
-- `--machine` filters by Java simple class name (`MTEEyeOfHarmony`); `--machine GTMultiblock` means
-  "no filter".
+- Without `--world`, live entries use `DIM_<id>`. `diff` normalises `PERSONAL_DIM_180`,
+  `DIM180` and `DIM_180` to the same numeric ID. An offline/live comparison has
+  different coverage. Compare shared coordinates and check `comparison.reasons`.
+- Sampling covers GregTech meta tile entities in loaded chunks. A missing row alone
+  cannot prove a block was removed.
+- With no machine filter, the default is multiblocks. Use `--all` to include single
+  machines, hatches, buses and pipes.
 - Sampling walks loaded tile entity lists, so on very large bases the cost is proportional to the
-  number of loaded tile entities (one walk per interval).
+  number of loaded tile entities (one walk per interval). The list is copied defensively and the
+  copy is retried when the server thread mutates it, instead of dropping the whole world's sample.
+- The per-object field cap is 400 (`maxfields=`); complex multiblocks such as the Eye of Harmony
+  exceed 120. If a machine exceeds the cap the log records it, and the profile-driven extractor
+  still reports every persisted field offline.
 
 ## Agent class versioning
 
-The agent class and jar are versioned (`LiveProbeAgent3` / `live-probe-3.jar`). A running
+The agent class and jar are versioned (`LiveProbeAgent15` / `live-probe-15.jar`). A running
 game keeps the first class it loaded, so bumping the version is what lets a fixed agent load
 without restarting Minecraft. Bump both names in `agents/java/`, `agents/build.ps1`,
 `agents/build.sh` and `gtnh_save_inspector/live/attach.py` when changing the agent.

@@ -6,13 +6,19 @@ The inspector never uploads anything and never modifies a world. Everything runs
 
 - World name, dimension names and block coordinates
 - Machine types and machine state (progress, run times, stored fluids, ...)
-- With `dump`: raw TileEntity NBT, which may include owner UUIDs, custom names and item data
+- Raw TileEntity NBT can include owner UUIDs, custom names and item data
+- Reports and copied commands can include local paths, PIDs, coordinates and samples
+- A `--history` file contains samples from before display filters and field selection
+- Fingerprints can link snapshots from the same world seed, plugin source or omitted
+  preview values. Treat them as identifying metadata when sharing files.
 
 ## Sharing a snapshot in a bug report
 
 That is often exactly what a maintainer needs, but strip what you do not want public:
 
-- Prefer `show` / `scan --mte <type>` over `dump`; they expose only the machine fields.
+- Use `show --fields progress,max` or `scan --machine <type> --fields progress,max` to limit the displayed values.
+- Check the file separately. `--out` snapshots and `--save` keep fields hidden on screen.
+- Keep the GUI token and launch URL private.
 - Remove or replace the world name if it is identifying.
 - Review coordinates before posting: they reveal base layouts.
 - `dump` output can contain owner UUIDs — do not post raw dumps without checking.

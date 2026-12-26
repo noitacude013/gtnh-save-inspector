@@ -9,7 +9,7 @@ from gtnh_save_inspector.cli.main import main
 from gtnh_save_inspector.core.world import open_world
 
 from tests._build import gzipped, nbt_root
-from tests.test_region import TAG_COMPOUND, chunk_nbt
+from tests.test_region import chunk_nbt
 
 import struct
 import zlib
@@ -35,6 +35,7 @@ EOH_TE = {
     "x": 1,
     "y": 49,
     "z": 2,
+    "mID": 15410,
     "mProgresstime": 29178,
     "mMaxProgresstime": 39850,
     "mTotalRunTime": 9256780,

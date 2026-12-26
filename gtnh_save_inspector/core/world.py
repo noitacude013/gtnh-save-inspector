@@ -6,12 +6,72 @@ import os
 import re
 import threading
 import zipfile
-from typing import Dict, Iterable, List, Optional, Tuple
+from functools import cached_property
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 from . import nbt
 from .region import RegionFile, level_of, tile_entities_of
 
-REGION_RE = re.compile(r"(?P<dir>.+?)/region/r\.(?P<rx>-?\d+)\.(?P<rz>-?\d+)\.mca$")
+REGION_DIR_RE = re.compile(r"(?:(?P<dir>.+)/)?region/")
+REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca")
+ChunkNeedle = Union[bytes, Tuple[bytes, ...]]
+
+
+def inside_world(directory) -> bool:
+    """Check a destination before creating folders, including linked parents."""
+    root = Path(directory).resolve()
+    return any((path / "level.dat").is_file() for path in (root, *root.parents))
+
+
+def validate_output_name(path) -> None:
+    """Reject names Win32 would reinterpret, even before the file exists."""
+    if os.name != "nt":
+        return
+    name = Path(path)
+    for part in name.parts:
+        if part in (name.anchor, ".."):
+            continue
+        if (part.endswith((".", " ")) or ":" in part
+                or re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", part.split(".")[0])):
+            raise ValueError("ambiguous Windows output path: %s" % path)
+
+
+def protected_world_path(path) -> bool:
+    """Protect game data from both atomic replacement and append operations."""
+    target = Path(path)
+    resolved = target.resolve()
+    for candidate in (target, resolved):
+        if (candidate.name.casefold() in {"level.dat", "level.dat_old", "session.lock"}
+                or candidate.suffix.casefold() in {".mca", ".mcr"}):
+            return True
+    if inside_world(target.parent) or (target.is_symlink() and inside_world(resolved.parent)):
+        return True
+    if not resolved.is_file():
+        return False
+    # A different backup from the active input is still user data. Inspect
+    # archives with other extensions too, without extracting any members.
+    if resolved.suffix.casefold() == ".zip" or target.suffix.casefold() == ".zip":
+        return True
+    if zipfile.is_zipfile(resolved):
+        try:
+            with zipfile.ZipFile(resolved) as archive:
+                return any(name.replace("\\", "/").rpartition("/")[2].casefold() == "level.dat"
+                           for name in archive.namelist())
+        except (zipfile.BadZipFile, zipfile.LargeZipFile):
+            return True
+    return False
+
+
+def ensure_output_target(path):
+    """Check both before staging and immediately before publishing a file."""
+    target = Path(path)
+    validate_output_name(target)
+    if target.is_symlink():
+        raise ValueError("output must not be a symbolic link: %s" % target)
+    if protected_world_path(target):
+        raise ValueError("cannot overwrite Minecraft save data: %s" % target)
+    return target
 
 
 class ScanCancelled(Exception):
@@ -83,12 +143,29 @@ class WorldSource:
         """List (relpath, region_x, region_z) for a dimension."""
         raise NotImplementedError
 
+    def _dimension_belongs_here(self, dim: str) -> bool:
+        """A child save owns its region files, including its own dimensions."""
+        if dim == "overworld":
+            return True
+        if not dim or "\\" in dim or os.path.isabs(dim) or os.path.splitdrive(dim)[0]:
+            return False
+        parts = dim.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            return False
+        return not any(self.exists("/".join(parts[:i]) + "/level.dat")
+                       for i in range(1, len(parts) + 1))
+
     def open_region(self, relpath: str) -> RegionFile:
         return RegionFile(self.read(relpath), label=relpath)
 
-    def level_info(self) -> dict:
+    @cached_property
+    def level_root(self) -> dict:
+        """Read Data and the sibling FML tag once per opened world."""
         raw = nbt.load_bytes(self.read("level.dat")) if self.exists("level.dat") else {}
-        data = raw.get("Data", raw) if isinstance(raw, dict) else {}
+        return raw if isinstance(raw, dict) else {}
+
+    def level_info(self) -> dict:
+        data = self.level_root.get("Data", self.level_root)
         return data if isinstance(data, dict) else {}
 
 
@@ -124,18 +201,21 @@ class DirectoryWorld(WorldSource):
             result["overworld"] = ""
         for name in sorted(os.listdir(self.path)):
             sub = os.path.join(self.path, name)
-            if os.path.isdir(sub) and os.path.isdir(os.path.join(sub, "region")):
+            if (name != "overworld" and os.path.isdir(os.path.join(sub, "region"))
+                    and self._dimension_belongs_here(name)):
                 result[name] = name
         return result
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
+        if not self._dimension_belongs_here(dim):
+            return []
         prefix = "" if dim == "overworld" else dim + "/"
         region_dir = os.path.join(self.path, prefix, "region")
         if not os.path.isdir(region_dir):
             return []
         found = []
         for filename in sorted(os.listdir(region_dir)):
-            match = re.fullmatch(r"r\.(-?\d+)\.(-?\d+)\.mca", filename)
+            match = REGION_FILE_RE.fullmatch(filename)
             if match:
                 found.append(
                     (prefix + "region/" + filename, int(match.group(1)), int(match.group(2)))
@@ -151,63 +231,70 @@ class ZipWorld(WorldSource):
         if not os.path.isfile(path):
             raise WorldError("not a file: %s" % path)
         self._zip = zipfile.ZipFile(path)
-        names = self._zip.namelist()
-        self._names = names
-        self._name_set = set(names)
-        self._world_root = world_root or self._detect_world_root(names)
+        # ZipFile.open(name) selects the last copy of an updated member.
+        # Index each name once so that copy is never counted twice.
+        self._names = dict.fromkeys(self._zip.namelist())
+        try:
+            self._world_root = world_root or self._detect_world_root(self._names)
+        except WorldError:
+            self._zip.close()
+            raise
 
     @staticmethod
     def _detect_world_root(names: Iterable[str]) -> str:
+        names = list(names)
         candidates = sorted(
-            name[: -len("level.dat")] for name in names if name.endswith("/level.dat")
+            name[: -len("level.dat")] for name in names if name == "level.dat" or name.endswith("/level.dat")
         )
         if not candidates:
             raise WorldError("backup does not contain a level.dat")
-        # Prefer the world that also has region files.
+        # A child save must not win over the enclosing world just because
+        # the enclosing world's overworld happens to have no region files.
+        if not candidates[0]:
+            return ""
+        top = []
         for root in candidates:
-            if any(name.startswith(root + "region/") for name in names):
-                return root
-        return candidates[0]
+            if any(root.startswith(parent) for parent in top):
+                continue
+            top.append(root)
+            if len(top) > 1:
+                raise WorldError("backup contains multiple worlds (%s, %s), select a single-world "
+                                 "backup or save directory" % (top[0], top[1]))
+        return top[0]
 
     def read(self, relpath: str) -> bytes:
         with self._zip.open(self._world_root + relpath) as handle:
             return handle.read()
 
     def exists(self, relpath: str) -> bool:
-        return (self._world_root + relpath) in self._name_set
+        return (self._world_root + relpath) in self._names
 
     def entries(self) -> List[str]:
         prefix = self._world_root
         return [name[len(prefix) :] for name in self._names if name.startswith(prefix)]
 
-    def dims(self) -> Dict[str, str]:
-        result = {}
-        prefix = self._world_root
-        for name in self._names:
-            if not name.startswith(prefix + "region/r."):
+    @cached_property
+    def _regions(self) -> Dict[str, List[Tuple[str, int, int]]]:
+        # Archive member order must not change the version vote or --limit.
+        # Index once and visit each dimension in the same order as a directory.
+        groups = {}
+        for rest in self.entries():
+            folder = REGION_DIR_RE.match(rest)
+            if not folder or folder["dir"] == "overworld":
                 continue
-            result["overworld"] = ""
-            break
-        for name in self._names:
-            if not name.startswith(prefix):
-                continue
-            rest = name[len(prefix) :]
-            match = REGION_RE.fullmatch(rest)
+            regions = groups.setdefault(folder["dir"] or "overworld", [])
+            match = REGION_FILE_RE.fullmatch(rest, folder.end())
             if match:
-                result[match.group("dir")] = match.group("dir")
-        return result
+                regions.append((rest, int(match[1]), int(match[2])))
+        order = sorted(groups, key=lambda dim: (dim != "overworld", dim))
+        return {dim: sorted(groups[dim]) for dim in order if self._dimension_belongs_here(dim)}
+
+    def dims(self) -> Dict[str, str]:
+        # As in DirectoryWorld, nested folders require an explicit dimension.
+        return {dim: "" if dim == "overworld" else dim for dim in self._regions if "/" not in dim}
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
-        prefix = "" if dim == "overworld" else dim + "/"
-        found = []
-        for rest in self.entries():
-            if not rest.startswith(prefix):
-                continue
-            match = REGION_RE.fullmatch(rest)
-            if match:
-                found.append((rest, int(match.group("rx")), int(match.group("rz"))))
-        found.sort()
-        return found
+        return list(self._regions.get(dim, ()))
 
 
 def open_world(path: str) -> WorldSource:
@@ -247,29 +334,67 @@ def discover_worlds(path: str) -> List[WorldSource]:
 
 def read_tile_entity(world: WorldSource, dim: str, pos: Tuple[int, int, int]):
     """Find the tile entity at an absolute block position inside a dimension."""
+    return next(iter_tile_entities_at(world, dim, pos), None)
+
+
+def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int]):
+    """Strict point queries must notice duplicate records in the same chunk."""
+    if not world._dimension_belongs_here(dim):
+        return
     x, y, z = pos
     chunk_x, chunk_z = x >> 4, z >> 4
     region_x, region_z = chunk_x >> 5, chunk_z >> 5
     relpath = "%sregion/r.%d.%d.mca" % ("" if dim == "overworld" else dim + "/", region_x, region_z)
     if not world.exists(relpath):
-        return None
+        return
     region = world.open_region(relpath)
     chunk = region.read_chunk_nbt(chunk_x, chunk_z)
     if chunk is None:
-        return None
+        return
     for te in tile_entities_of(chunk):
         if (te.get("x"), te.get("y"), te.get("z")) == pos:
-            return te
-    return None
+            yield te
+
+
+def _region_tasks(world, dims, bounds):
+    """Clip inclusive block bounds to local chunk coordinates in each relevant region."""
+    if bounds is not None:
+        x0, z0, x1, z1 = (bounds[i] >> 4 for i in (0, 2, 3, 5))
+    for dim in dims:
+        for path, rx, rz in world.region_entries(dim):
+            window = None
+            if bounds is not None:
+                left, top = rx * 32, rz * 32
+                if x1 < left or x0 > left + 31 or z1 < top or z0 > top + 31:
+                    continue
+                window = (max(0, x0 - left), max(0, z0 - top),
+                          min(31, x1 - left), min(31, z1 - top))
+            yield dim, path, window
+
+
+def _selected_slots(region, window):
+    if window is None:
+        yield from region.iter_slots()
+        return
+    x0, z0, x1, z1 = window
+    for z in range(z0, z1 + 1):
+        for x in range(x0, x1 + 1):
+            slot = (z << 5) | x
+            if region.slot_info(slot) is not None:
+                yield slot
 
 
 def _iter_region(
-    world: WorldSource, dim: str, relpath: str, needle: bytes = None, stats=None, cancel=None
+    world: WorldSource, dim: str, relpath: str, needle: ChunkNeedle = None, stats=None, cancel=None,
+    window=None,
 ):
     if stats is not None:
         stats.add(regions=1)
     region = world.open_region(relpath)
-    for slot in region.iter_slots():
+    filename = REGION_FILE_RE.fullmatch(relpath.rsplit("/", 1)[-1])
+    region_pos = (int(filename[1]), int(filename[2])) if filename else None
+    needles = (needle,) if isinstance(needle, bytes) else needle
+    for slot in _selected_slots(region, window):
         if cancel is not None and cancel.is_set():
             raise ScanCancelled()
         if stats is not None:
@@ -281,60 +406,96 @@ def _iter_region(
                 stats.add(parse_errors=1)
             continue
         if raw is None:
+            # iter_slots() excludes empty slots. A populated slot with no
+            # readable payload is a gap, even when compression never ran.
+            if stats is not None:
+                stats.add(parse_errors=1)
             continue
-        if needle is not None and needle not in raw:
+        if needles and not any(key in raw for key in needles):
             if stats is not None:
                 stats.add(chunks_skipped=1)
             continue
         try:
             chunk = nbt.parse_nbt(raw)
+            if not isinstance(chunk, dict) or not isinstance(chunk.get("Level", chunk), dict):
+                raise nbt.NbtError("invalid chunk level")
+            level = level_of(chunk)
+            entities = level.get("TileEntities", [])
+            if not isinstance(entities, list):
+                raise nbt.NbtError("invalid TileEntities list")
         except Exception:
             if stats is not None:
                 stats.add(parse_errors=1)
             continue
         if stats is not None:
             stats.add(chunks_parsed=1)
-        level = level_of(chunk)
         chunk_x = level.get("xPos")
         chunk_z = level.get("zPos")
-        for te in tile_entities_of(chunk):
+        # A misplaced chunk or entity is still useful for inspection, but
+        # position-based queries cannot establish absence from this evidence.
+        if stats is not None and region_pos is not None:
+            expected = (region_pos[0] * 32 + slot % 32, region_pos[1] * 32 + slot // 32)
+            if (type(chunk_x) is not int or type(chunk_z) is not int
+                    or (chunk_x, chunk_z) != expected):
+                stats.add(parse_errors=1)
+        for te in entities:
+            if not isinstance(te, dict):
+                if stats is not None:
+                    stats.add(parse_errors=1)
+                continue
             if stats is not None:
                 stats.add(tile_entities=1)
+                if region_pos is not None and any(
+                    type(te.get(axis)) is int and te[axis] >> 4 != index
+                    for axis, index in zip(("x", "z"), expected)
+                ):
+                    stats.add(parse_errors=1)
             yield dim, chunk_x, chunk_z, te
 
 
 def iter_tile_entities(
-    world: WorldSource, dims: List[str], needle: bytes = None, jobs: int = 1,
-    stats=None, cancel=None, progress=None,
+    world: WorldSource, dims: List[str], needle: ChunkNeedle = None, jobs: int = 1,
+    stats=None, cancel=None, progress=None, bounds=None,
 ):
     """Yield (dim, chunk_x, chunk_z, tile_entity) for every tile entity in the dimensions.
 
-    When ``needle`` is given, chunks whose decompressed bytes do not contain it are skipped
+    When ``needle`` is given, chunks containing none of the requested byte strings are skipped
     before NBT parsing (a large speed-up on big dimensions). ``jobs > 1`` parses region
     files in parallel threads (directory worlds only; zip backups stay sequential).
+    Optional bounds restrict I/O to intersecting chunks. The collector applies
+    the exact block coordinates to the tile entities inside those chunks.
     """
-    tasks = []
-    for dim in dims:
-        for relpath, _rx, _rz in world.region_entries(dim):
-            tasks.append((dim, relpath))
+    if cancel is not None and cancel.is_set():
+        raise ScanCancelled()
+    if jobs <= 1 and progress is None:
+        # A limited serial scan may finish before a later dimension is needed.
+        for dim, path, window in _region_tasks(world, dims, bounds):
+            yield from _iter_region(world, dim, path, needle, stats, cancel, window)
+        return
+    tasks = list(_region_tasks(world, dims, bounds))
     total = len(tasks)
     if jobs <= 1 or world.kind != "directory" or len(tasks) <= 1:
-        for index, (dim, relpath) in enumerate(tasks):
-            for item in _iter_region(world, dim, relpath, needle, stats, cancel):
-                yield item
+        for index, (dim, relpath, window) in enumerate(tasks):
+            yield from _iter_region(world, dim, relpath, needle, stats, cancel, window)
             if progress is not None:
                 progress(index + 1, total)
         return
+    from collections import deque
     from concurrent.futures import ThreadPoolExecutor
 
-    def parse(indexed):
-        index, task = indexed
-        items = list(_iter_region(world, task[0], task[1], needle, stats, cancel))
-        if progress is not None:
-            progress(index + 1, total)
-        return items
+    def parse(task):
+        return list(_iter_region(world, task[0], task[1], needle, stats, cancel, task[2]))
 
+    # Keep completed regions bounded when extraction is slower than parsing.
+    # Consume futures in source order regardless of worker completion order.
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for region_items in pool.map(parse, enumerate(tasks)):
-            for item in region_items:
-                yield item
+        pending = deque(pool.submit(parse, task) for task in tasks[:jobs])
+        for done in range(1, total + 1):
+            yield from pending.popleft().result()
+            if progress is not None:
+                progress(done, total)
+            if cancel is not None and cancel.is_set():
+                raise ScanCancelled()
+            next_task = done + jobs - 1
+            if next_task < total:
+                pending.append(pool.submit(parse, tasks[next_task]))

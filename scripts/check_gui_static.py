@@ -29,10 +29,11 @@ def main() -> int:
     app = read("app.js")
     i18n = read("i18n.js")
 
-    dict_keys = set(re.findall(r'"([a-zA-Z]+\.[a-zA-Z0-9.]+)":', i18n))
-    html_keys = set(re.findall(r'data-i18n(?:-placeholder)?="([^"]+)"', html))
+    key_pattern = r'"([a-zA-Z]+\.[a-zA-Z0-9_.-]+)":'
+    dict_keys = set(re.findall(key_pattern, i18n))
+    html_keys = set(re.findall(r'data-i18n(?:-placeholder|-label)?="([^"]+)"', html))
     app_keys = set()
-    for match in re.finditer(r'\bt\("([a-zA-Z]+\.[a-zA-Z0-9.]+)"\)', app):
+    for match in re.finditer(r'\bt\("([a-zA-Z]+\.[a-zA-Z0-9_.-]+)"\)', app):
         app_keys.add(match.group(1))
 
     missing = sorted((html_keys | app_keys) - dict_keys)
@@ -40,8 +41,8 @@ def main() -> int:
 
     zh_block = i18n.split("zh: {", 1)[1].split("en: {", 1)[0]
     en_block = i18n.split("en: {", 1)[1]
-    zh_keys = set(re.findall(r'"([a-zA-Z]+\.[a-zA-Z0-9.]+)":', zh_block))
-    en_keys = set(re.findall(r'"([a-zA-Z]+\.[a-zA-Z0-9.]+)":', en_block))
+    zh_keys = set(re.findall(key_pattern, zh_block))
+    en_keys = set(re.findall(key_pattern, en_block))
     missing_zh = sorted(en_keys - zh_keys)
     missing_en = sorted(zh_keys - en_keys)
     check("zh/en key parity", not missing_zh and not missing_en,
@@ -58,6 +59,9 @@ def main() -> int:
 
     # Every id used in getElementById-style helpers must be unique.
     all_ids = re.findall(r'id="([^"]+)"', html)
+    for part in re.findall(r'data-part="([^"]+)"', html):
+        suffix = "filter-status" if part == "status" else part
+        all_ids.extend("%s-%s" % (table, suffix) for table in ("browse", "snap", "live"))
     duplicates = sorted({value for value in all_ids if all_ids.count(value) > 1})
     check("unique DOM ids", not duplicates, ", ".join(duplicates))
 

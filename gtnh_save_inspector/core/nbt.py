@@ -107,9 +107,7 @@ class _Reader:
         return value
 
     def string(self) -> str:
-        length = self.i16()
-        if length < 0:
-            raise NbtError("negative string length %d" % length)
+        length = self.i16() & 0xffff
         return self.raw(length).decode("utf-8", "replace")
 
     def advance(self, count: int) -> None:

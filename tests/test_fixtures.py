@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,6 +16,20 @@ EXPECTED = FIXTURES / "expected_entries.json"
 
 
 class FixtureWorldTest(unittest.TestCase):
+    def test_isolated_probe_save_uses_the_correct_region_slot(self):
+        from scripts.check_live_fixture import world_fixture
+        from gtnh_save_inspector import services
+
+        with tempfile.TemporaryDirectory() as folder:
+            world = world_fixture(Path(folder))
+            result = services.scan(world, dims=["180"], mte="15410",
+                                   bounds=(104, 49, 104, 104, 49, 104))
+            self.assertEqual(result["dims"], ["PERSONAL_DIM_180"])
+            self.assertEqual(len(result["entries"]), 1)
+            self.assertEqual(result["entries"][0]["pos"], [104, 49, 104])
+            self.assertEqual(result["entries"][0]["chunk"], [6, 6])
+            self.assertEqual(result["scope"]["parse_errors"], 0)
+
     def test_golden_snapshot(self):
         self.assertTrue(WORLD.is_dir(), "fixture world missing; run tests/fixtures/build_fixture.py")
         world = open_world(str(WORLD))
@@ -33,10 +48,12 @@ class FixtureWorldTest(unittest.TestCase):
         world = open_world(str(WORLD))
         snapshot = collect(world, ["overworld"], find_extractor, include_fallback=True)
         self.assertEqual(len(snapshot.entries), 4)
-        fallback = [entry for entry in snapshot.entries if entry["machine"] == "GTMachine"]
-        self.assertEqual(len(fallback), 1)
-        self.assertEqual(fallback[0]["fields"]["machineName"], "ENERGY_HATCH_ULV")
-        self.assertEqual(fallback[0]["fields"]["inventory"], {"slots": 2, "slotsUsed": 2, "itemCount": 8})
+        hatch = [entry for entry in snapshot.entries
+                 if entry["machine"] == "MTEHatchEnergy"]
+        self.assertEqual(len(hatch), 1)
+        self.assertEqual(hatch[0]["fields"]["machineName"], "MTEHatchEnergy")
+        self.assertEqual(hatch[0]["fields"]["inventory"],
+                         {"slots": 2, "slotsUsed": 2, "itemCount": 8})
 
     def test_machines_are_sorted(self):
         world = open_world(str(WORLD))
@@ -60,7 +77,7 @@ class FixtureWorldTest(unittest.TestCase):
         self.assertEqual(code, 0)
         output = stream.getvalue()
         self.assertIn("MTEEyeOfHarmony", output)
-        self.assertNotIn("PurificationUnit", output)
+        self.assertNotIn("MTEBrickedBlastFurnace", output)
 
     def test_worlds_lists_fixture(self):
         stream = io.StringIO()
@@ -76,12 +93,13 @@ class PurificationExtractorTest(unittest.TestCase):
             "x": 2,
             "y": 64,
             "z": 2,
+            "mID": 9403,
             "mProgresstime": 100,
             "mMaxProgresstime": 200,
             "controller": {"x": 10, "y": 64, "z": 10},
         }
         extractor = find_extractor(te)
-        self.assertEqual(extractor.name, "PurificationUnit")
+        self.assertEqual(extractor.name, "GTMachineProfile")
         fields = extractor.extract(te)
         self.assertEqual(fields["controller"], [10, 64, 10])
         self.assertEqual(fields["progress"], 100)

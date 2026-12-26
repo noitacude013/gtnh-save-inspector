@@ -4,37 +4,52 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
 import time
+import zipfile
+import zlib
 from pathlib import Path
 
+from .checks import cmd_check
+from .discovery import _describe_command as _describe_command
+from .discovery import cmd_config, cmd_machines, describe_cli
+from .options import add_config_commands, add_offline_commands, page_options, runtime_options
+from .queries import cmd_diff, cmd_scan
+from .selection import _parse_field_selection, _select_fields, parse_pos, validate_options
+from .protocol import (
+    _check_output_paths, _error, _json_text, _write_report,
+    configure_stdio, prepare_outputs,
+)
+from ..live.attach import probe_integer, probe_paths, session_stop_path, stop_session
+from ..live.convert import agent_filter, live_candidates, multiblocks_only, selects_all
+from ..live.findgame import process_alive
+from ..machines import get_active_profile
 from .. import __version__
 from ..core import nbt
 from ..core.nbt import NbtError
 from ..core.region import RegionError
-from ..core.snapshot import (
-    SNAPSHOT_FORMAT,
-    Snapshot,
-    collect,
-    diff as diff_snapshots,
-    filter_diff_changes,
-    load as load_snapshot,
-)
+from ..core.snapshot import Snapshot
 from ..core.world import (
-    ScanStats,
     WorldError,
-    discover_worlds,
+    iter_tile_entities_at,
     open_world,
     read_tile_entity,
 )
 from .. import config as config_module
-from ..dimensions import dimension_id_of, resolve_dim
-from ..export import write_csv
-from ..extractors import EXTRACTORS, find_extractor
-from ..filters import filter_entries, matches, parse_filters, resolve_field
+from ..dimensions import dimension_id_of
+from ..extractors import EXTRACTORS
+from ..filters import filter_entries, parse_filters, resolve_field
 from ..formatting import format_entry, format_table_line
+from ..machines import (
+    profile_for_pack,
+    registry as machine_registry,
+    set_active_profile,
+    set_global_profile,
+)
+from .. import services
 
 DEFAULT_SAVES = os.path.join(os.getcwd(), "saves")
 
@@ -42,66 +57,11 @@ DEFAULT_SAVES = os.path.join(os.getcwd(), "saves")
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def parse_pos(text: str):
-    parts = text.replace(" ", "").split(",")
-    if len(parts) != 3:
-        raise ValueError("position must be 'x,y,z' (got %r)" % text)
-    return tuple(int(part) for part in parts)
-
-
-def _parse_field_selection(value):
-    if not value:
-        return None
-    names = {part.strip() for part in value.split(",") if part.strip()}
-    return names or None
-
-
-def _select_fields(entry, names):
-    if not names:
-        return entry
-    fields = {
-        key: value for key, value in (entry.get("fields") or {}).items() if key in names
-    }
-    selected = dict(entry)
-    selected["fields"] = fields
-    return selected
-
-
-def dims_of(world, requested):
-    folders = list(world.dims().keys())
-    if requested:
-        return [resolve_dim(name, folders) for name in requested]
-    dims = world.dims()
-    ordered = []
-    if "overworld" in dims:
-        ordered.append("overworld")
-    ordered.extend(name for name in dims if name != "overworld")
-    return ordered
-
-
 def cmd_worlds(args) -> int:
-    directory = args.dir or config_module.get_value("saves") or DEFAULT_SAVES
-    worlds = discover_worlds(directory)
-    if not worlds:
-        print("no worlds found below %s" % directory, file=sys.stderr)
-        return 2
-    payload = []
-    for world in worlds:
-        info = world.level_info()
-        dims = world.dims()
-        payload.append(
-            {
-                "path": world.path,
-                "name": world.name,
-                "kind": world.kind,
-                "level_name": info.get("LevelName"),
-                "version": info.get("version", {}).get("Name")
-                if isinstance(info.get("version"), dict)
-                else None,
-                "last_played": info.get("LastPlayed"),
-                "dims": sorted(dims),
-            }
-        )
+    directory = args.dir or DEFAULT_SAVES
+    payload = services.list_worlds(directory)
+    if not payload:
+        return _error(args, "no worlds found below %s" % directory, reason="no_worlds")
     if args.json:
         print(_json_text(args, payload))
         return 0
@@ -114,238 +74,154 @@ def cmd_worlds(args) -> int:
     return 0
 
 
-def cmd_show(args) -> int:
+def _point_query(args, *, raw):
+    from ..dimensions import ambiguous_dimensions
+
     pos = parse_pos(args.pos)
     world = open_world(args.world)
-    dims = dims_of(world, args.dim)
+    ambiguous = ambiguous_dimensions(args.dim or (), world.dims())
+    if ambiguous:
+        return _error(args, "multiple dimension folders for %s, specify the folder name" %
+                      ", ".join(ambiguous), 3, reason="ambiguous_dims")
+    dims = services.dims_of(world, args.dim)
+    if args.strict:
+        missing = [dim for dim in dims if dim not in world.dims() and not world.region_entries(dim)]
+        if missing or not dims:
+            return _error(args, "missing dimension(s): %s" % ", ".join(missing),
+                          3, reason="missing_dims")
+    found = []
     for dim in dims:
-        te = read_tile_entity(world, dim, pos)
-        if te is None:
+        if args.strict:
+            iterator = iter_tile_entities_at(world, dim, pos)
+            first = next(iterator, None)
+            if first is not None:
+                if next(iterator, None) is not None:
+                    return _error(args, "duplicate position %s in %s" % (list(pos), dim),
+                                  3, reason="duplicate_positions")
+                found.append((dim, first))
             continue
-        extractor = find_extractor(te)
-        fields = extractor.extract(te) if extractor else {"raw": nbt.squash(te)}
-        entry = {
-            "dim": dim,
-            "chunk": [pos[0] >> 4, pos[2] >> 4],
-            "pos": list(pos),
-            "machine": extractor.name if extractor else "unknown",
-            "fields": fields,
-        }
-        entry = _select_fields(entry, _parse_field_selection(getattr(args, "fields", None)))
-        if args.json:
-            print(_json_text(args, entry))
-        else:
-            print(format_entry(entry, world_name=world.name))
-        return 0
-    print("no tile entity at %s in %s" % (list(pos), ", ".join(dims)), file=sys.stderr)
-    return 2
-
-
-def cmd_scan(args) -> int:
-    world = open_world(args.world)
-    dims = dims_of(world, args.dim)
-    rules = parse_filters(getattr(args, "where", None))
-    include_fallback = bool(getattr(args, "all", False)) or (
-        (args.mte or "").lower() == "gtmachine"
-    )
-    stats = ScanStats() if getattr(args, "stats", False) else None
-    needle = None
-    if getattr(args, "fast", False):
-        if include_fallback:
-            # hatches/buses have no mMaxProgresstime, but every GT machine has mID
-            needle = b"mID"
-        elif (args.mte or "").lower() == "mteeyeofharmony":
-            needle = b"eyeOfHarmonyOutput"
-        else:
-            needle = b"mMaxProgresstime"
-    sort_field = getattr(args, "sort", None)
-    snapshot = collect(
-        world,
-        dims,
-        find_extractor,
-        machine_filter=args.mte,
-        limit=None if sort_field else args.limit,
-        needle=needle,
-        jobs=getattr(args, "jobs", 1),
-        filter_rules=rules,
-        include_fallback=include_fallback,
-        stats=stats,
-    )
-    if sort_field:
-        if not any(
-            resolve_field(entry, sort_field) is not None for entry in snapshot.entries
-        ):
-            print(
-                "error: no machine has field %r, cannot sort" % sort_field,
-                file=sys.stderr,
-            )
-            return 2
-
-        def sort_key(entry):
-            value = resolve_field(entry, sort_field)
-            if isinstance(value, (int, float)):
-                return (0, -value)
-            return (1, str(value))
-
-        snapshot.entries.sort(key=sort_key)
-    cap = getattr(args, "top", None)
-    if cap is None and sort_field:
-        cap = args.limit
-    if cap:
-        snapshot.entries = snapshot.entries[:cap]
-    snapshot.meta = _parse_meta(getattr(args, "meta", None))
-    if getattr(args, "csv", None):
-        rows = write_csv(args.csv, snapshot.entries)
-        print(
-            "csv written to %s (%d rows)" % (args.csv, rows),
-            file=sys.stderr if args.json else sys.stdout,
-        )
-    if args.out:
-        out_path = args.out
-        compress = bool(getattr(args, "gzip", False))
-        if compress and not out_path.lower().endswith(".gz"):
-            out_path += ".gz"
-        snapshot.save(out_path, compress=compress, compact=bool(getattr(args, "compact", False)))
-        args.out = out_path
-    if args.json:
-        payload = snapshot.to_dict(compact=bool(getattr(args, "compact", False)))
-        if stats is not None:
-            payload["stats"] = stats.to_dict()
-        field_names = _parse_field_selection(getattr(args, "fields", None))
-        if field_names:
-            payload["entries"] = [
-                _select_fields(entry, field_names) for entry in payload["entries"]
-            ]
-        print(_json_text(args, payload))
-        return 0
-    field_names = _parse_field_selection(getattr(args, "fields", None))
-    if not args.quiet:
-        if args.detail:
-            for entry in snapshot.entries:
-                print(format_entry(_select_fields(entry, field_names), world_name=world.name))
-                print()
-        else:
-            for entry in snapshot.entries:
-                print(format_table_line(_select_fields(entry, field_names)))
-        print(
-            "scanned %s: %d machine(s) in dims: %s"
-            % (world.name, len(snapshot.entries), ", ".join(dims))
-        )
-    if stats is not None:
-        print(
-            "scan stats: regions=%d chunks=%d skipped=%d parsed=%d parse_errors=%d tile_entities=%d"
-            % (
-                stats.regions,
-                stats.chunks,
-                stats.chunks_skipped,
-                stats.chunks_parsed,
-                stats.parse_errors,
-                stats.tile_entities,
-            )
-        )
-    if args.out:
-        print("snapshot written to %s" % args.out)
-    return 0
-
-
-def cmd_diff(args) -> int:
-    first = load_snapshot(args.a)
-    second = load_snapshot(args.b)
-    result = diff_snapshots(first, second)
-    changes = result["changes"]
-    if args.machine:
-        wanted = args.machine.lower()
-        changes = [c for c in changes if (c.get("machine") or "").lower() == wanted]
-    ignored = set()
-    for item in getattr(args, "ignore", None) or []:
-        ignored.update(part.strip() for part in item.split(",") if part.strip())
-    if ignored:
-        changes = filter_diff_changes(changes, ignored)
-    if args.json:
-        print(_json_text(args, dict(result, changes=changes)))
-        return 0
-    print("A: %s (%s)" % (result["a"]["source"], result["a"]["captured"]))
-    print("B: %s (%s)" % (result["b"]["source"], result["b"]["captured"]))
-    meta_diff = result.get("meta_diff") or {}
-    if meta_diff:
-        print("metadata differs:")
-        for key in sorted(meta_diff):
-            print("  %s: %r -> %r" % (key, meta_diff[key]["a"], meta_diff[key]["b"]))
-    if not changes:
-        if ignored:
-            print("\nno differences (after --ignore)")
-        else:
-            print("\nno differences")
-        return 0
-    added = sum(1 for c in changes if c["status"] == "added")
-    removed = sum(1 for c in changes if c["status"] == "removed")
-    changed = sum(1 for c in changes if c["status"] == "changed")
-    print("\n%d change(s): %d added, %d removed, %d changed" % (len(changes), added, removed, changed))
-    shown = 0
-    for change in changes:
-        if args.limit is not None and shown >= args.limit:
-            print("\n... (%d more changes, raise --limit to see them)" % (len(changes) - shown))
+        item = read_tile_entity(world, dim, pos)
+        if item is not None:
+            found.append((dim, item))
             break
-        dim = change.get("dim")
-        pos = tuple(change.get("pos") or ())
-        if change["status"] in ("added", "removed"):
-            print("\n[%s] %s pos=%s %s" % (change["status"], dim, pos, change.get("machine", "")))
-            shown += 1
-            continue
-        print("\n[changed] %s pos=%s %s" % (dim, pos, change.get("machine") or ""))
-        for name, values in change["fields"].items():
-            delta = values.get("delta")
-            suffix = "  (%+d)" % delta if isinstance(delta, int) else ""
-            print("  %-14s : %s -> %s%s" % (name, values["before"], values["after"], suffix))
-        shown += 1
+    if not found:
+        return _error(args, "no tile entity at %s in %s" % (list(pos), ", ".join(dims)),
+                      reason="no_match")
+    if len(found) > 1:
+        return _error(args, "position matches %s, specify a single --dim" %
+                      ", ".join(dim for dim, _ in found), 3, reason="ambiguous_position")
+    dim, item = found[0]
+    if raw:
+        payload = {"dim": dim, "pos": list(pos), "nbt": nbt.squash(item, max_items=args.max_items)}
+    else:
+        entry = services.describe_tile_entity(world, dim, pos, item, scan_dims=dims)
+        if entry.get("ambiguous_ids"):
+            warning = "ambiguous machine ID %s, specify --profile" % entry["ambiguous_ids"][0]
+            if args.strict:
+                return _error(args, warning, 3, reason="ambiguous_profile")
+            if not args.json:
+                print("warning: " + warning, file=sys.stderr)
+        names = _parse_field_selection(args.fields)
+        invalid = [field for field in entry.get("invalid_fields", ())
+                   if not names or "fields" in names or any(
+                       field == name or field.startswith(name + ".") or name.startswith(field + ".")
+                       for name in names)]
+        if invalid:
+            warning = "non-finite fields unavailable: %s" % ", ".join(invalid)
+            if args.strict:
+                return _error(args, warning, 3, reason="invalid_fields")
+            if not args.json:
+                print("warning: " + warning, file=sys.stderr)
+        if names and args.strict:
+            missing = sorted(name for name in names if resolve_field(entry, name) is None)
+            if missing:
+                return _error(args, "fields not available: %s" % ", ".join(missing),
+                              3, reason="missing_fields")
+        payload = _select_fields(entry, names)
+    if args.json:
+        print(_json_text(args, payload))
+    elif raw:
+        print("dim=%s pos=%s" % (dim, list(pos)))
+        print(_json_text(args, payload["nbt"]))
+    else:
+        print(format_entry(payload, world_name=world.name))
     return 0
+
+
+def cmd_show(args) -> int:
+    return _point_query(args, raw=False)
 
 
 def cmd_dump(args) -> int:
-    pos = parse_pos(args.pos)
-    world = open_world(args.world)
-    dims = dims_of(world, args.dim)
-    for dim in dims:
-        te = read_tile_entity(world, dim, pos)
-        if te is None:
-            continue
-        payload = {"dim": dim, "pos": list(pos), "nbt": nbt.squash(te, max_items=args.max_items)}
-        if args.json:
-            print(_json_text(args, payload))
-        else:
-            print("dim=%s pos=%s" % (dim, list(pos)))
-            print(_json_text(args, payload["nbt"]))
-        return 0
-    print("no tile entity at %s in %s" % (list(pos), ", ".join(dims)), file=sys.stderr)
-    return 2
+    return _point_query(args, raw=True)
 
 
 def cmd_extractors(args) -> int:
+    registry = machine_registry()
+    packs = [
+        {
+            "pack": profile.pack,
+            "classes": profile.class_count,
+            "ids": len(profile._machines),
+            "gt_jar": profile.gt_jar,
+            "generated": profile.generated,
+        }
+        for profile in registry.profiles
+    ]
     if getattr(args, "json", False):
         print(
             _json_text(
                 args,
-                [
-                    {
-                        "name": extractor.name,
-                        "priority": extractor.priority,
-                        "description": extractor.description,
-                    }
-                    for extractor in EXTRACTORS
-                ],
+                {
+                    "extractors": [
+                        {
+                            "name": extractor.name,
+                            "priority": extractor.priority,
+                            "description": extractor.description,
+                        }
+                        for extractor in EXTRACTORS
+                    ],
+                    "profiles": packs,
+                },
             )
         )
         return 0
     for extractor in EXTRACTORS:
         print("%-20s priority=%-3d %s" % (extractor.name, extractor.priority, extractor.description))
+    if packs:
+        print("\nmachine profiles:")
+        for item in packs:
+            print("  GTNH %-7s %4d classes, %4d ids  (%s)" % (
+                item["pack"], item["classes"], item["ids"], item["gt_jar"]))
+    else:
+        print("\nno machine profiles installed; run scripts/build_gtnh_schema.py")
     return 0
 
 
-# --------------------------------------------------------------------------- #
-# argument parsing
-# --------------------------------------------------------------------------- #
+class _DescribedCommands(argparse._SubParsersAction):
+    def add_parser(self, name, **kwargs):
+        kwargs.setdefault("description", kwargs.get("help"))
+        return super().add_parser(name, **kwargs)
+
+
 class _JsonArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that emits JSON usage errors when the caller asked for JSON."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+        self.register("action", "parsers", _DescribedCommands)
+
+    def parse_args(self, args=None, namespace=None):
+        argv = list(args) if args is not None else sys.argv[1:]
+        def bind(parser):
+            parser._argv = argv
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    for child in action.choices.values():
+                        bind(child)
+        bind(self)
+        return super().parse_args(argv, namespace)
 
     def error(self, message):
         argv = getattr(self, "_argv", sys.argv[1:])
@@ -355,64 +231,105 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
-def _json_text(args, payload):
-    indent = None if getattr(args, "compact_json", False) else 1
-    return json.dumps(payload, indent=indent, ensure_ascii=False, default=str)
+def _wait_for_mode(out, mode, timeout, *, session=None, offset=0, pid=None):
+    from ..live import follow_samples
 
-
-def _error(args, message, code=2):
-    if getattr(args, "json", False) or getattr(args, "jsonl", False):
-        print(json.dumps({"error": str(message), "code": code}, ensure_ascii=False), file=sys.stderr)
-    else:
-        print("error: %s" % message, file=sys.stderr)
-    return code
-
-
-def _parse_meta(pairs):
-    meta = {}
-    for item in pairs or []:
-        if "=" in item:
-            key, value = item.split("=", 1)
-            meta[key.strip()] = value.strip()
-    return meta
-
-
-def _wait_for_mode(out, mode, timeout):
-    from ..live import read_samples
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            samples = read_samples(out)
-        except (FileNotFoundError, OSError):
-            samples = []
-        for sample in samples:
-            if sample.get("mode") == mode or sample.get("status") in ("error", "no-server"):
-                return sample
-        time.sleep(0.2)
+    if not timeout:
+        return None
+    for sample in follow_samples(
+        out, timeout_s=timeout, session=session, offset=offset,
+        is_alive=(lambda: process_alive(pid)) if pid else None,
+    ):
+        if sample.get("mode") == mode or sample.get("status"):
+            return sample
     return None
 
 
 def _probe_java_filter(machine):
-    """Translate a --machine value into a Java simple class name filter."""
-    if not machine:
-        return None
-    if machine.lower() in ("all", "*", "gtmultiblock"):
-        return None
-    return machine
+    """Translate machine selectors before the Java sampler applies its cap."""
+    return agent_filter(machine, get_active_profile())
 
 
-def _probe_output_path(pid: int, out):
+def _probe_multiblocks_only(args) -> bool:
+    """Whether the probe should skip pipes/hatches inside the JVM.
+
+    The agent's ``max`` budget counts every sampled tile entity, so a base full
+    of cables and hatches would otherwise exhaust the quota long before the
+    multiblock controllers were reached.  Asking the agent to do the filtering
+    keeps the quota for the machines the caller actually wants.
+    """
+    return multiblocks_only(getattr(args, "machine", None), getattr(args, "all", False))
+
+
+def _probe_output_path(pid: int, out, save=None):
     if out:
-        path = Path(out)
+        # The JVM can have a different working directory.
+        path = Path(out).expanduser().resolve()
     else:
         # Unique per invocation: a stale agent from an earlier attach must never collide
         # with this run's output file (Windows keeps the old handle open for a while).
         path = Path(tempfile.gettempdir()) / "gtnh-save-inspector" / (
             "probe-%d-%d.jsonl" % (pid, time.time_ns())
         )
+    if save:
+        target = Path(save).expanduser().resolve()
+        for stream in (path, Path(str(path) + ".log")):
+            if target == stream.resolve() or (target.exists() and stream.exists() and target.samefile(stream)):
+                raise ValueError("--save must be separate from --out and the agent's .log file")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _probe_destination(args):
+    from ..live.attach import stop_flag_path
+
+    # A conflict is also a reason not to write an *error* report over a file.
+    permitted = getattr(args, "_report_allowed", False)
+    args._report_allowed = False
+    save = getattr(args, "save", None)
+    out = _probe_output_path(args.pid, getattr(args, "out", None), save)
+    _check_output_paths(
+        out=out, log=str(out) + ".log", save=save, history=getattr(args, "history", None),
+        report=getattr(args, "report", None), stop=stop_flag_path(args.pid),
+    )
+    args._report_allowed = permitted
+    return out
+
+
+def _sampling_options(args, out, stop):
+    interval = max(100, getattr(args, "interval", 500))
+    options = probe_paths(out, stop) + ";interval=%d" % interval
+    if args.out:
+        options += ";session=" + stop.name
+    machine_filter = _probe_java_filter(args.machine)
+    if machine_filter:
+        options += ";filter=" + machine_filter
+    if args.dim:
+        options += ";dim=" + ",".join(str(d) for d in args.dim)
+    if args.max:
+        options += ";max=%d" % args.max
+    if getattr(args, "samples", 0):
+        options += ";samples=%d" % args.samples
+    if _probe_multiblocks_only(args):
+        options += ";mbonly=true"
+    return options
+
+
+def _stop_probe(pid, stop, out, *, offset=0):
+    """A dead JVM cannot consume a stop request."""
+    if not process_alive(pid):
+        return
+    if not stop_session(stop, out, timeout=0.3, offset=offset) and not process_alive(pid):
+        stop.unlink(missing_ok=True)
+
+
+def _probe_offset(path):
+    # The agent appends JSONL. Ignore samples and terminal statuses from a
+    # previous session when the caller chooses to reuse an output file.
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
 
 
 def _dim_label_map(world_path):
@@ -430,42 +347,52 @@ def _dim_label_map(world_path):
     return labels, world.name
 
 
-def _save_live_snapshot(path, entries, pid, world_name):
-    if not path:
+def _live_metadata(args, world_name, sample, candidates, entries, role):
+    return services.live_metadata(
+        sample=sample, dims=args.dim, machine=args.machine,
+        where=args.where if role != "history" else None, include_fallback=args.all,
+        max_machines=args.max or 500, candidates=candidates, entries=entries, pid=args.pid,
+        world=world_name or None, role=role,
+        until=getattr(args, "until", None) if role != "history" else None,
+    )
+
+
+def _save_live_snapshot(args, entries, world_name, meta):
+    if not args.save:
         return
-    snapshot = Snapshot(source="live:%d" % pid, world_name=world_name or "live", entries=list(entries))
+    path = Path(args.save).expanduser()
+    snapshot = Snapshot(source="live:%d" % args.pid, world_name=world_name or "live",
+                        entries=list(entries), meta=meta)
     snapshot.save(path)
-    print("live snapshot written to %s" % path, file=sys.stderr)
+    if not args.json and not getattr(args, "jsonl", False):
+        print("live snapshot written to %s" % path, file=sys.stderr)
 
 
-def _sample_entries(sample, dim_labels=None, rules=None, include_fallback=False):
+def _sample_rows(sample, dim_labels=None):
     from ..live import machine_to_entry
 
-    entries = [
-        machine_to_entry(machine, dim_labels=dim_labels) for machine in sample.get("machines") or []
-    ]
-    if not include_fallback:
-        entries = [entry for entry in entries if entry.get("machine") != "GTMachine"]
-    return filter_entries(entries, rules)
+    machines = sample.get("machines")
+    if not isinstance(machines, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("fields") or {}, dict)
+        for item in machines
+    ):
+        raise ValueError("invalid probe sample: expected a list of machines")
+    return [machine_to_entry(item, dim_labels=dim_labels) for item in machines]
 
 
-def _print_live_sample(sample: dict, args, entries) -> None:
-    if getattr(args, "jsonl", False):
-        print(
-            json.dumps(
-                {"tick": sample.get("tick"), "machines": entries},
-                ensure_ascii=False,
-                default=str,
-            ),
-            flush=True,
-        )
-        return
-    if getattr(args, "json", False):
-        print(_json_text(args, {"tick": sample.get("tick"), "machines": entries}))
-        return
-    print("tick=%s  machines=%d" % (sample.get("tick"), len(entries)))
+def _sample_candidates(entries, include_fallback, machine):
+    return live_candidates(entries, machine, include_fallback, get_active_profile())
+
+
+def _sample_entries(sample, dim_labels=None, rules=None, include_fallback=False,
+                    machine=None):
+    rows = _sample_rows(sample, dim_labels)
+    return filter_entries(_sample_candidates(rows, include_fallback, machine), rules)
+
+
+def _print_live_entries(entries, detail):
     for entry in entries:
-        if getattr(args, "detail", False):
+        if detail:
             print(format_entry(entry))
             print()
         else:
@@ -473,218 +400,326 @@ def _print_live_sample(sample: dict, args, entries) -> None:
 
 
 def cmd_probe_dump(args) -> int:
-    from ..live import (
-        AttachError,
-        attach_agent,
-        clear_stop_flag,
-        read_samples,
-        request_stop,
-        stop_flag_path,
-    )
+    from ..live import AttachError, attach_agent, clear_stop_flag, follow_samples
 
-    pid = args.pid
+    rules = parse_filters(args.where)
+    field_names = _parse_field_selection(args.fields)
     dim_labels, world_name = _dim_label_map(args.world)
-    out = _probe_output_path(pid, args.out)
-    clear_stop_flag(pid)
-    agent_args = "out=%s;stop=%s;interval=500" % (out, stop_flag_path(pid))
-    machine_filter = _probe_java_filter(args.machine)
-    if machine_filter:
-        agent_args += ";filter=" + machine_filter
-    if args.dim:
-        agent_args += ";dim=" + ",".join(str(d) for d in args.dim)
-    if args.max:
-        agent_args += ";max=%d" % args.max
+    out = _probe_destination(args)
+    offset = _probe_offset(out)
+    stop = session_stop_path(args.pid)
+    options = _sampling_options(args, out, stop)
+    clear_stop_flag(args.pid)
     try:
-        output = attach_agent(pid, agent_args, java=args.java)
+        output = attach_agent(args.pid, options, java=args.java)
     except AttachError as exc:
-        return _error(args, str(exc))
-    if output:
-        print(output, file=sys.stderr)
-    deadline = time.time() + args.timeout
-    machines = []
-    while time.time() < deadline:
-        try:
-            samples = read_samples(out)
-        except (FileNotFoundError, OSError):
-            samples = []
-        machines = []
-        for sample in samples:
-            if "machines" in sample:
-                machines = sample["machines"]
-                last_tick = sample.get("tick")
-        if machines:
-            break
-        time.sleep(0.2)
-    request_stop(pid)
-    if not machines:
-        print(
-            "no machines returned within %.0fs (probe file: %s)" % (args.timeout, out),
-            file=sys.stderr,
-        )
-        return 1
-    entries = _sample_entries(
-        {"machines": machines},
-        dim_labels,
-        parse_filters(args.where),
-        include_fallback=bool(getattr(args, "all", False)),
-    )
-    field_names = _parse_field_selection(getattr(args, "fields", None))
+        return _error(args, str(exc), reason="attach_failed")
+
+    finished = False
+    sample = None
+    status = None
+    error = None
+    try:
+        if output and not args.json:
+            print(output, file=sys.stderr)
+        # Unlike watch, a zero dump timeout means no waiting.
+        if args.timeout:
+            for item in follow_samples(
+                out, timeout_s=args.timeout, offset=offset, session=stop.name,
+                is_alive=lambda: process_alive(args.pid),
+            ):
+                status = item.get("status")
+                if status == "incomplete_sample":
+                    break
+                if status in ("stopped", "done"):
+                    finished = True
+                    break
+                if status == "error":
+                    error = item.get("message") or "probe error"
+                    break
+                if "machines" in item:
+                    sample = item
+                    if sample["machines"]:
+                        break
+    except ProcessLookupError:
+        finished = True
+        status = "process_exit"
+    finally:
+        if not finished:
+            _stop_probe(args.pid, stop, out, offset=offset)
+
+    if error:
+        return _error(args, error, reason="agent_error")
+    if status == "incomplete_sample":
+        return _error(args, "probe returned an incomplete sample", 3, reason=status)
+    empty_reason = {"stopped": "stopped_or_superseded", "no-server": "no_server",
+                    "process_exit": "process_exit"}.get(status, "no_target" if sample else "timeout")
+    empty_message = "no machines returned within %.2gs (probe file: %s)" % (args.timeout, out)
+    if sample is None:
+        return _error(args, empty_message, 1, reason=empty_reason)
+    candidates = _sample_entries(sample, dim_labels, include_fallback=args.all, machine=args.machine)
+    entries = filter_entries(candidates, rules)
+    meta = _live_metadata(args, world_name, sample, candidates, entries, "dump")
+    if entries:
+        reason = "sample_received"
+        _save_live_snapshot(args, entries, world_name, meta)
+    elif sample["machines"]:
+        reason = "filtered_out"
+        empty_message = ("machines returned but all were filtered out "
+                         "(use --all to include fallback machines; check --where)")
+    else:
+        reason = empty_reason
+    scope = meta["scope"]
+    incomplete = "incomplete_sample" in scope["reasons"]
+    if incomplete:
+        reason = "incomplete_sample"
+        empty_message = "probe did not read the entire sample"
+    elif scope["missing_dims"] and set(scope["dims"]) != set(scope["missing_dims"]):
+        # Keep the established no_target exit for a wholly unloaded request.
+        # A mixed result must not look like a complete multi-world capture.
+        incomplete = True
+        reason = "missing_dims"
+        empty_message = "dimensions not loaded: " + ", ".join(scope["missing_dims"])
+    code = 3 if incomplete else (0 if entries else 1)
+    if args.report:
+        _write_report(args, {
+            "status": "INCONCLUSIVE" if incomplete else ("PASS" if entries else "FAIL"), "exit_code": code,
+            "reason": reason,
+            "source": "live:%d" % args.pid, "session": stop.name, "scope": meta["scope"],
+            "expectations": {"timeout": args.timeout, "max_machines": args.max or 500},
+            "observations": {"count": len(entries), "tick": sample.get("tick"),
+                             "time": sample.get("time"), "raw_count": len(sample["machines"])},
+            "evidence": ({"snapshot": str(Path(args.save).expanduser().resolve())}
+                         if entries and args.save else {}),
+        })
+    if not entries:
+        return _error(args, empty_message, code, reason=reason)
     if field_names:
         entries = [_select_fields(entry, field_names) for entry in entries]
-    if not entries:
-        print(
-            "machines returned but all were filtered out "
-            "(use --all to include fallback machines; check --where/--fields)",
-            file=sys.stderr,
-        )
-        return 1
-    _save_live_snapshot(args.save, entries, pid, world_name)
     if args.json:
         print(_json_text(args, entries))
-        return 0
-    print("live sample from pid %d (%d machine(s))" % (pid, len(entries)))
-    for entry in entries:
-        if args.detail:
-            print(format_entry(entry))
-            print()
-        else:
-            print(format_table_line(entry))
+    else:
+        print("live sample from pid %d (%d machine(s))" % (args.pid, len(entries)))
+        _print_live_entries(entries, args.detail)
+    if incomplete:
+        return _error(args, empty_message, code, reason=reason)
     return 0
+
+
+def _watch_frame(sample, scope, entries, matched, until_rules, changes):
+    from .watch import evidence
+
+    frame = {"tick": sample.get("tick")}
+    # Legacy recordings without time or count retain their original two-key shape.
+    if ("time" in sample or "count" in sample or until_rules
+            or sample.get("failedDims") or sample.get("missingDims")):
+        frame.update(time=sample.get("time"), scope=scope)
+    if changes is not None:
+        frame["changes"] = changes
+    else:
+        frame["machines"] = entries
+    if until_rules:
+        frame.update(matched=bool(matched), matches=evidence(matched, until_rules))
+    return frame
+
+
+def _watch_history(args, stream, result, world_name, sample, rows, entries):
+    meta = _live_metadata(args, world_name, sample, rows, rows, "history")
+    stream.append({
+        "session": result.session, "sample": result.samples, "source": "live:%d" % args.pid,
+        "tick": sample.get("tick"), "time": sample.get("time"), "scope": meta["scope"],
+        "selection": {"where": args.where or [], "until": args.until or [],
+                      "count": len(entries), "match_count": result.match_count},
+        "machines": rows,
+    })
 
 
 def cmd_probe_watch(args) -> int:
-    from ..live import (
-        AttachError,
-        attach_agent,
-        clear_stop_flag,
-        follow_samples,
-        machine_to_entry,
-        request_stop,
-        stop_flag_path,
-    )
+    from .watch import WatchOutput, WatchResult, change_fields
+    from ..live import AttachError, attach_agent, clear_stop_flag, follow_samples
+    from ..live.changes import diff_entries, filter_changes, format_changes
+    from ..live.evidence import valid_matches
 
-    pid = args.pid
-    dim_labels, world_name = _dim_label_map(args.world)
-    out = _probe_output_path(pid, args.out)
-    clear_stop_flag(pid)
-    agent_args = "out=%s;stop=%s;interval=%d" % (out, stop_flag_path(pid), max(100, args.interval))
-    machine_filter = _probe_java_filter(args.machine)
-    if machine_filter:
-        agent_args += ";filter=" + machine_filter
-    if args.dim:
-        agent_args += ";dim=" + ",".join(str(d) for d in args.dim)
-    if args.max:
-        agent_args += ";max=%d" % args.max
-    if args.samples:
-        agent_args += ";samples=%d" % args.samples
-    try:
-        attach_agent(pid, agent_args, java=args.java)
-    except AttachError as exc:
-        return _error(args, str(exc))
-    print("watching pid %d (output: %s) - Ctrl+C to stop" % (pid, out), file=sys.stderr)
+    until_rules = parse_filters(args.until)
     rules = parse_filters(args.where)
-    field_names = _parse_field_selection(getattr(args, "fields", None))
-    min_delta = int(getattr(args, "min_delta", 0) or 0)
-    until_rules = parse_filters(getattr(args, "until", None))
-    previous_entries = []
-    try:
-        for sample in follow_samples(
-            out, max_machine_samples=args.samples, timeout_s=args.timeout
-        ):
-            if sample.get("status"):
-                print("[probe] %s" % sample["status"], file=sys.stderr)
-                continue
-            entries = _sample_entries(
-                sample, dim_labels, rules, include_fallback=bool(getattr(args, "all", False))
-            )
-            if until_rules:
-                matched = [entry for entry in entries if matches(entry, until_rules)]
-                if matched:
-                    if args.save:
-                        _save_live_snapshot(args.save, matched, pid, world_name)
-                    print(
-                        "[probe] --until condition met (%d machine(s))" % len(matched),
-                        file=sys.stderr,
-                    )
-                    break
-            if field_names:
-                entries = [_select_fields(entry, field_names) for entry in entries]
-            _save_live_snapshot(args.save, entries, pid, world_name)
-            if args.changes:
-                from ..live.changes import diff_entries, filter_changes, format_changes
+    field_names = _parse_field_selection(args.fields)
+    dim_labels, world_name = _dim_label_map(args.world)
+    out = _probe_destination(args)
+    offset = _probe_offset(out)
+    stop = session_stop_path(args.pid)
+    options = _sampling_options(args, out, stop)
+    result = WatchResult(args, stop.name)
+    previous = []
+    previous_partial = False
+    finished = False
+    text_mode = not (args.json or args.jsonl)
+    end = "timeout"
+    message = None
+    with WatchOutput(args) as stream:
+        clear_stop_flag(args.pid)
+        try:
+            attach_agent(args.pid, options, java=args.java)
+        except AttachError as exc:
+            return result.finish("attach_failed", str(exc))
+        try:
+            if text_mode:
+                print("watching pid %d (output: %s) - Ctrl+C to stop" % (args.pid, out),
+                      file=sys.stderr)
+            for sample in follow_samples(
+                out, max_machine_samples=args.samples, timeout_s=args.timeout,
+                offset=offset, session=stop.name, is_alive=lambda: process_alive(args.pid),
+            ):
+                status = sample.get("status")
+                if status:
+                    result.note_status(status)
+                    if status == "no-server":
+                        # A server reload can reuse coordinates in a new world.
+                        previous = []
+                        previous_partial = True
+                    if text_mode:
+                        print("[probe] %s" % status, file=sys.stderr)
+                    if status in ("stopped", "done"):
+                        finished = True
+                        end = "stopped_or_superseded" if status == "stopped" else "agent_done"
+                        break
+                    if status == "error":
+                        end = "agent_error"
+                        message = sample.get("message") or "probe error"
+                        break
+                    continue
+                if "machines" not in sample:
+                    continue
+                rows = _sample_rows(sample, dim_labels)
+                candidates = _sample_candidates(rows, args.all, args.machine)
+                entries = filter_entries(candidates, rules)
+                matched = valid_matches(candidates, filter_entries(entries, until_rules)) if until_rules else []
+                meta = _live_metadata(args, world_name, sample, candidates, entries, "watch")
+                result.observe(meta["scope"], entries, matched, until_rules)
+                if args.history:
+                    _watch_history(args, stream, result, world_name, sample, rows, entries)
+                    if args.report and "history" not in result.evidence:
+                        result.evidence["history"] = str(Path(args.history).expanduser().resolve())
+                if args.save:
+                    saved_meta = (_live_metadata(args, world_name, sample, candidates,
+                                                 matched, "trigger") if matched else meta)
+                    _save_live_snapshot(args, matched or entries, world_name, saved_meta)
+                    if args.report and "snapshot" not in result.evidence:
+                        result.evidence["snapshot"] = str(Path(args.save).expanduser().resolve())
 
-                changes = diff_entries(previous_entries, entries)
-                previous_entries = entries
-                changes = filter_changes(changes, min_delta=min_delta, fields=field_names)
-                if not changes:
-                    continue
-                if getattr(args, "jsonl", False):
-                    print(
-                        json.dumps(
-                            {"tick": sample.get("tick"), "changes": changes},
-                            ensure_ascii=False,
-                            default=str,
-                        ),
-                        flush=True,
-                    )
-                    continue
-                if args.json:
-                    print(_json_text(args, {"tick": sample.get("tick"), "changes": changes}))
-                    continue
-                print("tick=%s  changes=%d" % (sample.get("tick"), len(changes)))
-                for line in format_changes(changes):
-                    print(line)
-                print()
-                continue
-            _print_live_sample(sample, args, entries)
-            previous_entries = entries
-            print()
-    except KeyboardInterrupt:
-        print("\nstopping...", file=sys.stderr)
+                display_scope = meta["scope"]
+                if field_names:
+                    if not text_mode:
+                        display_scope = services.project_scope(
+                            display_scope, fields=field_names, entries=entries,
+                        )
+                    select = change_fields if args.changes else _select_fields
+                    entries = [select(entry, field_names) for entry in entries]
+                changes = None
+                if args.changes:
+                    # A failed dimension is not a removal. Compare the
+                    # next good frame against the last reliable baseline.
+                    if "incomplete_sample" in meta["scope"]["reasons"]:
+                        changes = []
+                    else:
+                        partial = meta["scope"]["status"] != "complete"
+                        observed = valid_matches(candidates, entries) if partial else entries
+                        changes = filter_changes(diff_entries(previous, observed,
+                                                              common_only=partial or previous_partial),
+                                                 min_delta=args.min_delta, fields=field_names)
+                        previous = observed
+                        previous_partial = partial
+                if not text_mode:
+                    stream.emit(_watch_frame(sample, display_scope, entries, matched,
+                                             until_rules, changes))
+                elif changes is None:
+                    print("tick=%s  machines=%d" % (sample.get("tick"), len(entries)))
+                    _print_live_entries(entries, args.detail)
+                elif changes:
+                    print("tick=%s  changes=%d" % (sample.get("tick"), len(changes)))
+                    for line in format_changes(changes):
+                        print(line)
+                if matched:
+                    end = "matched"
+                    if text_mode:
+                        print("[probe] --until condition met (%d machine(s))" % len(matched),
+                              file=sys.stderr)
+                        if changes is not None and not changes:
+                            print("tick=%s  matches=%d" % (sample.get("tick"), len(matched)))
+                            _print_live_entries(matched, args.detail)
+                    break
+                if args.samples and result.samples >= args.samples:
+                    end = "samples_exhausted"
+                    break
+        except ProcessLookupError:
+            finished = True
+            end = "process_exit"
+        except KeyboardInterrupt:
+            end = "interrupted"
+            if text_mode:
+                print("\nstopping...", file=sys.stderr)
+        finally:
+            if not finished:
+                _stop_probe(args.pid, stop, out, offset=offset)
+    return result.finish(end, message)
+
+
+def _inspect_probe(args, mode, parameters=""):
+    from ..live import AttachError, attach_agent, clear_stop_flag
+
+    out = _probe_destination(args)
+    offset = _probe_offset(out)
+    stop = session_stop_path(args.pid)
+    options = probe_paths(out, stop) + ";mode=" + mode + parameters
+    if getattr(args, "out", None):
+        options += ";session=" + stop.name
+    clear_stop_flag(args.pid)
+    try:
+        attach_agent(args.pid, options, java=args.java)
+    except AttachError as exc:
+        return None, _error(args, str(exc), reason="attach_failed")
+    summary = None
+    finished = False
+    try:
+        summary = _wait_for_mode(out, mode, args.timeout, session=stop.name,
+                                 offset=offset, pid=args.pid)
+        finished = summary is not None and summary.get("status") in ("done", "stopped")
+    except ProcessLookupError:
+        finished = True
+        return None, _error(args, "game process exited", 1, reason="process_exit")
     finally:
-        request_stop(pid)
-    return 0
+        if not finished:
+            _stop_probe(args.pid, stop, out, offset=offset)
+    if summary is None:
+        label = {"te": "tile entity information", "chunk": "chunk information",
+                 "worlds": "world summary"}[mode]
+        return None, _error(
+            args, "no %s returned within %.2gs" % (label, args.timeout), 1, reason="timeout",
+        )
+    status = summary.get("status")
+    if status == "incomplete_sample":
+        return None, _error(args, "probe returned an incomplete sample", 3, reason=status)
+    if status == "no-server":
+        return None, _error(
+            args, "game is on the title screen (no server); load a world first", 1, reason="no_server",
+        )
+    if status:
+        reason = "stopped_or_superseded" if status == "stopped" else "agent_error"
+        message = summary.get("message") or "probe stopped before returning a result"
+        return None, _error(args, message, 1, reason=reason)
+    if mode == "worlds" and any(w.get("incomplete") for w in summary.get("worlds", [])):
+        if args.json:
+            print(_json_text(args, summary))
+        return None, _error(args, "could not read all loaded dimensions", 3, reason="incomplete_sample")
+    if args.json:
+        print(_json_text(args, summary))
+        return None, 0
+    return summary, 0
 
 
 def cmd_probe_worlds(args) -> int:
-    from ..live import (
-        AttachError,
-        attach_agent,
-        clear_stop_flag,
-        read_samples,
-        request_stop,
-        stop_flag_path,
-    )
-
-    pid = args.pid
-    out = _probe_output_path(pid, args.out)
-    clear_stop_flag(pid)
-    agent_args = "out=%s;stop=%s;mode=worlds" % (out, stop_flag_path(pid))
-    try:
-        attach_agent(pid, agent_args, java=args.java)
-    except AttachError as exc:
-        return _error(args, str(exc))
-    deadline = time.time() + args.timeout
-    summary = None
-    while time.time() < deadline:
-        try:
-            samples = read_samples(out)
-        except (FileNotFoundError, OSError):
-            samples = []
-        for sample in samples:
-            if sample.get("mode") == "worlds":
-                summary = sample
-                break
-        if summary:
-            break
-        time.sleep(0.2)
-    request_stop(pid)
-    if not summary:
-        print("no world summary returned within %.0fs (probe file: %s)" % (args.timeout, out), file=sys.stderr)
-        return 1
-    if args.json:
-        print(_json_text(args, summary))
-        return 0
+    summary, code = _inspect_probe(args, "worlds")
+    if summary is None:
+        return code
     worlds = sorted(summary.get("worlds") or [], key=lambda item: item.get("dim", 0))
     print("%-8s %-8s %-8s %s" % ("dim", "TEs", "GT TEs", "top machine types"))
     for world in worlds:
@@ -696,46 +731,10 @@ def cmd_probe_worlds(args) -> int:
 
 
 def cmd_probe_chunk(args) -> int:
-    from ..live import (
-        AttachError,
-        attach_agent,
-        clear_stop_flag,
-        read_samples,
-        request_stop,
-        stop_flag_path,
-    )
-
-    pid = args.pid
-    out = _probe_output_path(pid, None)
-    clear_stop_flag(pid)
-    agent_args = "out=%s;stop=%s;mode=chunk;dim=%d;x=%d;z=%d" % (
-        out,
-        stop_flag_path(pid),
-        args.dim,
-        args.x,
-        args.z,
-    )
-    try:
-        attach_agent(pid, agent_args, java=args.java)
-    except AttachError as exc:
-        return _error(args, str(exc))
-    summary = _wait_for_mode(out, "chunk", args.timeout)
-    request_stop(pid)
+    options = ";dim=%d;x=%d;z=%d" % (args.dim, args.x, args.z)
+    summary, code = _inspect_probe(args, "chunk", options)
     if summary is None:
-        print("no chunk information returned within %.0fs" % args.timeout, file=sys.stderr)
-        return 1
-    if summary.get("status") == "error":
-        print("error: %s" % summary.get("message"), file=sys.stderr)
-        return 1
-    if summary.get("status") == "no-server":
-        print("game is on the title screen (no server); load a world first", file=sys.stderr)
-        return 1
-    if summary.get("status") == "no-server":
-        print("game is on the title screen (no server); load a world first", file=sys.stderr)
-        return 1
-    if args.json:
-        print(_json_text(args, summary))
-        return 0
+        return code
     print(
         "dim=%s block=(%s,%s) chunk=(%s,%s) isModified=%s hasEntities=%s tileEntities=%s"
         % (
@@ -753,49 +752,17 @@ def cmd_probe_chunk(args) -> int:
 
 
 def cmd_probe_te(args) -> int:
-    from ..live import (
-        AttachError,
-        attach_agent,
-        clear_stop_flag,
-        read_samples,
-        request_stop,
-        stop_flag_path,
-    )
-
-    pid = args.pid
-    pos = args.pos
-    parts = str(pos).split(",")
     try:
-        positions = [int(part.strip()) for part in parts]
+        positions = [probe_integer(part.strip(), "--pos") for part in args.pos.split(",")]
     except ValueError:
         positions = []
     if len(positions) != 3:
-        print("error: --pos must be x,y,z", file=sys.stderr)
-        return 2
+        return _error(args, "--pos must be x,y,z", reason="invalid_position")
     pos = ",".join(str(value) for value in positions)
-    out = _probe_output_path(pid, None)
-    clear_stop_flag(pid)
-    agent_args = "out=%s;stop=%s;mode=te;dim=%d;pos=%s" % (
-        out,
-        stop_flag_path(pid),
-        args.dim,
-        pos,
-    )
-    try:
-        attach_agent(pid, agent_args, java=args.java)
-    except AttachError as exc:
-        return _error(args, str(exc))
-    summary = _wait_for_mode(out, "te", args.timeout)
-    request_stop(pid)
+    options = ";dim=%d;pos=%s" % (args.dim, pos)
+    summary, code = _inspect_probe(args, "te", options)
     if summary is None:
-        print("no tile entity information returned within %.0fs" % args.timeout, file=sys.stderr)
-        return 1
-    if summary.get("status") == "error":
-        print("error: %s" % summary.get("message"), file=sys.stderr)
-        return 1
-    if args.json:
-        print(_json_text(args, summary))
-        return 0
+        return code
     print(
         "dim=%s pos=(%s,%s,%s) te=%s mte=%s chunkModified=%s"
         % (
@@ -842,6 +809,9 @@ def cmd_probe_find(args) -> int:
 def cmd_gui(args) -> int:
     from ..gui.server import GuiServer, run_browser, run_native
 
+    options = dict(host=args.host, port=args.port, profile_override=args._explicit_profile)
+    if getattr(args, "_gui_workspace", None):
+        options["workspace"] = args._gui_workspace
     if args.host in ("0.0.0.0", "::"):
         print(
             "warning: GUI is bound to %s and is reachable from other machines; "
@@ -854,7 +824,7 @@ def cmd_gui(args) -> int:
             file=sys.stderr,
         )
     try:
-        server = GuiServer(host=args.host, port=args.port)
+        server = GuiServer(**options)
     except (OSError, OverflowError, ValueError) as exc:
         print("error: cannot start GUI server: %s" % exc, file=sys.stderr)
         return 2
@@ -870,7 +840,7 @@ def cmd_gui(args) -> int:
     )
     if getattr(server, "_closed", False):
         try:
-            server = GuiServer(host=args.host, port=args.port)
+            server = GuiServer(**options)
         except (OSError, OverflowError, ValueError) as exc:
             print("error: cannot start GUI server: %s" % exc, file=sys.stderr)
             return 2
@@ -879,94 +849,18 @@ def cmd_gui(args) -> int:
 
 
 def cmd_capabilities(args) -> int:
-    parser = build_parser()
-    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    payload = {
-        "tool": "gtnh-save-inspector",
-        "version": __version__,
-        "snapshot_format": SNAPSHOT_FORMAT,
-        "exit_codes": {
-            "0": "success",
-            "1": "no result, no running game, or a watch condition/limit was not met",
-            "2": "usage error or environment error (missing world/pid, attach failure, ...)",
-        },
-        "commands": {
-            name: _describe_command(command) for name, command in sub.choices.items()
-        },
-    }
-    if getattr(args, "json", False):
-        print(_json_text(args, payload))
-        return 0
-    print("gtnh-save-inspector %s" % __version__)
-    for name in sorted(payload["commands"]):
-        print("  %-12s %s" % (name, payload["commands"][name].get("description", "")))
-
-
-def _describe_command(parser) -> dict:
-    options = []
-    subcommands = {}
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for name, command in action.choices.items():
-                subcommands[name] = _describe_command(command)
-            continue
-        if not action.option_strings or action.help == argparse.SUPPRESS:
-            continue
-        default = action.default
-        if not (default is None or isinstance(default, (str, int, float, bool))):
-            default = str(default)
-        options.append(
-            {
-                "flags": list(action.option_strings),
-                "help": action.help or "",
-                "required": bool(action.required),
-                "default": default,
-                "choices": list(action.choices) if action.choices else None,
-            }
-        )
-    result = {"description": parser.description or "", "options": options}
-    if subcommands:
-        result["subcommands"] = subcommands
-    return result
+    return describe_cli(args, build_parser())
 
 
 def cmd_probe_stop(args) -> int:
     from ..live import request_stop
 
     path = request_stop(args.pid)
-    print("stop requested for pid %d (%s)" % (args.pid, path))
+    if args.json:
+        print(_json_text(args, {"pid": args.pid, "requested": True, "path": str(path)}))
+    else:
+        print("stop requested for pid %d (%s)" % (args.pid, path))
     return 0
-
-
-def cmd_config(args) -> int:
-    action = args.action
-    if action == "path":
-        print(config_module.config_path())
-    elif action in ("show", "list"):
-        print(_json_text(args, config_module.load()))
-    elif action == "set":
-        if not args.key or args.value is None:
-            print("error: config set needs KEY VALUE", file=sys.stderr)
-            return 2
-        path = config_module.set_value(args.key, args.value)
-        print("saved %s to %s" % (args.key, path))
-    return 0
-
-
-def _add_compact_json(parser) -> None:
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for child in action.choices.values():
-                if not any(
-                    "--compact-json" in option.option_strings for option in child._actions
-                ):
-                    child.add_argument(
-                        "--compact-json",
-                        action="store_true",
-                        default=argparse.SUPPRESS,
-                        help=argparse.SUPPRESS,
-                    )
-                _add_compact_json(child)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -975,8 +869,6 @@ def build_parser() -> argparse.ArgumentParser:
         description="Read-only inspector for GTNH (1.7.10) world saves and machines.",
     )
     parser.add_argument("--version", action="version", version="gtnh-save-inspector " + __version__)
-    parser.add_argument("--compact-json", action="store_true",
-                        help="emit JSON on one line (default: indent=1)")
     parser.add_argument(
         "--plugin",
         action="append",
@@ -994,133 +886,119 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--world", help="world save directory or backup .zip")
     show.add_argument("--dim", action="append", help="dimension name (repeatable, default: all)")
     show.add_argument("--pos", required=True, help="block position x,y,z")
+    show.add_argument("--strict", action="store_true", help="require a unique position and available fields")
     show.add_argument("--json", action="store_true")
     show.add_argument("--fields", help="comma separated field names to display")
+    show.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0 (default: auto)")
     show.set_defaults(func=cmd_show)
 
-    scan = subparsers.add_parser("scan", help="scan a world (or backup) for known machines")
-    scan.add_argument("--world")
-    scan.add_argument("--dim", action="append", help="dimension name (repeatable, default: all)")
-    scan.add_argument("--mte", help="only machines from this extractor, e.g. MTEEyeOfHarmony")
-    scan.add_argument("--limit", type=int, help="stop after N matches")
-    scan.add_argument("--out", help="write a JSON snapshot to this path")
-    scan.add_argument("--detail", action="store_true", help="print a full block per machine")
-    scan.add_argument(
-        "--fast",
-        action="store_true",
-        help="skip chunks without multiblock fields before parsing NBT (much faster on big saves)",
-    )
-    scan.add_argument("--json", action="store_true")
-    scan.add_argument("--jobs", type=int, default=1, help="parse N region files in parallel (default: 1)")
-    scan.add_argument("--where", action="append", help="field filter, e.g. progress>0 (repeatable, AND)")
-    scan.add_argument("--quiet", action="store_true")
-    scan.add_argument("--all", action="store_true",
-                      help="include every GT machine (hatches/buses) via the GTMachine fallback")
-    scan.add_argument("--sort", help="sort machines by this field, descending")
-    scan.add_argument("--top", type=int, help="keep only the first N machines after sorting")
-    scan.add_argument("--gzip", action="store_true", help="gzip the --out snapshot")
-    scan.add_argument("--fields", help="comma separated field names to display")
-    scan.add_argument("--csv", help="write a CSV export to this path")
-    scan.add_argument("--meta", action="append", help="snapshot metadata KEY=VALUE (repeatable)")
-    scan.add_argument("--compact", action="store_true", help="omit null fields from snapshots/JSON")
-    scan.add_argument("--stats", action="store_true", help="print chunk/parse scan statistics")
-    scan.set_defaults(func=cmd_scan)
-
-    diff = subparsers.add_parser("diff", help="compare two snapshots")
-    diff.add_argument("--a", required=True, help="older snapshot JSON")
-    diff.add_argument("--b", required=True, help="newer snapshot JSON")
-    diff.add_argument("--machine", help="only compare this extractor/machine type")
-    diff.add_argument("--ignore", action="append",
-                      help="ignore changed fields (comma separated, repeatable)")
-    diff.add_argument("--limit", type=int, default=30, help="max changes to print (default: 30)")
-    diff.add_argument("--json", action="store_true")
-    diff.set_defaults(func=cmd_diff)
+    add_offline_commands(subparsers, cmd_scan, cmd_diff, cmd_check)
 
     dump = subparsers.add_parser("dump", help="dump the raw NBT of one tile entity")
     dump.add_argument("--world")
     dump.add_argument("--dim", action="append")
     dump.add_argument("--pos", required=True)
+    dump.add_argument("--strict", action="store_true", help="require a unique position")
     dump.add_argument("--json", action="store_true")
     dump.add_argument("--max-items", type=int, default=64, help="truncate long arrays to this many entries")
+    dump.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0 (default: auto)")
     dump.set_defaults(func=cmd_dump)
 
-    config_parser = subparsers.add_parser("config", help="show or change default settings")
-    config_sub = config_parser.add_subparsers(dest="action", required=True)
-    config_sub.add_parser("path", help="print the config file path")
-    config_sub.add_parser("show", help="print the current config")
-    config_sub.add_parser("list", help="print the current config")
-    config_set = config_sub.add_parser("set", help="set a config value (world, saves, pid, java)")
-    config_set.add_argument("key")
-    config_set.add_argument("value")
-    config_parser.set_defaults(func=cmd_config)
+    add_config_commands(subparsers, cmd_config)
 
     gui = subparsers.add_parser("gui", help="open the local web GUI (browser or pywebview)")
     gui.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     gui.add_argument("--port", type=int, default=0, help="port (default: random free port)")
     gui.add_argument("--browser", action="store_true", help="force the browser window")
     gui.add_argument("--no-open", action="store_true", help="do not open a browser automatically")
+    gui.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0 (default: auto)")
     gui.set_defaults(func=cmd_gui)
 
     capabilities = subparsers.add_parser(
         "capabilities", help="machine-readable command/option/exit-code description"
     )
     capabilities.add_argument("--json", action="store_true")
+    capabilities.add_argument("--command", dest="describe", help="only describe this command, e.g. 'probe watch'")
     capabilities.set_defaults(func=cmd_capabilities)
 
     extractors = subparsers.add_parser("extractors", help="list available machine extractors")
     extractors.add_argument("--json", action="store_true")
     extractors.set_defaults(func=cmd_extractors)
 
+    machines = subparsers.add_parser(
+        "machines", help="list every machine in the installed pack profiles")
+    machines.add_argument("--profile", help="pack version, e.g. 2.9.0 (default: all)")
+    machines.add_argument("--category", choices=["multiblock", "machine", "hatch", "pipe",
+                                                "storage", "other"],
+                          help="only this category")
+    machines.add_argument("--query", help="substring or meta id")
+    machines.add_argument("--schema", action="store_true", help="show per-pack field definitions for --query")
+    machines.add_argument("--field", action="append", help="limit --schema to these names (comma-separated, repeatable)")
+    page_options(machines)
+    machines.add_argument("--json", action="store_true")
+    machines.set_defaults(func=cmd_machines)
+
     probe = subparsers.add_parser("probe", help="live inspection of a running game JVM")
     probe_sub = probe.add_subparsers(dest="probe_command", required=True)
 
     def add_probe_common(subparser):
         subparser.add_argument("--pid", type=str,
-                               help="JVM process id or 'auto' (default: config pid)")
+                               help="JVM process id or 'auto' for one unique candidate (default: config pid)")
         subparser.add_argument("--java", help="path to a JDK 11+ java executable")
 
     probe_dump = probe_sub.add_parser("dump", help="attach and print one live sample")
     add_probe_common(probe_dump)
-    probe_dump.add_argument("--machine", help="filter by Java machine class, e.g. MTEEyeOfHarmony")
+    machine_help = ("select IDs, names, classes or categories (multiblock, machine, hatch, pipe, "
+                    "storage, other), comma-separated. Use all or * for every category")
+    probe_dump.add_argument("--machine", help=machine_help)
     probe_dump.add_argument("--world", help="offline save for dimension name mapping")
     probe_dump.add_argument("--save", help="write the sample as a snapshot JSON")
-    probe_dump.add_argument("--out", help=argparse.SUPPRESS)
+    probe_dump.add_argument("--report", help="write the final result and sampling scope as JSON")
+    probe_dump.add_argument("--out", help="append raw agent records to this JSONL file")
     probe_dump.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for a sample")
     probe_dump.add_argument("--dim", action="append", type=int, help="only sample these dimension ids (repeatable)")
-    probe_dump.add_argument("--max", type=int, default=500, help="max machines per sample (default: 500)")
+    probe_dump.add_argument("--max", type=int, default=500, help="machine cap (0 = default of 500)")
     probe_dump.add_argument("--json", action="store_true")
     probe_dump.add_argument("--detail", action="store_true")
     probe_dump.add_argument("--where", action="append", help="field filter, e.g. progress>0 (repeatable, AND)")
     probe_dump.add_argument("--fields", help="comma separated field names to display")
+    probe_dump.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0")
     probe_dump.add_argument("--all", action="store_true",
                             help="include fallback GTMachine entries (hatches/buses)")
     probe_dump.set_defaults(func=cmd_probe_dump)
 
     probe_watch = probe_sub.add_parser("watch", help="attach and stream live samples")
     add_probe_common(probe_watch)
-    probe_watch.add_argument("--machine", help="filter by Java machine class, e.g. MTEEyeOfHarmony")
+    probe_watch.add_argument("--machine", help=machine_help)
     probe_watch.add_argument("--world", help="offline save for dimension name mapping")
-    probe_watch.add_argument("--save", help="write every sample as a snapshot JSON")
-    probe_watch.add_argument("--changes", action="store_true", help="only print machines that changed")
-    probe_watch.add_argument("--interval", type=int, default=1000, help="sample interval in ms")
-    probe_watch.add_argument("--out", help=argparse.SUPPRESS)
-    probe_watch.add_argument("--samples", type=int, default=0, help="stop after N samples (0 = Ctrl+C)")
+    probe_watch.add_argument("--save", help="replace one snapshot with the latest selection or trigger")
+    probe_watch.add_argument("--history", help="append complete samples to a separate JSONL file")
+    probe_watch.add_argument("--report", help="write the final test result and evidence as JSON")
+    probe_watch.add_argument("--changes", action="store_true", help="show changes between samples")
+    probe_watch.add_argument("--interval", type=int, default=1000, help="sample interval in ms (minimum 100)")
+    probe_watch.add_argument("--out", help="append raw agent records to this JSONL file")
+    probe_watch.add_argument("--samples", type=int, default=0, help="stop after N samples (0 = no count limit)")
     probe_watch.add_argument("--timeout", type=float, default=60.0,
                              help="stop after N seconds (default: 60, 0 = unlimited)")
     probe_watch.add_argument("--dim", action="append", type=int, help="only sample these dimension ids (repeatable)")
-    probe_watch.add_argument("--max", type=int, default=500, help="max machines per sample (default: 500)")
-    probe_watch.add_argument("--json", action="store_true")
-    probe_watch.add_argument("--jsonl", action="store_true",
-                             help="emit one compact JSON object per sample")
+    probe_watch.add_argument("--max", type=int, default=500, help="machine cap (0 = default of 500)")
+    watch_output = probe_watch.add_mutually_exclusive_group()
+    watch_output.add_argument("--json", action="store_true",
+                              help="one object for a single sample, an array for multiple samples")
+    watch_output.add_argument("--jsonl", action="store_true",
+                              help="stream one compact JSON object per sample")
     probe_watch.add_argument("--detail", action="store_true")
     probe_watch.add_argument("--where", action="append", help="field filter, e.g. progress>0 (repeatable, AND)")
     probe_watch.add_argument("--fields", help="comma separated field names to display")
+    probe_watch.add_argument("--profile", help="pin a pack profile, e.g. 2.9.0")
     probe_watch.add_argument("--all", action="store_true",
                              help="include fallback GTMachine entries (hatches/buses)")
     probe_watch.add_argument("--min-delta", type=int, default=0,
                              help="with --changes: only show numeric deltas >= this")
     probe_watch.add_argument("--until", action="append",
-                             help="stop when a machine matches this filter (e.g. progress>30000)")
+                             help="stop when one machine matches all filters (repeatable)")
+    probe_watch.add_argument("--require-match", action="store_true",
+                             help="test --until (0 match, 1 no match, 2 error, 3 inconclusive)")
     probe_watch.set_defaults(func=cmd_probe_watch)
 
     probe_chunk = probe_sub.add_parser("chunk", help="inspect a loaded chunk (isModified, TE count)")
@@ -1142,7 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     probe_worlds = probe_sub.add_parser("worlds", help="list loaded worlds and machine counts")
     add_probe_common(probe_worlds)
-    probe_worlds.add_argument("--out", help=argparse.SUPPRESS)
+    probe_worlds.add_argument("--out", help="append raw agent records to this JSONL file")
     probe_worlds.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for the summary")
     probe_worlds.add_argument("--json", action="store_true")
     probe_worlds.set_defaults(func=cmd_probe_worlds)
@@ -1153,57 +1031,153 @@ def build_parser() -> argparse.ArgumentParser:
 
     probe_stop = probe_sub.add_parser("stop", help="ask a running probe to stop")
     add_probe_common(probe_stop)
+    probe_stop.add_argument("--json", action="store_true")
     probe_stop.set_defaults(func=cmd_probe_stop)
 
-    _add_compact_json(parser)
+    runtime_options(parser, root=True)
     return parser
 
 
-def main(argv=None) -> int:
-    parser = build_parser()
-    parser._argv = list(argv) if argv is not None else sys.argv[1:]
-    args = parser.parse_args(argv)
-    try:
-        from ..extractors.plugins import PluginError, load_config_plugins
+def _validate_probe_options(args):
+    if getattr(args, "machine", None) is not None:
+        args.machine = args.machine.strip()
+        if not any(token.strip() for token in args.machine.split(",")):
+            raise ValueError("--machine requires at least one machine")
+        if selects_all(args.machine):
+            args.all = True
+    if getattr(args, "require_match", False) and not getattr(args, "until", None):
+        raise ValueError("--require-match requires --until")
+    if getattr(args, "until", None):
+        try:
+            parse_filters(args.until)
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("--where", "--until", 1)) from exc
+    timeout = getattr(args, "timeout", 0)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("--timeout must be a finite, non-negative number")
+    for name in ("max", "samples"):
+        if hasattr(args, name):
+            probe_integer(getattr(args, name), "--" + name, minimum=0)
+    if hasattr(args, "interval"):
+        probe_integer(args.interval, "--interval", minimum=0, maximum=(1 << 63) - 1)
+    if hasattr(args, "min_delta"):
+        probe_integer(args.min_delta, "--min-delta", minimum=0, maximum=None)
+    for name in ("dim", "x", "z"):
+        value = getattr(args, name, None)
+        if value is not None:
+            for number in (value if isinstance(value, list) else [value]):
+                probe_integer(number, "--" + name)
 
-        load_config_plugins(getattr(args, "plugin", None))
-        config_module.apply_defaults(args)
-        if args.command in ("show", "scan", "dump") and not getattr(args, "world", None):
+
+def main(argv=None) -> int:
+    if argv is None:
+        configure_stdio()
+    parser = build_parser()
+    # argparse treats a negative x coordinate in "-1,64,0" as an option.
+    tokens = list(argv) if argv is not None else sys.argv[1:]
+    for index in range(len(tokens) - 2, -1, -1):
+        value = tokens[index + 1]
+        if tokens[index] in ("--pos", "--box") and value.startswith("-") and "," in value:
+            tokens[index:index + 2] = [tokens[index] + "=" + value]
+    args = parser.parse_args(tokens)
+    from ..extractors import EXTRACTORS
+    initial_extractors = EXTRACTORS.copy()
+    try:
+        from ..extractors.plugins import PluginError, PluginLog, load_config_plugins
+
+        explicit_profile = getattr(args, "profile", None)
+        args._explicit_profile = "auto" if (explicit_profile or "").lower() == "auto" else explicit_profile
+        defaults = ("world", "snapshot", "dir", "profile", "pid", "java")
+        explicit = {name for name in defaults if getattr(args, name, None) is not None}
+        if not args.no_config and getattr(args, "snapshot", None) is None and args.command != "gui":
+            config_module.apply_defaults(args)
+        args.option_sources = {
+            name: "cli" if name in explicit else "config"
+            for name in defaults if getattr(args, name, None) is not None
+        }
+        if (getattr(args, "profile", None) or "").lower() == "auto":
+            args.profile = None
+        prepare_outputs(args)
+        validate_options(args)
+        if getattr(args, "json", False) or getattr(args, "jsonl", False):
+            args._plugin_log = PluginLog()
+        load_config_plugins(getattr(args, "plugin", None), log=getattr(args, "_plugin_log", None))
+        set_active_profile(None)
+        set_global_profile(None)
+        requested_profile = getattr(args, "profile", None)
+        if requested_profile:
+            profile = profile_for_pack(requested_profile)
+            if profile is None:
+                return _error(
+                    args,
+                    "unknown pack profile %r (installed: %s)" % (
+                        requested_profile, ", ".join(machine_registry().packs) or "none"),
+                )
+            set_active_profile(profile)
+            if args.command != "gui" or explicit_profile:
+                set_global_profile(profile)
+        if (args.command in ("show", "scan", "check", "dump")
+                and not getattr(args, "snapshot", None) and not getattr(args, "world", None)):
             return _error(
                 args, "no world; pass --world or run 'gtnh-inspect config set world PATH'"
             )
         if args.command == "probe" and args.probe_command != "find":
+            _validate_probe_options(args)
             pid = getattr(args, "pid", None)
             if pid is not None:
                 if isinstance(pid, str) and pid.lower() == "auto":
-                    from ..live.findgame import find_game_pid
+                    from ..live.findgame import AmbiguousGameError, find_game_pid
 
-                    found = find_game_pid()
+                    try:
+                        found = find_game_pid(force=True)
+                    except AmbiguousGameError as exc:
+                        return _error(args, str(exc), reason="ambiguous_pid", candidate_pids=exc.pids)
                     if not found:
                         return _error(
                             args,
                             "no running GTNH game found; run 'gtnh-inspect probe find'",
+                            reason="no_game",
                         )
                     args.pid = int(found["pid"])
-                    print(
-                        "using pid %d (%s)" % (args.pid, found.get("instance") or "GTNH"),
-                        file=sys.stderr,
-                    )
+                    if not (getattr(args, "json", False) or getattr(args, "jsonl", False)):
+                        print("using pid %d (%s)" % (args.pid, found.get("instance") or "GTNH"),
+                              file=sys.stderr)
                 else:
-                    try:
-                        args.pid = int(pid)
-                    except (TypeError, ValueError):
-                        return _error(args, "invalid --pid: %r" % (pid,))
+                    args.pid = probe_integer(pid, "--pid", minimum=1)
             if getattr(args, "pid", None) is None:
                 return _error(
                     args,
                     "no pid; pass --pid, --pid auto, or 'gtnh-inspect config set pid N'",
                 )
+        if args.command == "gui" and args.no_config:
+            name = "GTNH_INSPECTOR_CONFIG"
+            old_path = os.environ.get(name)
+            # Temporary preferences must never own a user's manual exports.
+            args._gui_workspace = str(config_module.workspace_path())
+            with tempfile.TemporaryDirectory(prefix="gtnh-settings-") as directory:
+                try:
+                    os.environ[name] = os.path.join(directory, "config.json")
+                    return args.func(args)
+                finally:
+                    if old_path is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = old_path
         return args.func(args)
     except PluginError as exc:
-        return _error(args, "plugin error: %s" % exc)
-    except (WorldError, RegionError, NbtError, FileNotFoundError, ValueError) as exc:
+        return _error(args, "plugin error: %s" % exc, reason="plugin_error")
+    except (WorldError, RegionError, NbtError, OSError, ValueError,
+            zipfile.BadZipFile, zlib.error, EOFError) as exc:
         return _error(args, str(exc))
+    except Exception as exc:
+        if not (getattr(args, "json", False) or getattr(args, "jsonl", False)):
+            raise
+        return _error(args, "%s: %s" % (type(exc).__name__, exc), reason="execution_error")
+    finally:
+        EXTRACTORS[:] = initial_extractors
+        log = getattr(args, "_plugin_log", None)
+        if log and log.tell() and not getattr(args, "_error_emitted", False):
+            print(json.dumps({"warning": "plugin output", "text": log.getvalue()}), file=sys.stderr)
 
 
 if __name__ == "__main__":  # pragma: no cover

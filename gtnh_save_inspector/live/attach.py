@@ -2,27 +2,46 @@
 
 from __future__ import annotations
 
+import base64
+from contextlib import contextmanager
+import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-AGENT_JAR_NAME = "live-probe-13.jar"
+AGENT_JAR_NAME = "live-probe-15.jar"
 
 
 class AttachError(RuntimeError):
     """Raised when the live probe cannot be attached."""
 
 
+def probe_integer(value, name, *, minimum=-(1 << 31), maximum=(1 << 31) - 1):
+    """Validate numeric arguments before an attach replaces another sampler."""
+    try:
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            raise ValueError
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("%s must be an integer" % name) from None
+    if number < minimum:
+        raise ValueError("%s must be at least %d" % (name, minimum))
+    if maximum is not None and number > maximum:
+        raise ValueError("%s must be at most %d" % (name, maximum))
+    return number
+
+
 def _agents_root() -> Path:
     """Repository-level ``agents/`` directory (source checkout only)."""
     here = Path(__file__).resolve()
     for parent in here.parents:
-        candidate = parent / "agents" / "java" / "LiveProbeAgent13.java"
+        candidate = parent / "agents" / "java" / "LiveProbeAgent15.java"
         if candidate.is_file():
             return parent / "agents"
     return here.parent / "agent"
@@ -100,14 +119,14 @@ def _build(path: Path) -> None:
             "live-probe.jar is missing and javac/jar are not available; "
             "build it with agents/build.ps1 or agents/build.sh"
         )
-    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build"
+    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-15"
     cache.mkdir(parents=True, exist_ok=True)
-    sources = [str(root / "java" / "LiveProbeAgent13.java"), str(root / "java" / "AttachMain.java")]
+    sources = [str(root / "java" / "LiveProbeAgent15.java"), str(root / "java" / "AttachMain.java")]
     subprocess.run([javac, "--release", "8", "-d", str(cache / "agent")] + [sources[0]], check=True)
     subprocess.run([javac, "--release", "11", "-d", str(cache / "attach")] + [sources[1]], check=True)
     manifest = cache / "manifest.txt"
     manifest.write_text(
-        "Agent-Class: LiveProbeAgent13\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
+        "Agent-Class: LiveProbeAgent15\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
         encoding="ascii",
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,44 +159,144 @@ def stop_flag_path(pid: int) -> Path:
     return Path(tempfile.gettempdir()) / "gtnh-save-inspector" / ("probe-%d.stop" % pid)
 
 
+def java_candidates(explicit: Optional[str] = None) -> List[str]:
+    """Every usable JDK 11+ candidate, in preference order.
+
+    GTNH 2.9.0 runs on Java 25 while the full EXE embeds an older runtime; the
+    attach helper is mostly version independent, but a failure with one java
+    must not stop us from trying the one the launcher actually uses.
+    """
+    ordered: List[str] = []
+    for candidate in (
+        explicit,
+        os.environ.get("GTNH_PROBE_JAVA"),
+        os.path.join(os.environ["JAVA_HOME"], "bin", "java") if os.environ.get("JAVA_HOME") else None,
+        shutil.which("java"),
+    ):
+        if candidate and os.path.isfile(candidate) and candidate not in ordered:
+            ordered.append(candidate)
+    usable = []
+    for candidate in ordered:
+        try:
+            major, _version = java_version(candidate)
+        except AttachError:
+            continue
+        if major >= 11:
+            usable.append(candidate)
+    return usable
+
+
+def _encoded_path(value):
+    return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+
+
+def probe_paths(output, stop):
+    """Keep path delimiters out of the agent's semicolon-separated options."""
+    def option(key, path):
+        value = str(path)
+        if ";" in value or value != value.strip():
+            return key + "64=" + _encoded_path(value)
+        return key + "=" + value
+
+    return option("out", output) + ";" + option("stop", stop)
+
+
+def _remove_options_file(path):
+    """A Windows reader can briefly keep the file locked after agentmain returns."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # Never hide an attach result: the JVM may be sampling already. Keep
+        # retries bounded and let even a short-lived CLI finish its cleanup.
+        def retry():
+            for delay in (0.05, 0.15, 0.3, 0.5, 1.0):
+                time.sleep(delay)
+                try:
+                    path.unlink(missing_ok=True)
+                    return
+                except OSError:
+                    continue
+
+        threading.Thread(target=retry, name="probe-options-cleanup", daemon=False).start()
+
+
+@contextmanager
+def _attach_options(jar, options):
+    # Windows HotSpot can silently truncate jar=options at 1023 bytes.
+    # Keep headroom and use a short ASCII reference for non-ASCII options
+    # too. loadAgent waits for agentmain to read the file synchronously.
+    raw = options.encode("utf-8")
+    if options.isascii() and len(str(jar).encode("utf-8")) + len(raw) < 768:
+        yield options
+        return
+    path = None
+    try:
+        try:
+            with tempfile.NamedTemporaryFile(prefix="gtnh-probe-", suffix=".args",
+                                             delete=False) as stream:
+                path = Path(stream.name)
+                stream.write(raw)
+        except OSError as exc:
+            raise AttachError("cannot write probe options: %s" % exc) from exc
+        yield "file64=" + _encoded_path(path)
+    finally:
+        if path is not None:
+            _remove_options_file(path)
+
+
 def attach_agent(
     pid: int,
     agent_args: str,
     java: Optional[str] = None,
 ) -> str:
-    """Attach the live probe agent; returns the attacher process output."""
+    """Attach the live probe agent; returns the attacher process output.
+
+    Tries the configured java first and falls back to the other installed
+    JDKs when the attach handshake fails (a mismatched runtime, a locked
+    tooling directory, ...).
+    """
     if pid <= 0:
         raise AttachError("invalid pid: %r" % pid)
-    java_path = find_java(java)
-    major, _version = java_version(java_path)
-    if major < 11:
+    candidates = java_candidates(java)
+    if not candidates:
         raise AttachError(
-            "Java %d is too old for the attach API; a JDK 11+ java is required (use --java)" % major
+            "no JDK 11+ java found; pass --java <path-to-jdk-bin/java> or set JAVA_HOME"
         )
     jar, attach_dir = ensure_artifacts()
-    command = [
-        java_path,
-        "--add-modules",
-        "jdk.attach",
-        "-cp",
-        str(attach_dir),
-        "AttachMain",
-        str(pid),
-        str(jar),
-        agent_args,
-    ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise AttachError("attach timed out") from exc
-    except OSError as exc:
-        raise AttachError("cannot run %s: %s" % (java_path, exc)) from exc
-    if result.returncode != 0:
+    with _attach_options(jar, agent_args) as options:
+        return _load_agent(pid, jar, attach_dir, options, candidates)
+
+
+def _load_agent(pid, jar, attach_dir, agent_args, candidates):
+    errors = []
+    for java_path in candidates:
+        command = [
+            java_path,
+            "--add-modules",
+            "jdk.attach",
+            "-cp",
+            str(attach_dir),
+            "AttachMain",
+            str(pid),
+            str(jar),
+            agent_args,
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append("%s: attach timed out" % java_path)
+            continue
+        except OSError as exc:
+            errors.append("%s: %s" % (java_path, exc))
+            continue
+        if result.returncode == 0:
+            return (result.stdout or "").strip()
         message = (result.stderr or result.stdout or "").strip()
-        raise AttachError("attach failed (exit %d): %s" % (result.returncode, message))
-    return (result.stdout or "").strip()
+        errors.append("%s: attach failed (exit %d): %s" % (java_path, result.returncode, message))
+    raise AttachError("; ".join(errors))
 
 
 def clear_stop_flag(pid: int) -> None:
@@ -194,3 +313,65 @@ def request_stop(pid: int) -> Path:
     path.write_text("stop\n", encoding="ascii")
     return path
 
+
+def session_stop_path(pid):
+    import uuid
+    shared = stop_flag_path(pid)
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    return shared.with_name(shared.name + "." + uuid.uuid4().hex)
+
+
+def stop_acknowledged(path, output, *, offset=0, search_all=False) -> bool:
+    """Poll an existing request without recreating a flag the JVM has removed."""
+    path = Path(path)
+    if not path.exists():
+        return True
+    try:
+        with open(output, "rb") as handle:
+            # A new writer can append a sample after our terminal record.
+            # Only search the full session once, at the timeout boundary.
+            size = os.fstat(handle.fileno()).st_size
+            handle.seek(offset if search_all else max(offset, size - 4096))
+            while handle.tell() < size:
+                line = handle.readline()
+                if not line:
+                    break
+                if b'"status"' not in line or len(line) > 4096:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(record, dict)
+                        and record.get("_session") == path.name
+                        and record.get("status") in ("done", "stopped")):
+                    path.unlink(missing_ok=True)
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def stop_session(path, output, timeout=2.0, *, offset=0):
+    """Keep the request until the JVM acknowledges termination."""
+    path = Path(path)
+    # The agent acknowledges by deleting the file. On Windows that can fail
+    # if it sees the request while Python still holds the write handle.
+    staged = path.with_name(path.name + ".tmp")
+    try:
+        staged.write_text("stop\n", encoding="ascii")
+        staged.replace(path)
+    except OSError:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    deadline = time.monotonic() + timeout
+    while True:
+        expired = time.monotonic() >= deadline
+        if stop_acknowledged(path, output, offset=offset, search_all=expired):
+            return True
+        if expired:
+            return False
+        time.sleep(0.05)

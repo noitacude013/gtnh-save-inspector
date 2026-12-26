@@ -16,7 +16,10 @@ if not os.path.isdir(RUNTIME):
     raise SystemExit("missing %s; run packaging/build-exe-full.ps1 first" % RUNTIME)
 
 datas = []
-datas += collect_data_files("gtnh_save_inspector")
+datas += collect_data_files("gtnh_save_inspector", includes=[
+    "gui/static/*", "data/profiles/*.json",
+    "live/agent/live-probe-15.jar", "live/agent/attach/*.class",
+])
 datas += collect_data_files("webview", include_py_files=False)
 for package in ("pythonnet", "clr_loader", "cffi", "bottle", "proxy_tools"):
     try:

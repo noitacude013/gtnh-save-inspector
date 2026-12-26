@@ -53,7 +53,7 @@ class RegionFile:
         base = slot * 4
         offset = int.from_bytes(self._header[base : base + 3], "big")
         count = self._header[base + 3]
-        if offset == 0 or count == 0:
+        if offset == 0 and count == 0:
             return None
         timestamp = struct.unpack_from(">i", self._timestamps, base)[0]
         return offset, count, timestamp
@@ -71,6 +71,8 @@ class RegionFile:
         if info is None:
             return None
         offset, count, _timestamp = info
+        if offset < HEADER_SECTORS or not count:
+            raise RegionError("%s: invalid sector allocation at slot %d" % (self.label, slot))
         start = offset * SECTOR_SIZE
         if start + 5 > len(self.data):
             raise RegionError(
@@ -79,6 +81,8 @@ class RegionFile:
         length = struct.unpack_from(">i", self.data, start)[0]
         if length <= 1 or length > MAX_CHUNK_BYTES:
             return None
+        if length + 4 > count * SECTOR_SIZE:
+            raise RegionError("%s: chunk exceeds allocated sectors at slot %d" % (self.label, slot))
         compression = self.data[start + 4]
         payload = self.data[start + 5 : start + 4 + length]
         if len(payload) != length - 1:
