@@ -1,9 +1,9 @@
 {
   "format": 1,
   "tool": "gtnh-save-inspector",
-  "tool_version": "1.3",
+  "tool_version": "1.3.5",
   "snapshot": {
-    "captured": "2026-12-20T00:21:13.835852+08:00",
+    "captured": "2026-12-26T23:16:05.932532+08:00",
     "source": "FixtureWorld (demo)",
     "world": "world",
     "meta": {
@@ -15,7 +15,7 @@
         "overworld"
       ],
       "scope": {
-        "tool_version": "1.3",
+        "tool_version": "1.3.5",
         "kind": "offline",
         "profile": "2.8.4",
         "profile_source": "pinned",
@@ -50,7 +50,21 @@
         "missing_dims": [],
         "status": "complete",
         "reasons": [],
-        "fast": true,
+        "fast": false,
+        "plugins": [],
+        "fast_requested": false,
+        "position_pruned": false,
+        "identity_observed": false,
+        "selector_exceptions": {
+          "excluded": [],
+          "overflow": false,
+          "custom_aliases": false
+        },
+        "ambiguous_dims": [],
+        "unverified_world": false,
+        "all_dimensions": true,
+        "world_fingerprint": null,
+        "dimension_aliases": [],
         "ambiguous": 0,
         "ambiguous_ids": [],
         "level_name": "FixtureWorld",
@@ -75,25 +89,25 @@
       "machine": "MTEEyeOfHarmony",
       "fields": {
         "mID": 15410,
+        "shutdown": "structure_incomplete",
+        "shutDownReason.key": "structure_incomplete",
         "shutDownReason": {
           "key": "structure_incomplete"
         },
-        "shutDownReason.key": "structure_incomplete",
         "progress": 29178,
         "max": 39850,
         "totalRun": 9256780,
         "lastWorkingTick": 9222292,
+        "checkRecipe": "success",
+        "checkRecipeResult.key": "success",
         "checkRecipeResult": {
           "key": "success"
         },
-        "checkRecipeResult.key": "success",
         "recipeRunning": true,
         "parallelAmount": 1,
         "astralArrayAmount": 0,
         "pityChance": 0.2102,
         "idleSinceStop": 34488,
-        "shutdown": "structure_incomplete",
-        "checkRecipe": "success",
         "stored": {
           "fluid.hydrogen": 0
         },

@@ -23,6 +23,7 @@ TAG_COMPOUND = 10
 TAG_INT_ARRAY = 11
 TAG_LONG_ARRAY = 12
 
+
 TAG_NAMES = {
     TAG_END: "end",
     TAG_BYTE: "byte",
@@ -182,16 +183,18 @@ class _Reader:
                 if name in result:
                     raise NbtError("duplicate NBT compound key %r" % name)
                 result[name] = self.payload(child_type)
+        # Keep numeric arrays distinct from a TAG_List, even when empty.
+        # Tuples survive the scan's marshal buffer and serialize as JSON arrays.
         if tag == TAG_INT_ARRAY:
             length = self.i32()
             if length < 0:
                 raise NbtError("negative int array length %d" % length)
-            return [self.i32() for _ in range(length)]
+            return tuple(self.i32() for _ in range(length))
         if tag == TAG_LONG_ARRAY:
             length = self.i32()
             if length < 0:
                 raise NbtError("negative long array length %d" % length)
-            return [self.i64() for _ in range(length)]
+            return tuple(self.i64() for _ in range(length))
         raise NbtError("unknown NBT tag type %d at offset %d" % (tag, self.pos))
 
 

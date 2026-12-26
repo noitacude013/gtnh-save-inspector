@@ -1,10 +1,12 @@
 """GUI HTTP API integration tests (no browser required)."""
 
+import contextlib
 import json
 import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,21 +23,17 @@ FIXTURE_ROOT = os.path.dirname(FIXTURE)
 class GuiApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.workspace = tempfile.mkdtemp(prefix="gtnh-gui-test-")
-        cls._old_config = os.environ.get("GTNH_INSPECTOR_CONFIG")
-        os.environ["GTNH_INSPECTOR_CONFIG"] = os.path.join(cls.workspace, "config.json")
+        stack = contextlib.ExitStack()
+        cls.addClassCleanup(stack.close)
+        cls.workspace = stack.enter_context(tempfile.TemporaryDirectory(prefix="gtnh-gui-test-"))
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "GTNH_INSPECTOR_CONFIG": os.path.join(cls.workspace, "config.json"),
+        }))
         cls.server = GuiServer(port=0, workspace=cls.workspace)
+        stack.callback(cls.server.stop)
         cls.server.start()
         cls.base = "http://127.0.0.1:%d" % cls.server.port
         cls.token = cls.server.token
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.stop()
-        if cls._old_config is None:
-            os.environ.pop("GTNH_INSPECTOR_CONFIG", None)
-        else:
-            os.environ["GTNH_INSPECTOR_CONFIG"] = cls._old_config
 
     def request(self, method, path, body=None, auth=True):
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -48,7 +46,8 @@ class GuiApiTest(unittest.TestCase):
             with urllib.request.urlopen(request, timeout=30) as response:
                 return response.status, json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def scan(self, body):
         status, job = self.request("POST", "/api/jobs/scan", body)
@@ -188,9 +187,10 @@ class GuiApiTest(unittest.TestCase):
             shutil.rmtree(directory, ignore_errors=True)
 
     def test_stop_before_start_does_not_hang(self):
-        server = GuiServer(port=0, workspace=tempfile.mkdtemp(prefix="gtnh-stop-"))
-        server.stop()
-        self.assertTrue(server._closed)
+        with tempfile.TemporaryDirectory(prefix="gtnh-stop-") as workspace:
+            server = GuiServer(port=0, workspace=workspace)
+            server.stop()
+            self.assertTrue(server._closed)
 
     def test_snapshot_download_and_validation(self):
         job = self.scan({"world": FIXTURE})
@@ -213,10 +213,11 @@ class GuiApiTest(unittest.TestCase):
         )
         request.add_header("X-GTNH-Token", self.token)
         try:
-            urllib.request.urlopen(request, timeout=10)
-            self.fail("unregistered path was served")
+            with urllib.request.urlopen(request, timeout=10):
+                self.fail("unregistered path was served")
         except urllib.error.HTTPError as exc:
-            self.assertEqual(exc.code, 403)
+            with exc:
+                self.assertEqual(exc.code, 403)
 
         bad = os.path.join(self.workspace, "bad-snapshot.json")
         with open(bad, "w", encoding="utf-8") as handle:

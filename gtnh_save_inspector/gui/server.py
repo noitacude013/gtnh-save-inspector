@@ -41,7 +41,7 @@ from ..machines import (
     set_active_profile,
 )
 from ..filters import filter_entries, matches, parse_filters, resolve_field
-from ..live.convert import agent_filter, live_candidates, multiblocks_only, selects_all
+from ..live.convert import agent_filter, live_candidates, probe_machine_options, selects_all
 from ..live.sampler import read_complete
 from ..live.attach import probe_integer, probe_paths, session_stop_path, stop_acknowledged, stop_session
 from ..live import (
@@ -52,7 +52,7 @@ from ..live import (
     read_samples,
 )
 from ..live.changes import diff_entries, filter_changes
-from ..live.evidence import valid_matches
+from ..live.evidence import scoped_sample, valid_matches
 from ..live.findgame import AmbiguousGameError, find_game_pid, find_games, process_alive
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -1332,17 +1332,10 @@ class LiveSession:
         # The JVM filter and decoder must share the same profile until reconnect,
         # including when a one-shot inspection temporarily suspends the watch.
         self.profile = profile
-        self.machine = agent_filter(machine, profile)
         self.machine_selector = machine
         self.max_machines = max(1, int(max_machines or 500))
-        # An explicit machine filter means "show me this one", so the agent must
-        # not pre-filter it away; otherwise default to multiblocks only, before
-        # the agent's per-sample budget is consumed by pipes and hatches.
-        self.multiblocks_only = multiblocks_only(machine, self.include_fallback)
-        if self.machine:
-            args += ";filter=" + self.machine
-        elif self.multiblocks_only:
-            args += ";mbonly=true"
+        options, self.class_id_prefilter = probe_machine_options(machine, self.include_fallback, profile)
+        args += options
         dim_ids = []
         for dim in _filter_list(dims):
             dim_id = dimension_id_of(dim)
@@ -1388,11 +1381,13 @@ class LiveSession:
                 self.previous_status = self.status
                 self.status = "stopped"
             return False
+        sample = scoped_sample(sample, self.dim_ids)
         machines = sample.get("machines")
         if machines is None:
             return True
         entries = [
-            machine_to_entry(machine, dim_labels=self.dim_labels) for machine in machines
+            machine_to_entry(machine, dim_labels=self.dim_labels, protocol=sample.get("probeProtocol"))
+            for machine in machines
         ]
         candidates = live_candidates(entries, self.machine_selector, self.include_fallback, self.profile)
         entries = filter_entries(candidates, rules)
@@ -1402,6 +1397,8 @@ class LiveSession:
             max_machines=self.max_machines, candidates=candidates, entries=entries,
             pid=self.pid, world=self.world_name or None, role="watch",
         )
+        if self.class_id_prefilter and sample.get("classIdExcluded") is False:
+            metadata["scope"]["class_id_prefilter"] = True
         changes = []
         if self.changes and "incomplete_sample" not in metadata["scope"]["reasons"]:
             partial = metadata["scope"]["status"] != "complete"

@@ -23,7 +23,8 @@ def machine(mid=15410, x=104, progress=1):
 
 
 def frame(*machines, stamp=1000):
-    return {"time": stamp, "tick": stamp // 50, "count": len(machines), "machines": machines}
+    return {"time": stamp, "tick": stamp // 50, "count": len(machines), "machines": machines,
+            "probeProtocol": 21, "classIdExcluded": False, "excludedClasses": []}
 
 
 def read(path):

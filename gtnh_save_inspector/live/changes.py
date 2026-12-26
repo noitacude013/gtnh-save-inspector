@@ -29,6 +29,9 @@ def format_changes(changes: list, limit: int = 0) -> list:
             lines.append("[%s] %s pos=%s %s" % (status, dim, pos, change.get("machine") or ""))
             continue
         lines.append("[changed] %s pos=%s %s" % (dim, pos, change.get("machine") or ""))
+        if "runtime_class_before" in change:
+            lines.append("  runtime class    : %s -> %s" % (
+                change["runtime_class_before"], change["runtime_class_after"]))
         if "machine_id_before" in change and "mID" not in (change.get("fields") or {}):
             lines.append("  mID              : %s -> %s" % (change["machine_id_before"], change["machine_id_after"]))
         for name, values in (change.get("fields") or {}).items():

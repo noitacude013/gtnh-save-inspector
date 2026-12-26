@@ -7,8 +7,63 @@ from functools import lru_cache
 import re
 
 from ..core.identity import registered_identity_ok
+from ..core.preview import encoded_path
 from ..core.snapshot import _entry_key
 from ..machines import registry
+from ..measurements import DecimalReading, INVALID_READING
+
+
+_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:E[+-]?[0-9]{1,10})?")
+
+
+def validate_extension_numbers(entry, protocol, *, source=False):
+    """Mark gaps before clipping, then bind numeric tags in the decoded or saved row."""
+    if type(protocol) is not int or protocol != 21 or entry.get("extractor"):
+        return entry
+    gaps = set(entry.get("invalid_fields", ()))
+
+    def invalid(path):
+        if source:
+            return INVALID_READING
+        gaps.add(encoded_path(path))
+        return None
+
+    def bind(value, path):
+        if isinstance(value, dict):
+            # The keys of these containers are real Java field or storage
+            # names. Even a literal field called "$decimal" is legal.
+            container = not source and len(path) == 1 and (
+                path[0] in ("raw", "extra", "stored", "storedEntries") or "*" in path[0])
+            if path and not container and ("$decimal" in value or "$invalidNumber" in value):
+                text = value.get("$decimal")
+                if value.keys() == {"$decimal"} and isinstance(text, str) and _DECIMAL.fullmatch(text):
+                    return value if source else DecimalReading(value)
+                return invalid(path)
+            if path and not container and "fluid" in value:
+                amount = value.get("amount")
+                if type(amount) not in (int, float) and not (
+                        isinstance(amount, dict) and "$decimal" in amount):
+                    value = dict(value, amount=invalid(path + ("amount",)))
+            items = value.items()
+        elif isinstance(value, list):
+            items = enumerate(value)
+        else:
+            return value
+        result = value
+        for key, item in items:
+            if isinstance(item, (dict, list)):
+                bound = bind(item, path + (key,))
+                if bound is not item:
+                    if result is value:
+                        result = value.copy()
+                    result[key] = bound
+        return result
+
+    if "fields" in entry:
+        entry["fields"] = bind(entry["fields"], ())
+    if gaps:
+        entry["invalid_fields"] = sorted(gaps)
+    return entry
 
 
 def runtime_names(entry):
@@ -149,3 +204,67 @@ def valid_matches(candidates, matches):
     counts.pop(None, None)
     return [entry for entry in matches
             if counts[_entry_key(entry)] == 1 and not live_identity_conflict(entry)]
+
+
+def scoped_sample(sample, dims):
+    """Validate the transport before a row can witness a CLI or GUI alert."""
+    machines = sample.get("machines")
+    if not isinstance(machines, (list, tuple)):
+        return sample
+    # Legacy bridges have no protocol field. New coverage flags, however,
+    # require an exact protocol match to interpret the associated readings.
+    protocol = sample.get("probeProtocol")
+    if ("probeProtocol" in sample or "classIdExcluded" in sample or "excludedClasses" in sample) and (
+            type(protocol) is not int or protocol != 21):
+        return dict(sample, machines=[], count=sample.get("count", len(machines)), protocolConflict=True)
+    missing = sample.get("missingDims", [])
+    if not isinstance(missing, list) or any(type(d) is not int for d in missing):
+        # A damaged census cannot establish which row came from a loaded
+        # world. Allow a subsequent well-formed frame to satisfy the watch.
+        return dict(sample, machines=[], count=sample.get("count", len(machines)), dimensionConflict=True)
+    excluded = set(missing)
+    if not dims and not excluded:
+        return sample
+    kept = [row for row in machines if not isinstance(row, dict) or (
+        type(row.get("dim")) is int and row["dim"] not in excluded
+        and (not dims or row["dim"] in dims))]
+    if len(kept) == len(machines):
+        return sample
+    return dict(sample, machines=kept, count=sample.get("count", len(machines)), dimensionConflict=True)
+
+
+def _possible_double_integer(value):
+    # A rounded ParameterOut can only yield a binary64-representable
+    # integer. Odd large integers retained their exact integer wire type.
+    if type(value) is not int or abs(value) < 2**53 or value.bit_length() > 1024:
+        return False
+    try:
+        return float(value) == value
+    except OverflowError:
+        return False
+
+
+def legacy_extension_unverified(entry, paths=None):
+    """Detect readings that older Java/Python conversions could silently narrow."""
+    hashes = entry.get("preview_hashes", {})
+    for root, values in (entry.get("fields") or {}).items():
+        if not isinstance(values, dict) or (root not in ("extra", "raw", "stored") and "*" not in root):
+            continue
+        if root in hashes and (paths is None or root in paths):
+            # A hidden parameter, fluid or array was already narrowed before
+            # the old digest was computed. Visible peers remain queryable.
+            return True
+        for name, value in values.items():
+            path = root + "." + name
+            if isinstance(value, dict) and "fluid" in value and "amount" in value:
+                path += ".amount"
+            elif isinstance(value, list):
+                if (encoded_path((root, name)) not in hashes and
+                        not any(type(item) is float or _possible_double_integer(item) for item in value)):
+                    continue
+            elif not (_possible_double_integer(value) or type(value) is float):
+                continue
+            if paths is None or any(path == p or path.startswith(p + ".") or p.startswith(path + ".")
+                                    for p in paths):
+                return True
+    return False

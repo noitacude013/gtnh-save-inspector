@@ -16,15 +16,15 @@ public class ProbeNumbers extends ProbeReview.Server {
     }
 
     public static void main(String[] args) {
-        LiveProbeAgent19.Session session = new LiveProbeAgent19.Session(
+        LiveProbeAgent20.Session session = new LiveProbeAgent20.Session(
             1, System.out, null, null, null, "#15410", "machines", 100, 400,
             null, 0, 0, 0, 1, 1, false, false);
-        LiveProbeAgent19.current = session;
+        LiveProbeAgent20.current = session;
         for (boolean number : new boolean[] {true, false}) {
             ProbeNumbers server = new ProbeNumbers();
             server.worldServers[0].loadedTileEntityList.add(
                 new BaseMetaTileEntity(15410, 104, new Numeric(number)));
-            System.out.println(LiveProbeAgent19.sample(session, server));
+            System.out.println(LiveProbeAgent20.sample(session, server));
         }
     }
 }

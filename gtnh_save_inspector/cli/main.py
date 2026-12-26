@@ -26,7 +26,8 @@ from .protocol import (
     configure_stdio, prepare_outputs,
 )
 from ..live.attach import probe_integer, probe_paths, session_stop_path, stop_session
-from ..live.convert import live_candidates, multiblocks_only, probe_filter, selects_all
+from ..live.evidence import scoped_sample, valid_matches
+from ..live.convert import live_candidates, multiblocks_only, probe_machine_options, selects_all
 from ..live.findgame import process_alive
 from ..machines import get_active_profile
 from ..measurements import valid_inventory_summary
@@ -260,9 +261,16 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 
     def error(self, message):
         argv = getattr(self, "_argv", sys.argv[1:])
+        requested = any(t == "--report" or t.startswith("--report=") for t in argv)
         if any(flag in argv for flag in ("--json", "--jsonl")):
-            print(json.dumps({"error": message, "code": 2}, ensure_ascii=False), file=sys.stderr)
+            # Destinations have not been checked against inputs. Never
+            # replace a file using a partially parsed command line.
+            error = {"error": message, "code": 2, "status": "ERROR", "exit_code": 2,
+                     "reason": "argument_error", "report_written": False}
+            print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
             raise SystemExit(2)
+        if requested:
+            message += " (no report written, ignore any existing report)"
         super().error(message)
 
 
@@ -336,17 +344,14 @@ def _sampling_options(args, out, stop):
         options += ";timeoutNanos=%d" % max(1, int(timeout * 1_000_000_000))
     if args.out:
         options += ";session=" + stop.name
-    machine_filter, args.class_id_prefilter = probe_filter(args.machine, get_active_profile())
-    if machine_filter:
-        options += ";filter=" + machine_filter
+    machine_options, args.class_id_prefilter = probe_machine_options(args.machine, args.all, get_active_profile())
+    options += machine_options
     if args.dim:
         options += ";dim=" + ",".join(str(d) for d in args.dim)
     if args.max:
         options += ";max=%d" % args.max
     if getattr(args, "samples", 0):
         options += ";samples=%d" % args.samples
-    if _probe_multiblocks_only(args):
-        options += ";mbonly=true"
     return options
 
 
@@ -390,7 +395,7 @@ def _live_metadata(args, world_name, sample, candidates, entries, role):
         world=world_name or None, role=role,
         until=getattr(args, "until", None) if role != "history" else None,
     )
-    if getattr(args, "class_id_prefilter", False):
+    if getattr(args, "class_id_prefilter", False) and sample.get("classIdExcluded") is False:
         meta["scope"]["class_id_prefilter"] = True
     return meta
 
@@ -415,7 +420,8 @@ def _sample_rows(sample, dim_labels=None):
         for item in machines
     ):
         raise ValueError("invalid probe sample: expected a list of machines")
-    return [machine_to_entry(item, dim_labels=dim_labels) for item in machines]
+    return [machine_to_entry(item, dim_labels=dim_labels, protocol=sample.get("probeProtocol"))
+            for item in machines]
 
 
 def _sample_candidates(entries, include_fallback, machine):
@@ -498,6 +504,7 @@ def cmd_probe_dump(args) -> int:
     empty_message = "no machines returned within %.2gs (probe file: %s)" % (args.timeout, out)
     if sample is None:
         return _error(args, empty_message, 1, reason=empty_reason)
+    sample = scoped_sample(sample, args.dim)
     candidates = _sample_entries(sample, dim_labels, include_fallback=args.all, machine=args.machine)
     entries = filter_entries(candidates, rules)
     meta = _live_metadata(args, world_name, sample, candidates, entries, "dump")
@@ -588,7 +595,6 @@ def cmd_probe_watch(args) -> int:
     from .watch import WatchOutput, WatchResult, change_fields
     from ..live import AttachError, attach_agent, clear_stop_flag, follow_samples
     from ..live.changes import diff_entries, filter_changes, format_changes
-    from ..live.evidence import valid_matches
 
     until_rules = parse_filters(args.until)
     rules = parse_filters(args.where)
@@ -654,6 +660,7 @@ def cmd_probe_watch(args) -> int:
                     continue
                 if "machines" not in sample:
                     continue
+                sample = scoped_sample(sample, args.dim)
                 rows = _sample_rows(sample, dim_labels)
                 candidates = _sample_candidates(rows, args.all, args.machine)
                 entries = filter_entries(candidates, rules)

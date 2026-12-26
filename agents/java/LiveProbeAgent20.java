@@ -6,6 +6,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.math.BigInteger;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -21,7 +22,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Live probe agent for gtnh-save-inspector (protocol version 20).
+ * Live probe agent for gtnh-save-inspector (protocol version 21).
  *
  * Attached to a running GTNH client/server JVM, it periodically writes one JSON line
  * describing every GregTech meta tile entity it can find:
@@ -31,6 +32,7 @@ import java.util.TreeSet;
  *  "dim":180,"x":..,"y":..,"z":..,"chunk":[cx,cz],"chunkModified":true,
  *  "fields":{...},"inventory":{...}}]}
  *
+ * Version 21 separates evidence-only IDs from the row budget and preserves extension numbers.
  * Version 20 emits reflected BigInteger values as integers, preserving the
  * distinction from decimal strings in extension fields.
  * Version 19 distinguishes unreadable item counts from zero and reports each
@@ -57,7 +59,7 @@ import java.util.TreeSet;
  * out=PATH;stop=PATH;session=ID;interval=1000;filter=A,B;samples=1;timeoutNanos=0;log=PATH;maxfields=400
  * mbonly=true;delegates=false;mode=machines|worlds|chunk|te;max=500
  */
-public class LiveProbeAgent19 {
+public class LiveProbeAgent20 {
 
     /** Parse the filter once per attach, even for multi-ID pipe families. */
     static final class MachineFilter {
@@ -103,6 +105,9 @@ public class LiveProbeAgent19 {
         final PrintStream log;
         final String stopPath;
         final String sessionTag;
+        MachineFilter evidence;
+        MachineFilter registeredMultiblocks;
+        final Map<String, Set<Integer>> skipPairs = new HashMap<String, Set<Integer>>();
         final MachineFilter filter;   // null = all
         final String mode;        // machines | worlds | chunk | te
         final int maxMachines;
@@ -196,6 +201,7 @@ public class LiveProbeAgent19 {
         String logPath = null;
         String stopPath = null;
         String sessionTag = null;
+        String evidence = null, registeredMultiblocks = null, skipPairs = null;
         String filter = null;
         String mode = "machines";
         int maxMachines = 500;
@@ -229,6 +235,12 @@ public class LiveProbeAgent19 {
                         stopPath = decodePath(value);
                     } else if (key.equals("session")) {
                         sessionTag = value;
+                    } else if (key.equals("evidence")) {
+                        evidence = value;
+                    } else if (key.equals("skipPairs")) {
+                        skipPairs = value;
+                    } else if (key.equals("mbids")) {
+                        registeredMultiblocks = value;
                     } else if (key.equals("filter")) {
                         filter = value.isEmpty() ? null : value;
                     } else if (key.equals("interval")) {
@@ -305,15 +317,31 @@ public class LiveProbeAgent19 {
         // Changing current invalidates the previous sampler. Only its own
         // thread may close the streams, after notifying its reader of exit.
         Session session;
-        synchronized (LiveProbeAgent19.class) {
+        synchronized (LiveProbeAgent20.class) {
             generationCounter++;
             session = new Session(generationCounter, out, log, stopPath, sessionTag, filter, mode,
                     maxMachines, maxFields, dimFilter, targetX, targetY, targetZ,
                     intervalMs, samplesLeft, multiblocksOnly, expandDelegates);
+            if (evidence != null && session.filter != null) {
+                session.evidence = new MachineFilter(evidence);
+                session.filter.ids.removeAll(session.evidence.ids);
+            }
+            if (registeredMultiblocks != null) {
+                session.registeredMultiblocks = new MachineFilter(registeredMultiblocks);
+            }
+            if (skipPairs != null) {
+                for (String pair : skipPairs.split(",")) {
+                    String[] parts = pair.split(":", 2);
+                    if (parts.length == 2) {
+                        session.skipPairs.computeIfAbsent(parts[1], key -> new HashSet<Integer>())
+                                .add(Integer.valueOf(parts[0]));
+                    }
+                }
+            }
             session.timeoutNanos = timeoutNanos;
             current = session;
         }
-        logline(session, "live probe 19 attached (protocol=20, generation=" + session.generation
+        logline(session, "live probe 20 attached (protocol=21, generation=" + session.generation
                 + ", interval=" + intervalMs + "ms, filter=" + filter
                 + ", mbonly=" + multiblocksOnly + ")");
         retirePreviousAgent(session);
@@ -334,7 +362,7 @@ public class LiveProbeAgent19 {
                             + "\"" + (session.timedOut ? ",\"timedOut\":true" : "")
                             + ",\"time\":" + System.currentTimeMillis() + "}");
                     closeQuietly(session);
-                    synchronized (LiveProbeAgent19.class) {
+                    synchronized (LiveProbeAgent20.class) {
                         if (current == session) current = null;
                     }
                     if (session.stopPath != null && session.stopPath.contains(".stop.")) {
@@ -370,8 +398,8 @@ public class LiveProbeAgent19 {
             String name = prior.getName();
             if (!"LiveProbeAgent14".equals(name) && !"LiveProbeAgent15".equals(name)
                     && !"LiveProbeAgent16".equals(name) && !"LiveProbeAgent17".equals(name)
-                    && !"LiveProbeAgent18".equals(name)) continue;
-            if (prior.getClassLoader() != LiveProbeAgent19.class.getClassLoader()) continue;
+                    && !"LiveProbeAgent18".equals(name) && !"LiveProbeAgent19".equals(name)) continue;
+            if (prior.getClassLoader() != LiveProbeAgent20.class.getClassLoader()) continue;
             try {
                 Field currentField = prior.getDeclaredField("current");
                 if (!(name + "$Session").equals(currentField.getType().getName())) continue;
@@ -756,6 +784,10 @@ public class LiveProbeAgent19 {
         // Mark a world present before reading entities. An empty list, a
         // read failure and an exhausted machine budget all differ from
         // a dimension that the server never loaded.
+        boolean classIdExcluded = false;
+        // A class can be used with an ID that is not in the profile.
+        // Retain only distinct names, never the excluded machine fields.
+        Set<String> excludedClasses = new TreeSet<String>();
         Set<Integer> missingDims = new TreeSet<Integer>();
         if (session.dimFilter != null) missingDims.addAll(session.dimFilter);
         long lastStopCheck = System.nanoTime();
@@ -799,8 +831,22 @@ public class LiveProbeAgent19 {
                     if (rows.size() >= session.maxMachines || !isGregTechTile(tileEntity)) continue;
                     Object mte = mteOf(tileEntity);
                     if (mte == null) continue;
-                    if (session.multiblocksOnly && !isMultiblockClass(mte)) continue;
-                    if (session.filter != null && !session.filter.matches(tileEntity, mte)) continue;
+                    boolean excluded = session.multiblocksOnly && !(session.registeredMultiblocks == null
+                            ? isMultiblockClass(mte) : session.registeredMultiblocks.matches(tileEntity, mte));
+                    // A known registration from another pack can share the
+                    // selected ID but belong to a different category. Never
+                    // spend a requested row on that exact (ID, class) pair.
+                    Set<Integer> otherCategory = session.skipPairs.get(mte.getClass().getName());
+                    if (otherCategory != null && otherCategory.contains(metaTileId(tileEntity, mte))) excluded = true;
+                    if (excluded || (session.filter != null && !session.filter.matches(tileEntity, mte))) {
+                        if (excludedClasses.size() <= 512) excludedClasses.add(mte.getClass().getName());
+                        // Count excluded siblings as negative evidence without serializing
+                        // their fields or spending a slot needed by an exact class.
+                        if (session.evidence != null && session.evidence.matches(tileEntity, mte)) {
+                            classIdExcluded = true;
+                        }
+                        continue;
+                    }
                     String json = position == null ? null : machineJson(session, mte, tileEntity, world, position);
                     if (json != null) {
                         rows.add(json);
@@ -824,11 +870,25 @@ public class LiveProbeAgent19 {
                 machines.append(row);
             }
         }
+        StringBuilder omitted = new StringBuilder();
+        if (excludedClasses.size() <= 512 && rows.size() < session.maxMachines) {
+            omitted.append(",\"excludedClasses\":[");
+            boolean firstClass = true;
+            for (String name : excludedClasses) {
+                if (!firstClass) omitted.append(',');
+                firstClass = false;
+                omitted.append(quote(name));
+            }
+            omitted.append(']');
+        }
         return "{\"time\":" + System.currentTimeMillis()
             + (session.timeoutNanos > 0 ? ",\"elapsedMs\":"
                 + ((System.nanoTime() - session.startedNanos) / 1000000L) : "")
             + ",\"tick\":" + tick
             + ",\"failedDims\":" + failedDims
+            + ",\"probeProtocol\":21"
+            + ",\"classIdExcluded\":" + classIdExcluded
+            + omitted
             + ",\"missingDims\":" + missingDims
             + ",\"count\":" + rows.size()
             + ",\"machines\":[" + machines + "]}";
@@ -1100,9 +1160,9 @@ public class LiveProbeAgent19 {
         // ("fluid.tile.water") never matches an offline value, so prefer getName
         // and only fall back for older/odd fluid implementations.
         String fluidName = stringMethod(fluid, "getName", "getUnlocalizedName");
-        Integer amount = intObject(fieldValue(stack, "amount", "field_77991_e"));
+        Object amount = fieldValue(stack, "amount", "field_77991_e");
         return "{\"fluid\":" + quote(fluidName == null ? "?" : fluidName)
-            + ",\"amount\":" + (amount == null ? 0 : amount) + "}";
+            + ",\"amount\":" + (amount instanceof Number ? numberJson(amount) : "null") + "}";
     }
 
     static String stringMethod(Object target, String... names) {
@@ -1562,6 +1622,8 @@ public class LiveProbeAgent19 {
         return null;
     }
 
+    static final String INVALID_NUMBER = "{\"$invalidNumber\":true}";
+
     static String entryFor(String name, Object value) {
         if (value == null) {
             return null;
@@ -1569,6 +1631,7 @@ public class LiveProbeAgent19 {
         if (value instanceof Boolean) {
             return value.toString();
         }
+        if (value instanceof BigDecimal || atomicInteger(value)) return numberJson(value);
         if (value instanceof Integer || value instanceof Long || value instanceof Short
             || value instanceof Byte || value instanceof BigInteger) {
             return value.toString();
@@ -1576,7 +1639,7 @@ public class LiveProbeAgent19 {
         if (value instanceof Float || value instanceof Double) {
             double number = ((Number) value).doubleValue();
             if (Double.isNaN(number) || Double.isInfinite(number)) {
-                return null;
+                return INVALID_NUMBER;
             }
             return Double.toString(number);
         }
@@ -1596,12 +1659,7 @@ public class LiveProbeAgent19 {
         // TecTech Parameters$Group$ParameterOut wraps a double (e.g. MTEQuantumComputer.availableData)
         if (value.getClass().getName().endsWith("ParameterOut")) {
             Object raw = methodValue(value, "get");
-            if (raw instanceof Number) {
-                double number = ((Number) raw).doubleValue();
-                if (!Double.isNaN(number) && !Double.isInfinite(number)) {
-                    return Double.toString(number);
-                }
-            }
+            if (raw instanceof Number) return numberJson(raw);
         }
         return null;
     }
@@ -1647,14 +1705,30 @@ public class LiveProbeAgent19 {
         return String.valueOf(value);
     }
 
+    static boolean atomicInteger(Object value) {
+        return value instanceof java.util.concurrent.atomic.AtomicInteger
+            || value instanceof java.util.concurrent.atomic.AtomicLong
+            || value instanceof java.util.concurrent.atomic.LongAdder
+            || value instanceof java.util.concurrent.atomic.LongAccumulator;
+    }
+
     static String numberJson(Object value) {
         if ((value instanceof Float || value instanceof Double)
                 && !Double.isFinite(((Number) value).doubleValue())) {
-            return "null";
+            return INVALID_NUMBER;
         }
-        if (value instanceof Number) {
-            return value.toString();
+        if (value instanceof BigDecimal) {
+            // A JSON decimal would round during ordinary JSON decoding. Keep the
+            // exact decimal distinguishable from a string and from a binary float.
+            return "{\"$decimal\":" + quote(value.toString()) + "}";
         }
+        if (value instanceof Integer || value instanceof Long || value instanceof Short
+                || value instanceof Byte || value instanceof BigInteger
+                || value instanceof Float || value instanceof Double) return value.toString();
+        if (atomicInteger(value)) return Long.toString(((Number) value).longValue());
+        // A custom Number may not be representable by a double or a long.
+        // Do not let two unreadable array elements compare as equal nulls.
+        if (value instanceof Number) return INVALID_NUMBER;
         return quote(String.valueOf(value));
     }
 

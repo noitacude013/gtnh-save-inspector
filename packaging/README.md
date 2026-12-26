@@ -44,7 +44,7 @@ available from the Python install / repository.
 
 - `gtnh_save_inspector` Python package
 - `gui/static/*` frontend files
-- `live/agent/live-probe-19.jar` (Agent 19, protocol 20) and `live/agent/attach/*.class`
+- `live/agent/live-probe-20.jar` (Agent 20, protocol 21) and `live/agent/attach/*.class`
 - `data/profiles/*.json` (machine profiles for GTNH 2.8.4 and 2.9.0)
 - pywebview + pythonnet + clr_loader dependencies
 - app icon

@@ -251,21 +251,27 @@ def describe_cli(args, parser):
                                 "invalidate both positive and zero counts",
                      "point": "show and dump with --strict verify uniqueness across the selected dimensions. "
                               "Incomplete coordinates can also prevent a unique match",
-                     "dimensions": "0 is the root, ./overworld is the literal child folder. "
+                     "dimensions": "0 and overworld select the root. ./0 and ./overworld are literal child folders. "
                                    "Request nested folders explicitly and use exact spelling for collisions",
-                     "targets": "use --machine ID or --all for non-multiblocks. Keep the original "
+                     "targets": "use one offline --machine ID or --all for non-multiblocks. "
+                                "Only live selectors accept comma-separated IDs. Keep the original "
                                 "filters when narrowing a snapshot",
+                     "catalog": "compatibility_only means a registration with common fields but no dedicated class",
                      "comparison": "use --max-changes 0 for no changes. A change in --machine membership "
-                                   "sets selection_changed and cannot be ignored by field masks",
+                                   "sets selection_changed and cannot be ignored by field masks. "
+                                   "Mask real fields, not __type__ or __omitted__ change labels",
                      "legacy": "recapture for preview_unverified, legacy_filter_unverified, "
                                "legacy_inventory_unverified, legacy_dimensions_unverified, "
-                               "legacy_bytes_unverified or legacy_number_unverified",
+                               "legacy_bytes_unverified, legacy_fields_unverified or legacy_number_unverified. "
+                               "recorded_dims_only restricts old results to the listed dimensions",
                      "live": "runtime_class and runtime_full_class preserve JVM matching. "
                              "An ID may cover only part of a class. Recapture the class or all machines. "
-                             "Unreadable inventory counts set invalid_fields",
+                             "Runtime class changes count as identity changes. "
+                             "Unreadable inventory counts or fluid amounts set invalid_fields",
                      "single_value": "a non-repeatable value option can occur only once, including aliases"},
         "formats": {"json": "single document, probe watch emits one object for one frame or an array otherwise",
-                    "jsonl": "one record per line", "errors": "stderr JSON with error and code",
+                    "jsonl": "one record per line", "errors": "stderr JSON with error and code. "
+                    "Argument parsing failures set report_written=false. Discard old reports",
                     "integer_paths": "with --safe-integers restore only tagged strings in scan, diff, "
                                      "show, dump, groups, probe output and reports. Paths start at the "
                                      "document root, each JSONL row, watch frame or probe dump machine",
@@ -276,7 +282,11 @@ def describe_cli(args, parser):
                                   "Ordinary objects can also have a hex key",
                     "preview_kinds": "identifies the type at each truncated path. Generated size hints "
                                      "are unavailable as field values",
-                    "numbers": "omit underscores in numbers, coordinates and numeric options. "
+                    "grouping": "preview_hashes distinguish hidden tails. unverified_members indicates "
+                                "an incomplete upgrade group",
+                    "live_decimal": "protocol 21 stores exact decimal readings as {$decimal: string}. "
+                                    "Compare or mask the field itself, without the .$decimal suffix",
+                    "numbers": "omit grouping separators and underscores in numbers, coordinates and numeric options. "
                                "Use complete exponents such as 1e+3. Quote numeric-looking text. "
                                "Integral doubles in signed long range compare as exact integers. "
                                "Other doubles use their displayed decimal value. An unavailable delta is null",
@@ -330,7 +340,9 @@ def cmd_machines(args):
         for item in rows:
             profile = profile_for_pack(item["pack"])
             machine = profile.machine_for_id(item["ids"][0]) if len(item["ids"]) == 1 else None
-            if machine is None or machine.class_name != item["class"]:
+            if item.get("compatibility_only"):
+                machine = profile.compatibility_machine(item["ids"][0])
+            elif machine is None or machine.class_name != item["class"]:
                 machine = profile.machine_for_class(item["class"])
             item["fields"] = describe_fields(profile, machine, wanted) if machine else []
             if wanted:
@@ -351,6 +363,8 @@ def cmd_machines(args):
                 print("%-28s %-11s %-10s %s  [%s]" % (
                     item["label"], item["category"], ",".join(str(v) for v in item["ids"][:4]) or "-",
                     item["name"], item["pack"]))
+                if item.get("compatibility_only"):
+                    print("  registration only (common fields, no dedicated class)")
                 for field in item.get("fields", ()):
                     print("  %-26s %-10s %-6s %s" % (
                         field["name"], field["kind"], field.get("unit", ""),

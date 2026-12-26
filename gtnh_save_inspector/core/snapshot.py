@@ -15,11 +15,15 @@ from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from .. import __version__
-from ..dimensions import ambiguous_dimensions, dimension_key
-from ..measurements import difference, reading
-from .legacy import capture_version, comparison_uncertainty
+from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
+from ..machines import validate_offline_machine
+from ..measurements import DecimalReading, difference, offline_gaps, reading
+from .legacy import capture_version, comparison_uncertainty, legacy_folders
 from ..filters import matches as entry_matches, normalize_measurements, resolve_field
-from .preview import SHADOWABLE_METADATA, ambiguous_path, mask_path as _mask_path, preview_changes
+from .preview import (
+    SHADOWABLE_METADATA, ambiguous_path, mask_path as _mask_path, masked_plugin_gaps,
+    note_preview_gaps, preview_changes,
+)
 from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query, query_scope
 from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_scan_rows
 
@@ -174,7 +178,9 @@ def remaining_fields(changes, ignored):
                 nested.setdefault(path[0], []).append(path[1:])
     result = _FieldChanges({}, sources, entries)
     for name, values in changes.items():
-        if (name in ignored or values.get("alias_of") in ignored
+        # Synthetic report labels can also be actual hidden NBT names.
+        # Only a resolved data selector may authorize an evidence change.
+        if (("preview_masks" not in values and name in ignored) or values.get("alias_of") in ignored
                 or any(path in ignored for path in values.get("preview_masks", ()))):
             continue
         if name in nested:
@@ -190,7 +196,9 @@ def remaining_fields(changes, ignored):
 def changed_paths(fields):
     """Describe unexpected changes using the same dotted paths as queries."""
     def walk(name, old, new):
-        if isinstance(old, dict) and isinstance(new, dict):
+        if isinstance(old, DecimalReading) or isinstance(new, DecimalReading):
+            yield name
+        elif isinstance(old, dict) and isinstance(new, dict):
             for key in sorted(old.keys() | new.keys()):
                 path = name + "." + key
                 if key not in old or key not in new:
@@ -409,13 +417,18 @@ def _entry_key(entry: dict, physical=()) -> Optional[Tuple]:
     position = entry.get("pos")
     if not _valid_position(dim, position):
         return None
-    key = ("folder", dim) if dim in physical else dimension_key(dim)
+    key = dimension_key(dim, physical)
     return key, tuple(position)
 
 
 def snapshot_entry(payload, dim, pos):
     """Look up one unambiguous position using the same key as diff."""
-    physical = _physical_dims((payload.get("snapshot") or {}).get("meta"))
+    meta = (payload.get("snapshot") or {}).get("meta") or {}
+    scope = meta.get("scope")
+    physical = _physical_dims(meta) | legacy_folders(scope, payload.get("tool_version"))
+    if dim is not None and isinstance(scope, dict) and scope.get("kind") == "offline":
+        if str(dim) in ("0", "./0"):
+            dim = resolve_dim(str(dim), physical)
     if ambiguous_dimensions([str(dim)], physical):
         raise ValueError("ambiguous dimension %s, specify a folder" % dim)
     key = _entry_key({"dim": str(dim) if dim is not None else None, "pos": pos}, physical)
@@ -501,12 +514,13 @@ def assess_snapshot(payload):
     """Check scope and coordinate coverage without copying the entry list."""
     entries = payload.get("entries", [])
     meta = (payload.get("snapshot") or {}).get("meta") or {}
-    duplicates, invalid = position_issues(entries, physical=_physical_dims(meta))
+    physical = _physical_dims(meta) | legacy_folders(meta.get("scope"), payload.get("tool_version"))
+    duplicates, invalid = position_issues(entries, physical=physical)
     return assess_scope(meta, len(entries), duplicates, invalid, entries=entries,
                         version=payload.get("tool_version"), payload=payload)
 
 
-def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True) -> dict:
+def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True, masks=()) -> dict:
     """Compare two snapshots and return a list of changes per machine field.
 
     Existing in-memory callers (including consecutive JVM samples) pass two
@@ -515,13 +529,20 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
     a_meta = (a.get("snapshot") or {}).get("meta") or {}
     b_meta = (b.get("snapshot") or {}).get("meta") or {}
     a_entries, b_entries = a.get("entries", []), b.get("entries", [])
-    amap, a_duplicates, a_invalid = _index_entries(a_entries, _physical_dims(a_meta))
-    bmap, b_duplicates, b_invalid = _index_entries(b_entries, _physical_dims(b_meta))
+    # If either side lacks spelling evidence, use the same exact key on
+    # both sides. Even a partial diff must not pair two different folders.
+    exact = (legacy_folders(a_meta.get("scope"), a.get("tool_version"))
+             | legacy_folders(b_meta.get("scope"), b.get("tool_version")))
+    amap, a_duplicates, a_invalid = _index_entries(a_entries, _physical_dims(a_meta) | exact)
+    bmap, b_duplicates, b_invalid = _index_entries(b_entries, _physical_dims(b_meta) | exact)
     # Ambiguous positions cannot safely be compared even in explicit raw mode.
     positions = amap.keys() | bmap.keys()
     positions.difference_update(a_duplicates, b_duplicates)
     membership_changes = {}
     if machine:
+        if any((meta.get("scope") or {}).get("kind") != "live" for meta in (a_meta, b_meta)):
+            validate_offline_machine(machine)
+
         def selected(row, meta):
             scope = meta.get("scope")
             live = isinstance(scope, dict) and scope.get("kind") == "live"
@@ -561,9 +582,9 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
                 comparison["status"] = "partial"
                 reasons.append(reason)
     if machine and comparison["status"] == "comparable":
-        if not all(covers_snapshot_query(query_scope(meta["scope"], rows), machine, (), (),
+        if not all(covers_snapshot_query(query_scope(meta["scope"], rows, version), machine, (), (),
                                          spatial=False, found=bool(keys))
-                   for meta, rows in ((a_meta, a_entries), (b_meta, b_entries))):
+                   for meta, rows, version in ((a_meta, a_entries, versions[0]), (b_meta, b_entries, versions[1]))):
             comparison["status"] = "partial"
             reasons.append("target_not_covered")
     # Two legacy snapshots retain their v1.2 set diff, marked unknown. A known
@@ -664,7 +685,14 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
             field_changes["chunk_modified"] = {"before": old_dirty, "after": new_dirty, "delta": None}
         old_id, new_id = machine_id(before), machine_id(after)
         id_changed = old_id is not None and new_id is not None and old_id != new_id
-        machine_changed = id_changed or before.get("machine") != after.get("machine")
+        old_class, new_class = before.get("runtime_full_class"), after.get("runtime_full_class")
+        # A bridge may supply only the simple class. Compare binary names
+        # when both are qualified, otherwise require distinct simple names.
+        class_changed = (isinstance(old_class, str) and isinstance(new_class, str)
+                         and old_class != new_class and (
+                             (old_class != before.get("runtime_class") and new_class != after.get("runtime_class"))
+                             or before.get("runtime_class") != after.get("runtime_class")))
+        machine_changed = id_changed or class_changed or before.get("machine") != after.get("machine")
         if field_changes or machine_changed or key in membership_changes:
             record["status"] = "changed"
             record["machine"] = after.get("machine")
@@ -680,10 +708,16 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
                 field_changes = _FieldChanges(field_changes, (before_fields, after_fields),
                                               (before, after))
             record["fields"] = field_changes
+            if masks and not machine_changed and key not in membership_changes:
+                gaps = masked_plugin_gaps(before, after, masks)
+                if gaps and not remaining_fields(field_changes, masks):
+                    note_preview_gaps(comparison, gaps)
             if machine_changed:
                 record["identity_changed"] = True
                 record["machine_before"] = before.get("machine")
                 record["machine_after"] = after.get("machine")
+                if class_changed:
+                    record.update(runtime_class_before=old_class, runtime_class_after=new_class)
                 if id_changed:
                     record.update(machine_id_before=old_id, machine_id_after=new_id)
             changes.append(record)
@@ -790,6 +824,9 @@ def remember_selector(entry, te, machine, extractor):
             source["machineCategory"] = machine.category
         entry["source_identity"] = source
     else:
+        gaps = offline_gaps(entry["fields"])
+        if gaps:
+            entry["invalid_fields"] = sorted(gaps.union(entry.get("invalid_fields", ())))
         if machine is not None and machine.label in registry().ambiguous_classes:
             entry["fields"]["machineClass"] = machine.class_name
         alias = _legacy_alias(te)
@@ -858,6 +895,7 @@ def matches_machine(entry, wanted, profile=None, *, live=False):
     if live:
         from ..live.convert import matches_live_machine
         return matches_live_machine(entry, wanted, profile)
+    validate_offline_machine(wanted)
     fields = entry.get("fields") or {}
     label = entry.get("machine") or ""
     identity = entry.get("source_identity")
@@ -931,6 +969,7 @@ def collect(
     )
 
     snapshot = Snapshot(source=str(world.path), world_name=world.name)
+    validate_offline_machine(machine_filter)
     wanted = canonical_machine_name(machine_filter)
     names = [rule[0] for rule in (filter_rules or ())]
     selection = Selection(names, filter_rules)

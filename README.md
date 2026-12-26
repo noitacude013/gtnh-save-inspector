@@ -1,8 +1,8 @@
-# GTNH Save Inspector v1.3.4
+# GTNH Save Inspector v1.3.5
 
 只读检查 **GT New Horizons** 存档和运行中的机器。支持 Minecraft 1.7.10，内置 GTNH 2.8.4、2.9.0 机器配置包。
 
-[GUI 图解](#gui) · [AI 调用指南](#ai) · [全部命令](#commands) · [完整参数](README_zh.md) · [English](README_en.md)
+[GUI 图解](#gui) · [AI 调用指南](#ai) · [全部命令](#commands) · [完整参数](README_zh.md) · [本版修复](docs/v1.3.5.md) · [English](README_en.md)
 
 ## 先跑一次
 
@@ -49,8 +49,8 @@ Windows 可双击 `launch-gui.cmd`。其他环境运行 `gtnh-inspect gui`。安
 打开「快照与 Diff」。先试试项目自带的两份快照，依次粘贴 [`examples/before.json`](examples/before.json) 和 [`examples/after.json`](examples/after.json) 的路径，每次点「导入」。如果从其他目录启动，请粘贴完整路径。
 
 1. A 选旧快照，B 选另一份新快照，点「对比」。文件被替换时，请刷新列表后重新选择。
-2. 先看范围提示，再看变化。点一行可并排查看 A、B 的历史记录。「读取当前 NBT」会重新读取当前选中的存档。
-3. 要把结果交给 AI，点「复制摘要」或「复制对比命令」。导入 `--report` 报告可查看结论和样本，关联的快照需单独导入。
+2. 先看范围提示，再看变化。点一行可并排查看 A、B 的历史记录。表中的「不存在」表示缺少这个键，`null` 表示键存在但值为空。`["n.k"]` 是一个键，`n.k` 是两层。
+3. 要把结果交给 AI，点「复制摘要」或「复制对比命令」。导入 `--report` 报告可查看结论和样本，关联的快照需单独导入。「读取当前 NBT」会重新读取当前存档。
 
 示例应显示 2 条变化。鸿蒙之眼的 `progress` 从 29178 变为 29378，储氢量从 0 变为 1000。比较自己的存档时，用相同范围和筛选条件保存两次快照。
 
@@ -90,15 +90,16 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - `--where` 选出要检查的机器。`--expect` 要求选中的每台都满足条件。把待验证的条件放进 `--where` 会隐藏不合格的机器。
 - 用 `capabilities` 查参数依赖和冲突。自动验收建议指定 `--no-config`、存档绝对路径、版本和数字 ID。需要自动选版时用 `--profile auto`。
 - 用参数数组调用 CLI。单值选项只传一次，`--machine` 与 `--mte` 算同一项。`--where`、`--dim`、`--expect` 可以重复。
+- 离线 `--machine` 每次填一个 ID。逗号多选只用于在线采样。数字不要加千位分隔符。查主世界用 `--dim 0`，查同名子目录用 `--dim ./0`。
 - 只看数量用 `--count`，只看摘要用 `--summary`。分页从 `--offset 0 --limit 20` 开始，按 `page.next_offset` 续读。若看到 `page.restart_offset`，丢弃早停结果，从第 0 条重读。
 - 核对数量时，优先用 `check --world` 加 `--machine ID`。跨类别查找需加 `--all`。遇到 `target_not_covered` 或 `unverified_chunks`，按目标范围用 `scan --strict --out` 重新采集。
-- 每次测试使用独立的文件名。`before.json` 是快照，`check.json` 是判定报告。给人复核时附上这两个路径。
+- 每次测试使用独立的文件名。`before.json` 是快照，`check.json` 是判定报告。参数解析失败时，标准错误中的 `report_written: false` 表示旧报告仍在，不能用于本次验收。
 - 等进程结束再下结论。断言要求退出码为 0 且判定为 `PASS`。如果管道中断，即使先读到了 `PASS`，也要按最终退出码处理。
 - 按 UTF-8 分开读取标准输出和标准错误。`--json` 输出一个 JSON 文档，`--jsonl` 每行一条。加 `--safe-integers` 后，只把 `integer_paths` 标记的字符串还原为大整数。路径从当前文档或当前行开始。
 
-**复用旧快照时**，查看 `scope.reasons` 或 `comparison.reasons`。遇到 `legacy_*_unverified` 或 `preview_unverified`，请用当前版本重新采集。旧版筛选、库存、维度和字段类型都可能缺少判断依据。[原因与处理](README_zh.md#checks)
+**复用旧快照时**，查看 `scope.reasons` 或 `comparison.reasons`。遇到 `legacy_*_unverified` 或 `preview_unverified`，请用当前版本重新采集。`recorded_dims_only` 表示结论只覆盖文件列出的维度。[原因与处理](README_zh.md#checks)
 
-**核对机型时**，保留原来的 `--machine`。只采了一个 ID，无法据此确认同类机器的总数。需要换机型或对比整类机器时，先采集完整范围。
+**核对机型时**，保留原来的 `--machine`。在线按 ID、运行时类或类别采集的范围可能不同。换条件后遇到 `target_not_covered`，请按新目标重采。严格比较也会检查同一位置的运行时类变化。
 
 ### 判断测试结果
 

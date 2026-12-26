@@ -62,6 +62,10 @@ def label_for_id(dimension_id: int, folders: Iterable[str] = ()) -> str:
 def resolve_dim(name: str, folders: Iterable[str]) -> str:
     """Resolve a user supplied --dim value (folder name or numeric id) to a folder."""
     folders = list(folders)
+    if name in ("0", "overworld"):
+        return "overworld"
+    if name == "./0" and "0" in folders and "./0" not in folders:
+        return "0"  # A literal child recorded before its label was escaped.
     if name in folders:
         return name
     spellings = [folder for folder in folders if folder.casefold() == name.casefold()]
@@ -73,13 +77,16 @@ def resolve_dim(name: str, folders: Iterable[str]) -> str:
         if candidate in folders:
             return candidate
         for folder in folders:
-            if dimension_id_of(folder) == dimension_id:
+            if folder != "0" and dimension_id_of(folder) == dimension_id:
                 return folder
     return name
 
 
-def dimension_key(label) -> Tuple[str, object]:
+def dimension_key(label, physical=()) -> Tuple[str, object]:
     """Canonical key for diffing: numeric ids compare across label styles."""
+    if physical and isinstance(label, str) and label in physical:
+        # Offline writers before 1.3.5 used "0" for the physical child.
+        return ("folder", "./0" if label == "0" else label)
     dimension_id = dimension_id_of(label)
     if dimension_id is not None:
         return ("id", dimension_id)
@@ -92,6 +99,6 @@ def ambiguous_dimensions(requested, folders):
     """An exact physical folder wins. A bare alias must identify one folder."""
     folders = set(folders)
     return list(dict.fromkeys(
-        name for name in requested if name not in folders and
+        name for name in requested if name not in ("0", "overworld") and name not in folders and
         sum(dimension_key(name) == dimension_key(folder) for folder in folders) > 1
     ))

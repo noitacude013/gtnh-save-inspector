@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import services
 from ..core.legacy import (
-    capture_version, query_uncertainty, unverified_empty_world, unverified_nested_alias,
+    capture_version, legacy_folders, query_uncertainty, unverified_empty_world, unverified_nested_alias,
 )
 from ..core.preview import preview_unknown
 from ..core.scope import covers_snapshot_query, missing_fields, selection_summary
@@ -12,6 +12,7 @@ from ..core.snapshot import changed_paths, identity_changed, remaining_fields
 from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
 from ..field_catalog import unverified_fields
 from ..filters import filter_entries, matches, parse_filters, resolve_field
+from ..machines import validate_offline_machine
 from .protocol import EXIT_CODES, _json_text, _write_report
 from .selection import absolute, bounds_of, field_names, scan_world, selected_byte_paths
 
@@ -62,10 +63,10 @@ def _snapshot_selection(args, rules, required, expectations):
             spatial = not rules or selected != captured
             if not selected.issubset(captured):
                 reasons.append("missing_dims")
-            aliases = set(scope.get("dimension_aliases") or ())
+            aliases = set(scope.get("dimension_aliases") or ()) | legacy_folders(scope, version)
             unambiguous = {dimension_key(item) for item in selected - aliases}
             entries = [entry for entry in entries if entry.get("dim") in selected
-                       or dimension_key(entry.get("dim")) in unambiguous]
+                       or (entry.get("dim") not in aliases and dimension_key(entry.get("dim")) in unambiguous)]
     if bounds:
         original = scope.get("bounds")
         spatial = spatial or not rules or tuple(bounds) != tuple(original or ())
@@ -73,6 +74,8 @@ def _snapshot_selection(args, rules, required, expectations):
             reasons.append("outside_capture")
         entries = [entry for entry in entries if _within(entry.get("pos"), bounds)]
     if args.mte:
+        if scope.get("kind") != "live":
+            validate_offline_machine(args.mte)
         entries = [entry for entry in entries if services.matches_machine(
             entry, args.mte, profile=scope.get("profile"), live=scope["kind"] == "live")]
     selector_seen = bool(args.mte and entries)
@@ -200,6 +203,8 @@ def cmd_check(args):
         print(_json_text(args, report))
     else:
         print("%s  %s  (%d matches)" % (status, reason, observed["count"]))
+        if scope.get("recorded_dims_only"):
+            print("coverage limited to recorded dimensions: %s" % ", ".join(scope["dims"]))
         for item in examples:
             print("  %s %s %s  %s" % (item["dim"], item["pos"], item["machine"], item["values"]))
         if args.report:

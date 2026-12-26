@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Callable, Dict
 
+from .measurements import INVALID_READING, computation_progress
+
 Decoder = Callable[[dict, dict, object, object, bool], None]
 
 DECODERS: Dict[str, Decoder] = {}
@@ -296,11 +298,9 @@ def _research_station(fields, te, machine, profile, live):
             if fields.get(target) is None:
                 fields[target] = value
             _drop_children(fields, source)
-    if fields.get("computationRequired") and fields.get("computationRemaining") is not None:
-        remaining = fields["computationRemaining"]
-        required = fields["computationRequired"]
-        if isinstance(remaining, (int, float)) and isinstance(required, (int, float)):
-            fields["computationProgress"] = (required - remaining) / required if required else 0.0
+    progress = computation_progress(fields.get("computationRequired"), fields.get("computationRemaining"))
+    if progress is not None:
+        fields["computationProgress"] = progress
 
 
 # --------------------------------------------------------------------------- #
@@ -311,19 +311,16 @@ def _purification(fields, te, machine, profile, live):
     controller = fields.get("controller")
     if isinstance(controller, dict):
         coordinates = [controller.get("x"), controller.get("y"), controller.get("z")]
-        if any(value is not None for value in coordinates):
-            fields["controller"] = coordinates
-            _drop_children(fields, "controller")
-    elif controller is None:
+    elif controller is None and te.get("controllerSet", True):
         # Live samples keep the controller link as three plain integers.
-        coordinates = [
-            te.get("controllerX"),
-            te.get("controllerY"),
-            te.get("controllerZ"),
-        ]
-        if all(isinstance(value, int) for value in coordinates) and te.get(
-                "controllerSet", True):
-            fields["controller"] = coordinates
+        coordinates = [te.get("controller" + key) for key in "XYZ"]
+    else:
+        return
+    if any(value is not None for value in coordinates):
+        # Never export a partial link or treat a nested object as a coordinate.
+        fields["controller"] = (coordinates if all(type(v) is int for v in coordinates)
+                                else INVALID_READING)
+        _drop_children(fields, "controller")
 
 
 # --------------------------------------------------------------------------- #
@@ -367,30 +364,26 @@ def _pcb_factory(fields, te, machine, profile, live):
     _rename(fields, DECODER_RENAMES["MTEPCBFactory"])
 
 
+UPGRADE_SUFFIXES = {"storedUpgradeItem": "item", "stacksizeOfStoredUpgradeItems": "count"}
+
+
 @decoder("MTEForgeOfGods")
 def _forge_of_gods(fields, te, machine, profile, live):
     _rename(fields, DECODER_RENAMES["MTEForgeOfGods"])
     upgrades = {}
 
-    def add_upgrades(payload, suffix, kind):
-        if not isinstance(payload, dict):
-            return
-        for key, value in payload.items():
-            index = key[: -len(suffix)] if key.endswith(suffix) else key
-            upgrades.setdefault(index, {})[kind] = value
-
-    # Dynamically-keyed schema fields are already grouped by the extractor.
-    add_upgrades(fields.pop("*storedUpgradeItem", None), "storedUpgradeItem", "item")
-    add_upgrades(fields.pop("*stacksizeOfStoredUpgradeItems", None),
-                 "stacksizeOfStoredUpgradeItems", "count")
-    # Flat fallback (callers/tests that did not run the extractor).
-    for key, value in list(fields.items()):
-        if key.endswith("storedUpgradeItem"):
-            upgrades.setdefault(key[: -len("storedUpgradeItem")], {})["item"] = value
-            del fields[key]
-        elif key.endswith("stacksizeOfStoredUpgradeItems"):
-            upgrades.setdefault(key[: -len("stacksizeOfStoredUpgradeItems")], {})["count"] = value
-            del fields[key]
+    for suffix, kind in UPGRADE_SUFFIXES.items():
+        payload = fields.pop("*" + suffix, None)
+        if isinstance(payload, dict):
+            # Only source keys carry the suffix. Discard a synthetic
+            # size hint before it can replace a real index named "...".
+            for key, value in payload.items():
+                if key.endswith(suffix):
+                    upgrades.setdefault(key.removesuffix(suffix), {})[kind] = value
+        # Flat fallback (callers/tests that did not run the extractor).
+        for key in list(fields):
+            if key.endswith(suffix):
+                upgrades.setdefault(key.removesuffix(suffix), {})[kind] = fields.pop(key)
     if upgrades:
         fields["upgrades"] = upgrades
 
@@ -426,9 +419,9 @@ def _bec_storage(fields, te, machine, profile, live):
 def _nanochip(fields, te, machine, profile, live):
     _rename(fields, DECODER_RENAMES["MTENanochipAssemblyComplex"])
     if "history" in fields:
-        fields["historySize"] = (
-            len(fields["history"]) if isinstance(fields["history"], list) else None
-        )
+        # The visible list may have a ninth element describing omitted rows.
+        history = te.get("history")
+        fields["historySize"] = len(history) if isinstance(history, (list, tuple)) else None
 
 
 @decoder("MTEExoFoundry")

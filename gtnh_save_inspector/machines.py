@@ -39,12 +39,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import zipfile
 import zlib
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .data.mte_ids import mte_name
+from .measurements import INVALID_READING, scalar_valid
 
 PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "profiles")
 
@@ -86,7 +88,9 @@ FIELD_GROUPS = {
     "working": "state",
     "wasShutdown": "state",
     "inventory": "storage",
+    "inventoryData": "storage",
     "stored": "storage",
+    "storedEntries": "storage",
     "fluid": "storage",
     "owner": "ownership",
     "ownerUuid": "ownership",
@@ -297,6 +301,12 @@ class Profile:
         if not isinstance(mte_id, int):
             return None
         return self._machines.get(mte_id)
+
+    def compatibility_machine(self, mte_id: int) -> Optional[Machine]:
+        """Registration-name fallback. Do not promote it to a class match."""
+        if mte_id in self._machines:
+            return None
+        return _legacy_machine(mte_id, self, strict=True)
 
     def machine_for_class(self, class_name) -> Optional[Machine]:
         if not class_name:
@@ -714,6 +724,16 @@ GT_HOSTS = PIPE_HOSTS | frozenset((
 ))
 
 
+def validate_offline_machine(text):
+    """Offline selectors accept a single ID. Never join digits across punctuation."""
+    name = (text or "").strip()
+    if not name or name.removeprefix("-").isdecimal():
+        return
+    if (any(ch.isdecimal() for ch in name) and not any(ch.isalpha() for ch in name)
+            or re.search(r"(?:^|[,，])\s*[+-]?\d+\s*(?:[,，]|$)", name)):
+        raise ValueError("invalid offline --machine %r: use one decimal ID or one machine name" % text)
+
+
 def canonical_machine_name(text):
     """Fold selectors unless distinct registered identities differ only in case."""
     name = (text or "").strip()
@@ -1031,14 +1051,16 @@ def _bigint(value):
         # Java BigInteger(byte[]) rejects an empty representation. A
         # real zero has a sign byte; int.from_bytes(b"") would invent it.
         if not value:
-            from .measurements import INVALID_READING
             return INVALID_READING
         return int.from_bytes(bytes(value), "big", signed=True)
     if isinstance(value, str):
         text = value.strip()
-        if text.lstrip("-").isdigit():
-            return int(text)
-    return value
+        if re.fullmatch(r"[+-]?[0-9]+", text):
+            try:
+                return int(text)
+            except ValueError:
+                return INVALID_READING
+    return value if type(value) is int else INVALID_READING
 
 
 #: ForgeDirection ordinals: the probe reports the enum name, a save stores the int.
@@ -1058,9 +1080,9 @@ def normalize_value(spec: FieldSpec, value):
             # Keep the invalid reading until normalize_measurements records
             # both the underlying field and any public aliases.
             return value
-        if isinstance(value, (int, float)):
+        if scalar_valid("int", value):
             return bool(value)
-        return value
+        return INVALID_READING
     if (spec.key in ("mFacing", "mMainFacing") and isinstance(value, str)
             and value.upper() in FORGE_DIRECTIONS):
         # mFacing / mMainFacing: live emits "NORTH", saves store 2.
@@ -1072,8 +1094,11 @@ def normalize_value(spec: FieldSpec, value):
             from .core.byte_values import ByteArrayView
             return ByteArrayView(value)
         return value
-    if spec.kind in ("int", "long", "short", "byte", "float", "double", "bool"):
-        return value
+    if spec.kind in ("int", "long", "short", "byte", "float", "double"):
+        # A wildcard is a name pattern, not proof of a scalar's type.
+        if spec.dynamic:
+            return value
+        return value if scalar_valid(spec.kind, value) else INVALID_READING
     return value
 
 
@@ -1084,5 +1109,9 @@ def read_spec(te: dict, spec: FieldSpec, live: bool = False):
             return normalize_value(spec, te[spec.java_field])
         # fall through: the live map may still contain the NBT key
     if spec.key in te:
+        if not live and spec.name in ("totalRun", "lastWorkingTick"):
+            # Keep corrupt counters visible for diagnosis. Offline evidence
+            # flags their type separately before running any filters.
+            return te[spec.key]
         return normalize_value(spec, te[spec.key])
     return None

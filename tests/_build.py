@@ -40,6 +40,9 @@ def _payload(tag: int, value) -> bytes:
             item_tag, item_value = infer(item)
             out += bytes([item_tag]) + _string(name) + _payload(item_tag, item_value)
         return out + b"\x00"
+    if tag in (11, 12):
+        code = "i" if tag == 11 else "q"
+        return struct.pack(">i", len(value)) + struct.pack(">%d%s" % (len(value), code), *value)
     raise TypeError("cannot encode tag %r" % tag)
 
 

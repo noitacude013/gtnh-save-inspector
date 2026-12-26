@@ -8,6 +8,56 @@ from decimal import Decimal, localcontext
 # Extraction can tell an unreadable value from an absent field. The entry
 # normalizer replaces this sentinel with null and records its field path.
 INVALID_READING = object()
+INTEGER_KINDS = frozenset(("byte", "short", "int", "long", "bigint"))
+NUMERIC_KINDS = INTEGER_KINDS.union(("float", "double"))
+
+
+class DecimalReading(dict):
+    """Verified protocol-21 number with its original decimal spelling for JSON."""
+
+
+def scalar_valid(kind, value):
+    """Integral floats occur in exported counters. Text is never a number."""
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "bigint":
+        # The byte/text decoder always emits an exact integer. A saved
+        # double may have lost low bits even when it looks integral.
+        return type(value) is int
+    if kind in INTEGER_KINDS:
+        return type(value) is int or (type(value) is float and value.is_integer())
+    if kind in NUMERIC_KINDS:
+        return type(value) in (int, float)
+    return True
+
+
+def offline_gaps(fields):
+    """Unusable diagnostics in legacy and fallback extracts without a schema."""
+    gaps = {key for key in ("totalRun", "lastWorkingTick", "progress", "max", "mEUT")
+            if fields.get(key) is not None and not scalar_valid("long", fields[key])}
+    if gaps.intersection(("totalRun", "lastWorkingTick")) and fields.get("idleSinceStop") is not None:
+        gaps.add("idleSinceStop")
+    gaps.update(key for key in ("mActive", "active", "mWorks", "works", "mWasShutdown", "wasShutdown")
+                if fields.get(key) is not None and type(fields[key]) is not bool
+                and not scalar_valid("int", fields[key]))
+    return gaps
+
+
+def computation_progress(required, remaining):
+    """Return a display fraction. Only a zero remainder can mean completion."""
+    if not (scalar_valid("long", required) and scalar_valid("long", remaining)):
+        return None
+    # Subtract integers before division. Converting a mixed pair to float
+    # first can erase the first completed tick above 2**53.
+    required, remaining = int(required), int(remaining)
+    if not (0 < required < 2**63 and -(2**63) <= remaining < 2**63):
+        return None
+    ratio = (required - remaining) / required
+    # A long counter may be many orders of magnitude larger than one
+    # tick. Round toward the interior if binary64 lost the final tick.
+    if ratio == 1.0 and remaining:
+        return math.nextafter(1.0, 0.0 if remaining > 0 else math.inf)
+    return ratio
 
 
 def valid_inventory_summary(summary):

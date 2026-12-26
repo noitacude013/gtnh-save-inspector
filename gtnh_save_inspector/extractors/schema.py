@@ -30,12 +30,12 @@ from ..machines import (
 )
 from ..machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, apply_decoders, decoder_name,
-    EOH_OUTPUTS, eoh_output, split_stack,
+    EOH_OUTPUTS, UPGRADE_SUFFIXES, eoh_output, split_stack,
 )
 from ..core.byte_values import ByteArrayView
 from ..core.preview import (
     BYTE_LIMIT, CONTAINER_LIMIT, DYNAMIC_LIMIT, EXTRA_LIMIT, PreviewHashes, child_path,
-    fingerprint, shadows_child,
+    decoder_paths, fingerprint, shadows_child,
 )
 
 #: Keys that are structural rather than machine state.
@@ -116,6 +116,7 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
     consumed: set = set()
 
     specs = profile.schema(machine)
+    has_inventory_tag = any(s.name == "inventory" and not s.container for s in specs)
     # Long-power controllers persist lEUt under the inherited mEUt key.
     long_power = any(s.key == "mEUt" and s.java_field == "lEUt" for s in specs)
     for spec in specs:
@@ -143,6 +144,12 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
                 fields[spec.name] = matched
                 if skipped:
                     previews.clip_map(child_path("", spec.name), matched, skipped)
+                    if spec.dynamic == "suffix" and spec.key in UPGRADE_SUFFIXES:
+                        # Only a plain index can be safely hidden without
+                        # shadowing a visible dotted or indexed selector.
+                        indices = (name.removesuffix(spec.key) for name in skipped)
+                        if all(index and "." not in index and "[" not in index for index in indices):
+                            previews.kinds[spec.name] = "upgrades"
             continue
         value = read_spec(te, spec, live=live)
         if live and value is None and spec.java_field:
@@ -157,6 +164,21 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
             consumed.add(spec.java_field)
         if spec.kind in ("tag", "list"):
             path = child_path("", spec.name)
+            if spec.name == "inventory":
+                # Spinmatron's lowercase tag holds its own data, not the
+                # standard item-stack list or a live inventory summary.
+                fields["inventoryData"] = _compact(value, previews, "inventoryData")
+                continue
+            if (spec.name == "controller" and isinstance(value, dict)
+                    and decoder_name(machine, profile) == "MTEPurificationUnitBase"
+                    and any(value.get(key) is not None for key in "xyz")):
+                # Resolve the link before clipping. Store remaining members
+                # under a distinct path so masks and preview hashes agree.
+                details = {k: v for k, v in value.items() if k not in ("x", "y", "z")}
+                if details:
+                    fields["controllerDetails"] = _compact(details, previews, "controllerDetails")
+                fields["controller"] = {key: value.get(key) for key in "xyz"}
+                continue
             # Derive these aliases from the source, even if numbered
             # parameters occupy all eight slots in the displayed preview.
             if spec.name in ("shutDownReason", "checkRecipeResult"):
@@ -206,14 +228,17 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
 
     # A live inventory comes from the agent's dedicated summary, never
     # from a reflected array named like an offline inventory tag.
-    inventory = None if live else inventory_summary(te)
+    inventory = None if live or (has_inventory_tag and "Inventory" not in te) else inventory_summary(te)
     if inventory:
         fields["inventory"] = inventory
         consumed.add("Inventory")
         consumed.add("inventory")
     stored = stored_fields(te)
     if stored:
-        fields["stored"] = stored
+        # Reserve "stored" for a declared scalar even if its value was
+        # missing or unreadable. A map is never a substitute for a number.
+        name = "storedEntries" if any(s.name == "stored" and not s.container for s in specs) else "stored"
+        fields[name] = stored
 
     apply_decoders(fields, te, machine, profile, live=live)
 
@@ -248,10 +273,10 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         fields["extra"] = extra
     if previews:
         family = decoder_name(machine, profile)
-        fields["_preview_hashes"] = _decoded_paths(previews, family)
-        if previews.invalid:
-            invalid = {path: previews[path] for path in previews.invalid}
-            fields["_preview_invalid"] = sorted(_decoded_paths(invalid, family))
+        decoded = _decoded_paths(previews, family)
+        fields["_preview_hashes"] = decoded
+        if decoded.invalid:
+            fields["_preview_invalid"] = sorted(decoded.invalid)
     return fields
 
 
@@ -265,19 +290,25 @@ def _decoded_paths(previews, family):
     elif family == "MTEAdvAssLine":
         renames = {**renames, "mProgressTimeArray*": "progressTimes"}
     elif family == "MTEForgeOfGods":
-        renames = {**renames, "*storedUpgradeItem": "upgrades", "*stacksizeOfStoredUpgradeItems": "upgrades"}
-    if not renames:
+        renames = {**renames, **{"*" + key: "upgrades" for key in UPGRADE_SUFFIXES}}
+    if not renames and family != "MTEBECStorage":
         return previews
     grouped = {}
     for path, digest in previews.items():
         root, dot, suffix = path.partition(".")
         target = renames.get(root, root) + dot + suffix
-        grouped.setdefault(target, {})[path] = digest
-    decoded = PreviewHashes() if isinstance(previews, PreviewHashes) else {}
+        for public in decoder_paths(family, target):
+            grouped.setdefault(public, {})[path] = digest
+    decoded = PreviewHashes()
     for name, parts in grouped.items():
         decoded[name] = next(iter(parts.values())) if len(parts) == 1 else fingerprint(parts)
-        if isinstance(decoded, PreviewHashes):
-            decoded.kinds[name] = previews.kinds[next(iter(parts))] if len(parts) == 1 else "merged"
+        if not previews.invalid.isdisjoint(parts):
+            decoded.invalid.add(name)
+        if family == "MTEForgeOfGods" and name == "upgrades":
+            safe = all(previews.kinds[key] == "upgrades" for key in parts)
+            decoded.kinds[name] = "upgrades" if safe else "merged"
+        else:
+            decoded.kinds[name] = "merged" if len(parts) > 1 else previews.kinds[next(iter(parts))]
     return decoded
 
 

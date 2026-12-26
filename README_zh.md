@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.4 命令手册
+# GTNH Save Inspector v1.3.5 命令手册
 
 [返回首页](README.md) · [GUI 图解](README.md#gui) · [AI 调用指南](README.md#ai) · [English](README_en.md)
 
@@ -41,6 +41,8 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 
 机器分类有 `multiblock`、`machine`、`hatch`、`pipe`、`storage`、`other`，按类别精确筛选。普通目录按类合并，`ids_by_pack` 列出各版 ID。数字 ID、字段和按版本分组的查询逐版返回。跨版本测试请明确 `--profile`。遇到仅大小写不同的机型名，使用准确拼写或数字 ID。
 
+`compatibility_only: true` 表示有登记名和 ID，但缺少专用字段表。此时 `--schema` 仅列出通用字段。
+
 `kind` 表示类型，`key` 表示存档键，`java_field` 表示运行时字段，`source` 标明来源。单位明确时会给出 `unit`。实际可读的字段取决于机器状态和版本。
 
 `machines --json` 默认返回数组。分页后返回 `machines`、`count`、`page`。支持 `--count`、`--summary`、`--group-by category` 或 `--group-by pack`。字段定义需要逐条显示，不能和摘要一起用。
@@ -52,7 +54,7 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 | `--world PATH` | 世界目录或 ZIP。若已设默认存档可省略 |
 | `--profile VERSION` | 固定 `2.8.4` 或 `2.9.0`。`--profile auto` 本次自动识别 |
 | `--dim DIM` | 离线支持维度名或数字 ID。可重复，省略时查全部维度 |
-| `--machine NAME_OR_ID` | 按机型、类名、类别或数字 ID 选机器。离线 `scan`、`check`、`diff` 兼容 `--mte` |
+| `--machine NAME_OR_ID` | 选一个机型、类名、类别或十进制 ID。离线 `scan`、`check`、`diff` 兼容 `--mte`。离线不接受 `154,10` 这样的 ID 列表 |
 | `--pos "X,Y,Z"` | 选择一个方块坐标。负数可写成 `--pos="-5,67,101"` |
 | `--box "X1,Y1,Z1,X2,Y2,Z2"` | `scan`、`check` 可选长方体，包含边界，端点可反向。与 `--pos` 二选一 |
 | `--where "FIELD OP VALUE"` | 按值筛选。重复条件需要同时成立 |
@@ -64,7 +66,7 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 
 普通浏览可按位置跳过无关区块。`check --world` 和带 `--strict`、`--report` 或 `--out` 的扫描会核对所选维度内的区块，防止漏掉放错位置的记录。`--limit`、`--top` 的早停规则仍生效。
 
-条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。条件、坐标和数值选项中的数字都不能加下划线。科学计数法要写完整，如 `1e+3`。比较类似数字的文本时给值加引号，如 `progress="29178_"`。
+条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。数字不要加下划线或千位分隔符，科学计数法要写完整。请写 `29178` 或 `1e+3`。比较类似数字的文本时给值加引号，如 `extra.tag="29,178"`。
 
 支持 `stored.fluid.hydrogen` 这样的路径，实际带点或方括号的键优先。预览截断导致路径有歧义时，字段按不可用处理。
 
@@ -72,7 +74,9 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 
 双精度读数恰好表示有符号 64 位大整数时，按精确整数计算。其他浮点数按显示的十进制值比较，筛选、断言和差值使用同一规则。无法准确表示的差值为 `null`。布尔值用 `true` 或 `false`。`NaN` 和无穷大会标为不可用，包括预览省略的部分。
 
-`--dim 0` 和 `--dim overworld` 指主世界。若有同名的 `overworld/region` 子目录，用 `--dim ./overworld` 单独查询。嵌套目录要显式传入，如 `--dim Mods/DIM1`。同一编号或忽略大小写后有多个目录时，用实际目录名和原始大小写。
+研究站判断完成用 `computationRemaining=0`，`computationProgress` 是显示比例。纳米芯片组装复合体的 `historySize` 统计全部历史。超级电容的储能在 `stored`，附加存储项在 `storedEntries`。离心中枢的小写库存标签在 `inventoryData`。净化设备的坐标在 `controller`，其他控制器数据见 `controllerDetails`。
+
+`--dim 0` 和 `--dim overworld` 指主世界。若有同名子目录，用 `--dim ./0` 或 `--dim ./overworld`。嵌套目录要显式传入，如 `--dim Mods/DIM1`。目录和 ZIP 使用相同顺序。同一编号或忽略大小写后有多个目录时，用实际目录名和原始大小写。`--where dim=DIM1` 按标签逐字匹配，不会选中 `DIM_1`。
 
 一个 ZIP 只能有一个顶层世界。目录和 ZIP 都按文件名识别 `level.dat`，忽略大小写。子存档的区块归子存档所有。
 
@@ -121,6 +125,8 @@ gtnh-inspect scan --world tests/fixtures/world --sort progress --offset 0 --limi
 
 `scan --json` 的记录在 `entries`，范围在 `snapshot.meta.scope`。`--summary` 把范围放在顶层 `scope`。`--jsonl` 每行一台机器，不能和汇总选项合用。
 
+`--group-by` 会核对长值的省略摘要。两个分组的 `value` 看起来相同时，查看 `preview_hashes` 和 `byte_paths`。若锻炉升级条目的物品或数量可能藏在截断部分，分组会列出 `unverified_members`，严格模式返回 3。
+
 <a id="checks"></a>
 
 ## 6. 断言和复验
@@ -138,13 +144,13 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 
 快照有筛选或边界时，只能证明记录范围内的情况。未采到、坐标冲突、字段缺失、解析失败、旧快照缺少范围等情况，都可能让结论变为 `INCONCLUSIVE`。
 
-复验旧快照时，非空结果只覆盖文件中记录的维度。v1.3.3 及更早版本可能漏扫 `overworld/region` 子目录。要确认整个世界的数量，请用新版重新扫描。保留文件和 `scope` 中的版本号，工具靠它们识别旧数据的限制。
+v1.3.3 及更早版本可能漏扫 `overworld/region` 子目录。复验时，`scope.recorded_dims_only` 或 `comparison.recorded_dims_only` 提醒你只核对了文件列出的维度。要确认全世界总量，请重新扫描。请保留文件和 `scope` 中的版本号。两处版本不同时按较早版本核验，无法识别的版本返回 3。
 
 只写 `check --snapshot 文件` 会检查已保存的记录。指定新目标时，必须能证明新范围没有扩大。比如原快照筛选了 `progress>100`，复验 `progress>200` 有效。改成 `progress>0` 需要重扫。新增机型、维度或坐标时，请一并保留原筛选条件。
 
 按机型筛过的旧快照可能缺少 `scope.selector_exceptions`。改用新 ID 或别名时，如果无法排除其他同名、同 ID 机器，工具会返回 3。可以按原条件复验，或用 `scan --all --strict --out` 重采。
 
-插件可以自定义 `machineName` 等字段。复验按机型采集的快照时，请保留 `--machine`。只写 `--where machineName=...` 可能漏掉其他 ID 上的同名记录。旧版插件快照如果无法排除 `--compact` 省略了同名空键，嵌套字段也需要重采。
+插件可以自定义 `machineName` 等字段。复验按机型采集的快照时，请保留 `--machine`。新加载的插件不能扩大旧快照的覆盖范围。旧版插件快照如果无法排除 `--compact` 省略了同名空键，嵌套字段也需要重采。
 
 遇到 `unknown_machine`，先用 `machines --query` 核对机型拼写。遇到 `target_not_covered`，请直接扫描目标，或用 `scan --all` 重新采集。`missing_fields` 表示缺少判断所需的字段。
 
@@ -156,6 +162,7 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 | `legacy_dimensions_unverified` | 旧版可能漏扫同名目录。用实际维度名重采，确认全世界为空时请重扫所有维度 |
 | `legacy_bytes_unverified` | 无法区分旧字节数组、文本和同形对象。用同一新版工具重采两边 |
 | `legacy_number_unverified` | 旧读数丢失类型，或无法确认大整数的零值。请重新采集 |
+| `legacy_fields_unverified` | 旧版仅保存了控制器的部分字段。用新版重新采集 |
 | `identity_conflict` | 机器 ID、运行时类或选定版本不一致。核对 `--profile` 和实际整合包 |
 | `unverified_world` | 世界头无效或缺失。核对路径和 `level.dat` |
 | `unverified_chunks` | 有区块未核实，零命中和非零数量都无法确认。改用 `check --world`，或用 `scan --strict --out` 重新采集 |
@@ -194,13 +201,15 @@ gtnh-inspect diff --a baseline.json --b after.json --ignore idleSinceStop --allo
 
 长字段只显示预览。`preview_count` 记录摘要数，`preview_hashes` 核对省略内容，`preview_kinds` 区分省略提示和真实的 `...` 键。省略内容变化时，路径以 `.__omitted__` 结尾。`comparison.preview_unverified` 大于 0 时，严格比较返回 3，请用同一新版工具重新采集。检查具体值可用 `dump` 或专用提取器。
 
+锻炉升级预览会分别保留真实物品和数量。提示不参与筛选和断言。`.__omitted__` 和 `.__type__` 是差异说明，直接写入白名单或忽略列表不能放行合成变化。要放行这类变化，请指定对应的真实字段，并注意这也会放行它的其他子项。
+
 字节数组以十六进制显示。`byte_paths` 记录它们在每行 `fields` 中的路径，`byte_count` 记录路径数。`check` 示例的路径从 `values` 算起。`--group-by` 的路径从当前分组算起，以 `value` 开头。普通对象也可以有 `hex` 键，判断类型请读路径标记。字节数组和同形对象互换时，变化路径以 `.__type__` 结尾。
 
 两份快照都记录世界指纹且不匹配时，比较会提示来源不同。摘要和范围检查能发现部分缺失或矛盾，无法证明文件未经改写。
 
 摘要路径里的字面点号写成 `%2E`。例如 `extra.box%2Esub` 是一个含点号的键，`extra.box.sub` 是两层键。忽略父字段时也会忽略它下面的数组变化。
 
-同一坐标换了机器时，`identity_changed` 为 `true`。机型名称相同但 ID 改变时，查看 `machine_id_before` 和 `machine_id_after`。忽略 `mID` 也会保留换机记录。
+同一坐标换了机器时，`identity_changed` 为 `true`。查看 `machine_id_before` 和 `machine_id_after`，在线类名变化看 `runtime_class_before` 和 `runtime_class_after`。忽略 `mID` 也会保留换机记录。区分空值与缺键请看 `before_present` 和 `after_present`。
 
 ## 8. 在线探针
 
@@ -268,7 +277,9 @@ gtnh-inspect probe stop --pid 12345 --json
 
 在线快照保留 `runtime_class` 和 `runtime_full_class`。复验类名片段时使用 JVM 的大小写和前后缀规则。一种运行时类可能对应多个 ID。只采了 `15470` 时，不能确认所有 `MTEPipeData` 的数量。按类名或完整范围重新采集。
 
-v1.3.4 使用 Agent 19 和协议 20。扩展字段里的 Java 大整数与同内容文本会保留不同类型。库存读取失败会标记 `invalid_fields`。监控期间服务中断且未可靠命中时，`--require-match` 返回 3。
+v1.3.5 使用 Agent 20 和协议 21。按精确类名采集时，同 ID 的其他类不会占用 `--max` 名额。按类别或 ID 采集后改查运行时类，需要有该类未被漏采的证据。遇到 `target_not_covered`，请直接按所需类名重采。
+
+扩展字段保留 Java 大整数，精确小数用 `{"$decimal":"1.000000000000000001"}` 表示。断言直接写 `extra.q>1`。不要读取内部标记做比较。缺失流体数量、无效数字和库存读取失败会标记 `invalid_fields`。请求范围外的维度不能触发监控。服务中断且未可靠命中时，`--require-match` 返回 3。
 
 ## 9. GUI 和配置
 
@@ -303,7 +314,7 @@ gtnh-inspect config unset profile
 1. 等进程结束再判断退出码。`0` 代表执行成功，`1` 代表断言未满足或在线查询无结果，`2` 代表参数或执行错误，`3` 代表证据不足。即使已读到 `PASS`，进程非零退出时也不能通过验收。
 2. 普通查询可能返回 `PARTIAL` 和退出码 0。做自动验收用 `check`、`diff --max-changes`、`probe watch --require-match` 或离线 `--strict`。
 3. `--json` 和 `--jsonl` 的错误、警告写到标准错误，一行一个 JSON 对象。判定失败时仍可能有标准输出，两个流要分别读取。
-4. 每次测试使用新路径。参数解析失败或输出路径冲突时可能没有新报告，旧文件不能代表本次结果。
+4. 每次测试使用新路径。参数解析失败时，标准错误给出 `reason: argument_error`、`exit_code: 2`、`report_written: false`。已有报告保留原样。输出路径冲突时也可能没有新报告。
 5. 报告的 `report_format` 为 1。读取 `status`、`reason`、`expectations`、`observations`、`scope` 或 `comparison`、`evidence`。执行错误可能只有错误信息。
 6. `--safe-integers` 将绝对值大于 `9007199254740991` 的整数转为十进制字符串。`scan`、`diff`、`show`、`dump` 和判定报告用 `integer_paths` 标记转换位置，包括分组结果。路径从当前对象开始，`scan --jsonl` 和 `diff --jsonl` 从每行开始。只还原标记的值，保留原有字符串。保存快照优先用 `--out`。
 7. 在线模式下，`probe dump` 的路径从每台机器开始。`probe watch` 和 `--history` 从每帧开始。原始探针日志不受此开关影响。

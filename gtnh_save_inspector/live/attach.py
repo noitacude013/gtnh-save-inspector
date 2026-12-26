@@ -16,8 +16,8 @@ import zipfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-AGENT_JAR_NAME = "live-probe-19.jar"
-AGENT_CLASS = "LiveProbeAgent19"
+AGENT_JAR_NAME = "live-probe-20.jar"
+AGENT_CLASS = "LiveProbeAgent20"
 
 
 class AttachError(RuntimeError):
@@ -43,7 +43,7 @@ def _agents_root() -> Path:
     """Repository-level ``agents/`` directory (source checkout only)."""
     here = Path(__file__).resolve()
     for parent in here.parents:
-        candidate = parent / "agents" / "java" / "LiveProbeAgent19.java"
+        candidate = parent / "agents" / "java" / "LiveProbeAgent20.java"
         if candidate.is_file():
             return parent / "agents"
     return here.parent / "agent"
@@ -121,14 +121,14 @@ def _build(path: Path) -> None:
             "live-probe.jar is missing and javac/jar are not available; "
             "build it with agents/build.ps1 or agents/build.sh"
         )
-    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-19"
+    cache = Path(tempfile.gettempdir()) / "gtnh-save-inspector-build-20"
     cache.mkdir(parents=True, exist_ok=True)
-    sources = [str(root / "java" / "LiveProbeAgent19.java"), str(root / "java" / "AttachMain.java")]
+    sources = [str(root / "java" / "LiveProbeAgent20.java"), str(root / "java" / "AttachMain.java")]
     subprocess.run([javac, "--release", "8", "-d", str(cache / "agent")] + [sources[0]], check=True)
     subprocess.run([javac, "--release", "11", "-d", str(cache / "attach")] + [sources[1]], check=True)
     manifest = cache / "manifest.txt"
     manifest.write_text(
-        "Agent-Class: LiveProbeAgent19\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
+        "Agent-Class: LiveProbeAgent20\nCan-Redefine-Classes: false\nCan-Retransform-Classes: false\n",
         encoding="ascii",
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +164,7 @@ def ensure_artifacts() -> Tuple[Path, Path]:
     except (OSError, KeyError, UnicodeError, zipfile.BadZipFile, RuntimeError) as exc:
         raise AttachError("unreadable live probe agent %s: %s" % (jar, exc)) from exc
     if not compatible:
-        raise AttachError("incompatible live probe agent %s: expected %s (protocol 20). "
+        raise AttachError("incompatible live probe agent %s: expected %s (protocol 21). "
                           "Check GTNH_PROBE_AGENT_JAR" % (jar, AGENT_CLASS))
     return jar, attach_dir
 

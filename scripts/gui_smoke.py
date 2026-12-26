@@ -29,12 +29,14 @@ def main() -> int:
     if not os.path.isdir(FIXTURE):
         print("fixture world missing: %s" % FIXTURE)
         return 2
-    workspace = tempfile.mkdtemp(prefix="gtnh-gui-smoke-")
+    with tempfile.TemporaryDirectory(prefix="gtnh-gui-smoke-") as workspace:
+        return run_checks(workspace)
+
+
+def run_checks(workspace) -> int:
+    FAILS.clear()
     old_config = os.environ.get("GTNH_INSPECTOR_CONFIG")
-    os.environ["GTNH_INSPECTOR_CONFIG"] = os.path.join(workspace, "config.json")
-    server = GuiServer(port=0, workspace=workspace)
-    server.start()
-    base = "http://127.0.0.1:%d" % server.port
+    server = None
 
     def call(method, path, body=None, auth=True):
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -47,15 +49,19 @@ def main() -> int:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return response.status, json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
 
     try:
-        import urllib.request as _request
+        os.environ["GTNH_INSPECTOR_CONFIG"] = os.path.join(workspace, "config.json")
+        server = GuiServer(port=0, workspace=workspace)
+        server.start()
+        base = "http://127.0.0.1:%d" % server.port
 
-        with _request.urlopen(base + "/?token=" + server.token, timeout=10) as response:
+        with urllib.request.urlopen(base + "/?token=" + server.token, timeout=10) as response:
             html = response.read().decode("utf-8", "replace")
         check("index page", "<html" in html and "gtnh-save-inspector" in html)
-        with _request.urlopen(base + "/static/app.js", timeout=10) as response:
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
             app_js = response.read().decode("utf-8", "replace")
         check("static app.js", "gtnh-save-inspector" in app_js or "api(" in app_js)
 
@@ -112,11 +118,14 @@ def main() -> int:
         status, payload = call("POST", "/api/config", {"language": "en"})
         check("config", status == 200 and payload["config"]["language"] == "en")
     finally:
-        server.stop()
-        if old_config is None:
-            os.environ.pop("GTNH_INSPECTOR_CONFIG", None)
-        else:
-            os.environ["GTNH_INSPECTOR_CONFIG"] = old_config
+        try:
+            if server is not None:
+                server.stop()
+        finally:
+            if old_config is None:
+                os.environ.pop("GTNH_INSPECTOR_CONFIG", None)
+            else:
+                os.environ["GTNH_INSPECTOR_CONFIG"] = old_config
     print("%d GUI smoke check(s) failed" % len(FAILS) if FAILS else "all GUI smoke checks passed")
     return 1 if FAILS else 0
 

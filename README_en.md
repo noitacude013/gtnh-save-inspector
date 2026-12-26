@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.4
+# GTNH Save Inspector v1.3.5
 
 Read machine state from **GT New Horizons** saves, ZIP backups or a running game. Supports Minecraft 1.7.10 with bundled GTNH 2.8.4 and 2.9.0 profiles. The inspector leaves game saves unchanged.
 
@@ -50,6 +50,8 @@ In **Snapshots & Diff**, paste the paths to [`examples/before.json`](examples/be
 
 Click **Diff**. Check coverage, then select a change to see both historical records. Reading current NBT fetches fresh data from the selected world. You can also import a CLI report to review a verdict. Import its snapshots separately.
 
+A missing key and a present `null` have distinct labels. The table and copied summary show `["n.k"]` for a literal key and `n.k` for a nested value.
+
 ![Two changed machines with field paths, values and deltas](docs/images/gui-diff-en.png)
 
 The demo shows two changed machines. The Eye of Harmony gained 200 progress ticks and 1000 hydrogen. Keep the dimensions and filters the same for your own comparisons.
@@ -88,6 +90,7 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 
 - Look in `capabilities` for each command's `output` and any option dependencies in `requires`.
 - Pass an argument array. Supply a single-value option once, including aliases such as `--machine` and `--mte`. Repeat `--where`, `--expect` or `--dim` as needed.
+- Use one decimal ID per offline `--machine`. Live sampling accepts comma-separated alternatives. A catalog entry marked `compatibility_only` has common fields only.
 - Use `--no-config` to ignore saved defaults. Use `--profile auto` to detect the pack for this run.
 - Select targets with `--where`. Test every target with `--expect`. Filtering on the expected value hides failing rows.
 - For a bounded area use `--box "1,49,1,3,64,3"`. Use `--pos="-5,67,101"` for negative coordinates.
@@ -96,14 +99,15 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - Browsing can skip chunks. Offline assertions and scans with `--strict`, `--report` or `--out` disable the GT marker prefilter and check placement across the selected dimensions. Caps still apply.
 - Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. With `--safe-integers`, follow `integer_paths` in scan and diff results, groups, individual rows, point queries and reports. Only convert tagged strings. Snapshots saved with `--out` retain full integers.
 - Use `--max-changes 0` to require zero changes. `--strict` requires comparable coverage. A machine entering or leaving a `--machine` selection at the same position counts as a change even when its fields stay equal.
-- `fields.level` selects the business field `level`. Use `fields.fields.level` for the literal key `fields.level`. Omit underscores in thresholds, coordinates and numeric options. Write exponents in full (`1e+3`) and quote numeric-looking text.
+- `fields.level` selects the business field `level`. Use `fields.fields.level` for the literal key `fields.level`. Omit underscores and thousands separators in numbers. Write exponents in full (`1e+3`) and quote numeric-looking text.
 - Keep the original `--machine` when narrowing a capture. One ID may cover only part of a JVM class. A repeated name filter alone cannot establish coverage for another ID.
-- `--dim 0` addresses the root. Use `--dim ./overworld` for a literal child named `overworld`. Request nested folders explicitly, such as `--dim Mods/DIM1`. Use exact spelling when several names differ only in case.
-- Keep the writer versions in the file and its `scope`. Results from older snapshots cover their recorded dimensions. For a world-wide count, rescan with v1.3.4 or later because older writers could miss a child named `overworld`.
+- `--dim 0` and `--dim overworld` address the root. Use `--dim ./0` or `--dim ./overworld` for literal children. Request nested folders explicitly, such as `--dim Mods/DIM1`. A predicate like `--where dim=DIM1` matches the exact label.
+- Preserve both writer versions. The older one governs replay. Unknown versions cannot certify a pass. If `recorded_dims_only` appears, rescan the world for a total across all dimensions.
 - If `scope.reasons` or `comparison.reasons` includes `legacy_*_unverified`, recapture the original inputs. Older files can lack evidence for filters, inventory, dimensions, byte arrays or numeric types.
 - `preview_kinds` distinguishes truncation hints from real keys. `byte_paths` identifies byte arrays relative to a row’s `fields` or a check example’s `values`. For `--group-by`, paths start with `value` in the group object. A hex object can also be ordinary user data.
-- If `comparison.preview_unverified` is positive, zero changes cannot prove equality. Recapture both snapshots with the same current version.
-- Use distinct paths outside the game save for each run. A parse error may leave an earlier report in place. Read `status`, `reason`, `scope` or `comparison`, and `evidence`. Return the snapshot and report paths for human review.
+- Grouping includes `preview_hashes`. Check for `unverified_members` on incomplete upgrade groups. If `comparison.preview_unverified` is positive, recapture both snapshots with the same version. Field masks for type and omission changes must resolve to the actual field.
+- Check research completion with `computationRemaining=0`. For live decimal readings such as `{"$decimal":"1.000000000000000001"}`, use the numeric field directly in predicates. See the [live probe guide](docs/live-probe.md).
+- Use distinct paths outside the game save for each run. Argument errors return 2 and `report_written: false` on the JSON error stream. Discard any earlier report at that path. Read `status`, `reason`, `scope` or `comparison`, and `evidence` from the current run.
 - Wait for the process to exit. For assertions, require both exit 0 and a `PASS` verdict. A pipe can fail after stdout has delivered the verdict.
 
 | Exit | Verdict | Action |

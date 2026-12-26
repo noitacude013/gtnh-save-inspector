@@ -18,13 +18,21 @@ from .core.preview import (
     SHADOWABLE_METADATA, PreviewHashes, ambiguous_metadata, ambiguous_path, encoded_path,
     has_preview_marker, mask_path,
 )
-from .measurements import INVALID_READING, large_integral_reading as _large_integral_reading, reading
+from .measurements import DecimalReading, INVALID_READING, large_integral_reading as _large_integral_reading, reading
 
 OPERATORS = ("<=", ">=", "!=", "==", "=", "<", ">")
 _OPERATOR = re.compile("|".join(map(re.escape, OPERATORS)))
 
 
-def _coerce(text: str):
+def _expects_number(field):
+    from .field_catalog import scalar_fields
+    name = field.removeprefix("fields.")
+    if name.startswith(("extra.", "raw.")):
+        return False
+    return name in ("inventory.itemCount", "inventory.slotsUsed", "inventory.slots") or name in scalar_fields()
+
+
+def _coerce(text: str, field: str):
     lowered = text.lower()
     if lowered in ("true", "false"):
         return lowered == "true"
@@ -42,8 +50,14 @@ def _coerce(text: str):
     except InvalidOperation:
         # A broken exponent would otherwise become text, so a numeric
         # reading could satisfy e.g. "progress!=1e+" by type alone.
-        if re.fullmatch(r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+\-\d.eE]*", text):
+        if re.fullmatch(r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)[eE](?:[+\-].*|[0-9Oo.eE]*)", text):
             raise ValueError("invalid exponent in %r (quote text or correct the number)" % text) from None
+        # Treat grouped digits and broken signs as input errors. A version
+        # such as extra.pack=2.8.4 is still valid unquoted text.
+        grouped = (any(c.isdecimal() for c in text) and re.fullmatch(r"[+\-−\d.,，\s'’_eE]+", text)
+                   and not re.fullmatch(r"\d+(?:\.\d+){2,}", text))
+        if grouped or (re.match(r"[+\-−]?(?:\d|\.\d)", text) and _expects_number(field)):
+            raise ValueError("invalid number %r (quote text or correct the number)" % text) from None
     return text
 
 
@@ -60,7 +74,10 @@ def parse_where(expression: str) -> Tuple[str, str, object]:
             valid = (len(raw) >= 2 and raw[-1] == raw[0] if quoted
                      else raw[0] not in "<>=!" and not _OPERATOR.search(raw))
             if valid:
-                value = raw[1:-1] if quoted else _coerce(raw)
+                try:
+                    value = raw[1:-1] if quoted else _coerce(raw, field)
+                except ValueError as exc:
+                    raise ValueError("invalid --where expression %r (%s)" % (expression, exc)) from None
                 if isinstance(value, Decimal) and (not value.is_finite() or not math.isfinite(float(value))):
                     raise ValueError("invalid --where expression %r (number must be finite)" % expression)
                 if op.group() in ("<", "<=", ">", ">=") and type(value) not in (int, Decimal):
@@ -150,6 +167,8 @@ def payload_path(entry, field):
 
 def resolve_field(entry: dict, field: str):
     value = entry.get("fields") or {}
+    if field.removeprefix("fields.") in (entry.get("invalid_fields") or ()):
+        return None
     # These keys were added to rows after plugins could already define them.
     # Historical row selectors (machine, dim, pos, ...) still win by default.
     if field in entry and not (field in SHADOWABLE_METADATA and field in value):
@@ -190,7 +209,19 @@ def _compare(actual, operator: str, expected) -> bool:
 def matches(entry: dict, rules) -> bool:
     matched = True
     for field, operator, expected in rules:
+        if entry.get("invalid_fields"):
+            from .core.preview import selected_invalid_fields
+            if selected_invalid_fields(entry, (field,)):
+                matched = False
+                continue
         actual = resolve_field(entry, field)
+        if isinstance(actual, DecimalReading):
+            actual = Decimal(actual["$decimal"])
+        elif field.endswith(".$decimal") and isinstance(actual, str):
+            path = payload_path(entry, field)
+            if (path and path[-1] == "$decimal"
+                    and isinstance(resolve_field(entry, field.removesuffix(".$decimal")), DecimalReading)):
+                raise ValueError("compare the decimal field itself, without .$decimal")
         if (operator in ("<", "<=", ">", ">=") and actual is not None
                 and type(actual) not in (int, float, Decimal)):
             raise ValueError("field %r cannot be ordered numerically" % field)

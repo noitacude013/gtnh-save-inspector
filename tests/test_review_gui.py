@@ -64,8 +64,9 @@ class ReviewGuiTest(unittest.TestCase):
         path.write_text("{", encoding="utf8")
         with self.assertRaises(HTTPError) as error:
             self.request("config")
-        self.assertEqual(error.exception.code, 400)
-        self.assertTrue(json.loads(error.exception.read())["error"])
+        with error.exception as response:
+            self.assertEqual(response.code, 400)
+            self.assertTrue(json.loads(response.read())["error"])
         with self.assertRaises(ValueError):
             self.api("config", {"language": "en"})
         self.assertEqual(path.read_text("utf8"), "{")
@@ -86,8 +87,8 @@ class ReviewGuiTest(unittest.TestCase):
         for query in ({"path": path, "revision": revision}, {"path": path}, {"name": saved["file"]}):
             with self.assertRaises(HTTPError) as error:
                 self.request("download", **query)
-            self.assertEqual(error.exception.code, 409)
-            error.exception.close()
+            with error.exception as response:
+                self.assertEqual(response.code, 409)
 
     def test_scan_capture_time_survives_reverse_export_order(self):
         times = ["2026-12-20T09:00:00+08:00", "2026-12-20T10:00:00+08:00"]

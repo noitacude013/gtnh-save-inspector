@@ -140,7 +140,7 @@ class Custom(Extractor):
         out, _ = self.invoke(*args, "--jsonl")
         self.assertIsNone(json.loads(out)["fields"]["branch.child"])
         self.b = self.edited(self.a, lambda d: d["entries"][0]["fields"]["branch"].update(child=10))
-        self._assert_nested_change()
+        self._assert_nested_change(parent_code=0)
         for path in (self.a, self.b):
             doc = json.loads(path.read_bytes())
             doc["tool_version"] = doc["snapshot"]["meta"]["scope"]["tool_version"] = "1.3.2"
@@ -151,7 +151,9 @@ class Custom(Extractor):
         self.result("check", "--snapshot", self.a, "--expect", "branch.child=9", rc=3)
         self.result("check", "--snapshot", self.a, "--expect", "extractor=Shadow", rc=3)
         self.result("check", "--snapshot", self.a, "--require-field", "extractor", rc=3)
-        self._assert_nested_change()
+        # Old compact files cannot establish whether a separate literal
+        # "branch.child" existed on just one side of the comparison.
+        self._assert_nested_change(parent_code=3)
 
     def test_a01_c01_array_literal_cannot_redirect_compact_masks(self):
         plugin = self.plugin("Array", "{'branch[0]': None, 'branch': [te['reading']]}")
@@ -175,11 +177,11 @@ class Custom(Extractor):
                 self.assertTrue(field["before_present"])
                 self.assertFalse(field["after_present"])
 
-    def _assert_nested_change(self):
+    def _assert_nested_change(self, *, parent_code):
         diff = ("diff", "--a", self.a, "--b", self.b, "--strict")
         self.result(*diff, "--allow-field", "branch.child", rc=1)
         self.result(*diff, "--ignore", "branch.child", "--max-changes", 0, rc=1)
-        self.result(*diff, "--allow-field", "branch")
+        self.result(*diff, "--allow-field", "branch", rc=parent_code)
 
     def test_a02_generic_pipe_replays_both_builtin_names_and_numeric_source(self):
         pipe = dict(x=1, y=49, z=1, id="BaseMetaPipeEntity", mID=15410, mConnections=3)

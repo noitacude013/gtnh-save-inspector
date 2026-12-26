@@ -91,6 +91,9 @@ class LiveRegressionTest(LiveProbeCase):
                     scope = dict(profile=pack.pack, runtime_names_complete=True, machine=",".join(direct))
                     self.assertFalse(covers_live_query(scope, label, True))
                     scope["machine"] = ",".join(direct + children)
+                    self.assertFalse(covers_live_query(scope, label, True))
+                    scope.update(probe_protocol=21, excluded_runtime_classes=[], raw_count=2,
+                                 selection={"candidates": 2})
                     self.assertTrue(covers_live_query(scope, label, True))
 
     def test_h03_exact_class_does_not_prove_every_row_with_its_id(self):

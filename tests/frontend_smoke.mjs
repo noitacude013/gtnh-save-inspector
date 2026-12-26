@@ -653,6 +653,26 @@ try {
   Object.assign(changes[1], replacement);
   Object.assign(changes[2], replacement);
   Object.assign(changes[3], { selection_changed: true, matched_before: true, matched_after: false });
+  Object.assign(changes[5], { runtime_class_before: "gt.MTEPipeData", runtime_class_after: "gt.MTEPipeBlockData" });
+  const keyChanges = {
+    "a.b": { before: null, after: null, before_present: true, after_present: false },
+    "b.c": { before: null, after: null, before_present: false, after_present: true },
+    "n.k": { before: 4, after: 5 },
+    n: { before: { k: 2 }, after: { k: 3 } },
+    tagged: { before: { "k[0]": null, k: [0] }, after: { k: [1] } },
+    same: { before: null, after: null, before_present: true, after_present: true },
+    "shutDownReason.n.k": { before: 1, after: 2, delta: 1, alias_of: "shutDownReason" },
+    shutDownReason: {
+      before: { "n.k": 1, n: { k: 6 }, chance: 0.1 },
+      after: { "n.k": 2, n: { k: 7 }, chance: 0.3 },
+    },
+    "shutDownReason.chance": { before: 0.1, after: 0.3, delta: 0.2, alias_of: "shutDownReason" },
+    "other.lone": { before: 8, after: 9, delta: 1, alias_of: "other" },
+    "dropped.flag": { before: true, after: null, alias_of: "dropped" },
+    dropped: { before: { flag: true, v: 0 }, after: { flag: true, v: 1 } },
+  };
+  Object.assign(changes[6].fields, keyChanges);
+  Object.assign(changes[615].fields, keyChanges);
   changes[1].fields.mID = { before: 160, after: 161 };
   changes[2].fields.raw = { before: { mID: 160 }, after: { mID: 161 } };
   const digits = "1152921504606846976";
@@ -672,6 +692,7 @@ try {
     ["changes", 1, "fields", "extra", "after", 0]);
   const comparison = {
     status: "partial", reasons: ["sample_limit", "source_mismatch"],
+    recorded_dims_only: { a: ["DIM1", "overworld"] },
     unobserved: { a_only: 4, b_only: 5 }, compared: 614, unobserved_fields: 8,
     preview_warning: "legacy omitted", preview_unverified: 3,
   };
@@ -728,8 +749,27 @@ try {
   check("nested field paths and numeric deltas are escaped", rowsIn("snap")[0].textContent.includes("tank.amount 10 → 20 (+10)") &&
     !rowsIn("snap")[0].textContent.includes("[object Object]") && !rowsIn("snap")[0].querySelector("b"));
   check("nested 64-bit deltas keep every digit",
-    rowsIn("snap")[0].textContent.includes("stored.fluid.hydrogen 1152921504606846977 → 1152921504606846978 (+1)") &&
+    rowsIn("snap")[0].textContent.includes('stored["fluid.hydrogen"] 1152921504606846977 → 1152921504606846978 (+1)') &&
     !rowsIn("snap")[0].textContent.includes("unchanged"));
+  const keyText = rowsIn("snap")[6].textContent;
+  check("F18 explicit null is distinct from absent in both directions",
+    keyText.includes('["a.b"] null → absent') && keyText.includes('["b.c"] absent → null') &&
+    !keyText.includes("same "));
+  check("F18 literal paths cannot masquerade as nested fields or array indexes",
+    keyText.includes('["n.k"] 4 → 5') && keyText.includes("n.k 2 → 3") &&
+    keyText.includes('tagged["k[0]"] null → absent') && keyText.includes('tagged.k[0] 0 → 1'));
+  function distinctAliases(text) {
+    return text.includes('shutDownReason["n.k"] 1 → 2 (+1)') &&
+      text.includes("shutDownReason.n.k 6 → 7 (+1)") &&
+      text.includes("shutDownReason.chance 0.1 → 0.3 (+0.2)") &&
+      text.match(/shutDownReason/g)?.length === 3 &&
+      text.includes('["other.lone"] 8 → 9 (+1)') && text.includes('["dropped.flag"] true → null');
+  }
+  check("F18 aliases preserve literal child keys, exact deltas and independent changes", distinctAliases(keyText));
+  check("O08 runtime replacements show both binary class names",
+    rowsIn("snap")[5].textContent.includes('runtime_class "gt.MTEPipeData" → "gt.MTEPipeBlockData"'));
+  check("O07 recorded dimensions are named for the affected side",
+    el("snap-scope").textContent.includes("Recorded dimensions only (A DIM1, overworld)"));
   const readings = rowsIn("snap")[4].textContent;
   check("an explicit null delta keeps the values without an estimate",
     readings.includes("chance 1e-17 → 1") && !readings.includes("chance 1e-17 → 1 (") &&
@@ -767,6 +807,10 @@ try {
   el("snap-copy-summary").click();
   check("diff summary retains scope and selected location",
     lastCopy().includes("ReviewMachine615") && lastCopy().includes("Sample limit"));
+  check("F18 copied summary preserves null removal and both key spellings",
+    lastCopy().includes('["a.b"] null → absent') && lastCopy().includes('["n.k"] 4 → 5') &&
+    lastCopy().includes("n.k 2 → 3"));
+  check("F18 copied summary mirrors the same unambiguous alias changes", distinctAliases(lastCopy()));
   el("snap-current").click();
   await wait(0);
   check("current NBT stays distinct from historical values",

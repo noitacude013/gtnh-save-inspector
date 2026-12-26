@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from .. import services
-from ..core.preview import SHADOWABLE_METADATA
+from ..core.preview import SHADOWABLE_METADATA, encoded_path, unverified_upgrade_members
 from ..core.scope import page_metadata
 from ..filters import parse_filters, payload_path, resolve_field
 from .protocol import _json_text
@@ -153,6 +153,22 @@ def page_of(items, offset, limit, *, more=False):
     return rows, page_metadata(len(items), start, limit, len(rows), more=more)
 
 
+def _group_hashes(entry, field):
+    """Keep only evidence inside the selected value, relative to that value."""
+    hashes = entry.get("preview_hashes")
+    if not hashes:
+        return {}
+    if field == "fields":
+        return {"value." + path: digest for path, digest in hashes.items()}
+    if field in entry and field not in SHADOWABLE_METADATA:
+        return {}
+    root = encoded_path(payload_path(entry, field))
+    if not root:
+        return {}
+    return {"value" + path[len(root):]: digest for path, digest in hashes.items()
+            if path == root or path.startswith((root + ".", root + "["))}
+
+
 def group_rows(items, field):
     if not field:
         return {}
@@ -162,14 +178,24 @@ def group_rows(items, field):
     values = {}
     for item in items:
         value = resolve_field(item, field)
-        paths = selected_byte_paths(item, field, "value")
-        group = {"value": value}
+        # The Forge root digest covers all clipped indices. It cannot
+        # distinguish two individual upgrades without mixing in siblings.
+        unknown = (unverified_upgrade_members(item, payload_path(item, field))
+                   if isinstance(value, dict) and item.get("preview_hashes") else ())
+        paths = [] if unknown else selected_byte_paths(item, field, "value")
+        group = {"value": None if unknown else value}
+        if unknown:
+            group["unverified_members"] = list(unknown)
         if paths:
             # Identical hex views may come from byte arrays or ordinary
             # compounds. Ignore the order in which their keys were visited.
             group["byte_paths"] = sorted(paths, key=repr)
-        key = (json.dumps(value, sort_keys=True, ensure_ascii=False, default=str),
-               json.dumps(group["byte_paths"]) if paths else "")
+        hashes = {} if unknown else _group_hashes(item, field)
+        if hashes:
+            group["preview_hashes"] = hashes
+        key = (json.dumps(group["value"], sort_keys=True, ensure_ascii=False, default=str),
+               json.dumps(group["byte_paths"]) if paths else "",
+               json.dumps(hashes, sort_keys=True), unknown)
         counts[key] += 1
         values[key] = group
     groups = [dict(values[key], count=n)
@@ -185,6 +211,10 @@ def print_groups(args, data):
         label = "<missing>" if value is None else json.dumps(value, ensure_ascii=False, default=str)
         if group.get("byte_paths"):
             label += "  byte_paths=" + json.dumps(group["byte_paths"], ensure_ascii=False)
+        if group.get("preview_hashes"):
+            label += "  preview_hashes=" + json.dumps(group["preview_hashes"], ensure_ascii=False)
+        if group.get("unverified_members"):
+            label += "  unverified_members=" + ",".join(group["unverified_members"])
         print("%7d  %s" % (group["count"], label))
 
 

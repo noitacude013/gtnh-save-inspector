@@ -101,4 +101,6 @@ class ReviewLiveTest(unittest.TestCase):
         self.assertEqual(summary["worlds"][0], {"dim": 93, "incomplete": True})
         self.assertEqual(summary["worlds"][1]["tes"], 0)
         self.assertEqual(inventory["itemCount"], 3_000_000_000)
-        self.assertEqual(numbers, [None, 1, None])
+        # Protocol 21 preserves the original positions and distinguishes
+        # non-finite readings from genuinely absent elements.
+        self.assertEqual(numbers, [{"$invalidNumber": True}, 1, {"$invalidNumber": True}])

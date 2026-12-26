@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from .machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, decoder_name,
 )
 from .machines import CATEGORY_PIPE, FIELD_GROUPS, Machine, Profile, registry
+from .measurements import NUMERIC_KINDS
 
 
 # Only report units established by the source quantity. For example, chance
@@ -41,8 +43,10 @@ _DETAILS = {
     "recipeSuccessChance": ("Recorded recipe success chance", None),
     "outputItems": ("Queued item count", None),
     "outputFluids": ("Queued fluid count", None),
-    "computationProgress": ("Completed fraction when required computation is nonzero", None),
-    "historySize": ("Length of the decoded history preview", None),
+    "computationProgress": ("Approximate fraction. Only a zero remainder is complete", None),
+    "historySize": ("Full history length before preview limits", None),
+    "inventoryData": ("Machine-specific lowercase inventory tag", None),
+    "controllerDetails": ("Controller data other than the block coordinates", None),
 }
 
 _ALIASES = {
@@ -110,11 +114,17 @@ def _common(fields, machine):
         fields["mEUT"]["from"] = ["lEUt"]
 
     # A Lapotronic Supercapacitor has a native BigInteger named "stored".
-    fields.setdefault("stored", _field(
-        "stored", "tag", ["stored.*"], live=True, key="stored.", dynamic="prefix",
-        description="Stored quantities by key, e.g. stored.fluid.hydrogen",
-    ))
-    fields.setdefault("inventory", _field("inventory", "tag", ["Inventory", "inventory"], live=True))
+    name = "storedEntries" if "stored" in fields else "stored"
+    fields[name] = _field(
+        name, "tag", ["stored.*"], live=True, key="stored.", dynamic="prefix",
+        description=f"Stored quantities by key, e.g. {name}.fluid.hydrogen",
+    )
+    if "inventory" in fields:
+        fields["inventoryData"] = dict(fields.pop("inventory"), name="inventoryData")
+        sources = ["Inventory"]
+    else:
+        sources = ["Inventory", "inventory"]
+    fields["inventory"] = _field("inventory", "tag", sources, live=True)
     fields["extra"] = _field("extra", "tag", live=True)
     if machine.label in registry().ambiguous_classes:
         fields["machineClass"] = _field("machineClass", "string", source="registry")
@@ -161,6 +171,7 @@ def _machine_fields(fields, family):
         _add(fields, "computationProgress", "double", "computationRequired",
              "computationRemaining", decoder=family)
     elif family == "MTEPurificationUnitBase" and "controller" in fields:
+        _add(fields, "controllerDetails", "tag", "controller", decoder=family)
         fields["controller"].update(
             kind="list", source="decoder", decoder=family, live=True,
             description="Controller block coordinates [x, y, z]",
@@ -245,6 +256,18 @@ def describe_fields(profile: Profile, machine: Machine, wanted=None) -> list:
                 item["unit"] = unit
         result.append(item)
     return result
+
+
+@lru_cache(maxsize=8)
+def scalar_fields(profile_name=None):
+    """Public numeric and boolean fields, including decoder aliases."""
+    catalog = registry()
+    pinned = catalog.profile_named(profile_name)
+    names = {item["name"] for profile in ([pinned] if pinned else catalog.profiles)
+             for machine in profile._by_class.values() if not machine.abstract
+             for item in describe_fields(profile, machine)
+             if item["kind"] in NUMERIC_KINDS or item["kind"] == "bool"}
+    return frozenset(names)
 
 
 def unverified_fields(names, machine=None, profile=None):

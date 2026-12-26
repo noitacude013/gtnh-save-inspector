@@ -17,21 +17,22 @@ from .region import RegionFile, level_of, tile_entities_of
 REGION_DIR_RE = re.compile(r"(?:(?P<dir>.+)/)?region/", re.IGNORECASE | re.ASCII)
 REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca", re.IGNORECASE | re.ASCII)
 ChunkNeedle = Union[bytes, Tuple[bytes, ...]]
-# The root has always been called "overworld". A child with that literal
-# name needs its own label, outside the namespace of valid save paths.
-_CHILD_OVERWORLD = "./overworld"
+# Escape physical children named like a root selector. A literal "." path
+# component is forbidden in both directory and archive discovery.
+_CHILD_LABELS = {"overworld": "./overworld", "0": "./0"}
+_CHILD_FOLDERS = {label: folder for folder, label in _CHILD_LABELS.items()}
 
 
 def _dimension_label(folder):
     if not folder:
         return "overworld"
-    return _CHILD_OVERWORLD if folder == "overworld" else folder
+    return _CHILD_LABELS.get(folder, folder)
 
 
 def _dimension_folder(label):
     if label == "overworld":
         return ""
-    return "overworld" if label == _CHILD_OVERWORLD else label
+    return _CHILD_FOLDERS.get(label, label)
 
 
 def _spelling(name, choices):
@@ -201,7 +202,7 @@ class WorldSource:
         """Expose spelling collisions for explicitly requested nested paths only."""
         labels = list(self.dims())
         for name in requested or ():
-            if "/" in name and name != _CHILD_OVERWORLD:
+            if "/" in name and name not in _CHILD_FOLDERS:
                 labels.extend(self._nested_spellings(name))
         return list(dict.fromkeys(labels))
 
@@ -313,8 +314,10 @@ class DirectoryWorld(WorldSource):
         return sorted(child for child in parents if self._region_folder(child))
 
     def physical_dimension(self, dim):
+        if dim == "0":
+            return "overworld"
         folders, physical = self._folders
-        if dim in folders or dim == _CHILD_OVERWORLD:
+        if dim in folders or dim in _CHILD_FOLDERS:
             return dim
         if "/" in dim:
             dim = _spelling(dim, self._nested_spellings(dim))
@@ -329,8 +332,10 @@ class DirectoryWorld(WorldSource):
         return {dim: _dimension_folder(dim) for dim in self._folders[0]}
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
+        if dim == "0":
+            dim = "overworld"
         path = self._folders[0].get(dim)
-        if not path and dim != _CHILD_OVERWORLD:
+        if not path and dim not in _CHILD_FOLDERS:
             path = self._region_folder(dim)
         if not path:
             return []
@@ -452,7 +457,7 @@ class ZipWorld(WorldSource):
             match = REGION_FILE_RE.fullmatch(rest, folder.end())
             if match:
                 regions.append((rest, int(match[1]), int(match[2])))
-        order = sorted(groups, key=lambda dim: (dim != "overworld", dim))
+        order = sorted(groups, key=_dimension_folder)
         return {dim: sorted(groups[dim]) for dim in order}
 
     def dims(self) -> Dict[str, str]:
@@ -460,7 +465,9 @@ class ZipWorld(WorldSource):
         return {dim: _dimension_folder(dim) for dim in self._regions if "/" not in _dimension_folder(dim)}
 
     def physical_dimension(self, dim):
-        if "/" in dim and dim != _CHILD_OVERWORLD:
+        if dim == "0":
+            return "overworld"
+        if "/" in dim and dim not in _CHILD_FOLDERS:
             return _spelling(dim, self._regions)
         return dim
 
@@ -468,7 +475,7 @@ class ZipWorld(WorldSource):
         return (dim for dim in self._regions if dim.casefold() == name.casefold())
 
     def region_entries(self, dim: str) -> List[Tuple[str, int, int]]:
-        return list(self._regions.get(dim, ()))
+        return list(self._regions.get("overworld" if dim == "0" else dim, ()))
 
 
 def open_world(path: str) -> WorldSource:
@@ -530,6 +537,8 @@ def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int
     Browsing only opens the addressed chunk. Passing a ScanStats collector
     requests complete coverage and lets callers distinguish damage from absence.
     """
+    if dim == "0":
+        dim = "overworld"
     if not world._dimension_belongs_here(dim):
         return
     if verify is not None:

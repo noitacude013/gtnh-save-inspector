@@ -314,6 +314,13 @@
       parts.push(message);
     }
     if (scope?.kind === "live") parts.push(t("scope.loaded"));
+    if (scope?.recorded_dims_only) {
+      const saved = scope.recorded_dims_only;
+      const labels = saved === true ? (scope.dims || []).join(", ") :
+        Object.entries(saved).map(([side, dims]) =>
+          side.toUpperCase() + " " + (Array.isArray(dims) ? dims.join(", ") : "")).join(" / ");
+      parts.push(t("scope.recorded") + (labels ? " (" + labels + ")" : ""));
+    }
     return parts.join(" · ");
   }
 
@@ -1228,7 +1235,13 @@
     return null;
   }
 
-  function fieldLines(lines, path, before, after, delta, depth = 0) {
+  function diffPath(parent, key) {
+    // A literal "n.k" and two nested keys n → k may both change in one row.
+    if (!key || /[.\[\]"\\\s]/.test(key)) return parent + "[" + JSON.stringify(key) + "]";
+    return parent ? parent + "." + key : key;
+  }
+
+  function fieldLines(lines, path, before, after, delta, depth = 0, childDeltas) {
     if (before === after) return;
     const object = (value) => value !== null && typeof value === "object";
     const sameShape = object(before) && object(after) && Array.isArray(before) === Array.isArray(after);
@@ -1238,8 +1251,8 @@
         obj && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
       if (keys.size) {
         for (const key of keys) {
-          const label = Array.isArray(before ?? after) ? "[" + key + "]" : "." + key;
-          fieldLines(lines, path + label, value(before, key), value(after, key), undefined, depth + 1);
+          const next = Array.isArray(before ?? after) ? path + "[" + key + "]" : diffPath(path, key);
+          fieldLines(lines, next, value(before, key), value(after, key), childDeltas?.get(key), depth + 1);
         }
         return;
       }
@@ -1250,8 +1263,34 @@
     const difference = delta === undefined ? numericDelta(before, after) : delta;
     const known = typeof difference === "bigint" || Number.isFinite(difference);
     const suffix = known ? " (" + (difference > 0 ? "+" : "") + difference + ")" : "";
-    const label = (value) => typeof value === "string" ? JSON.stringify(value) : displayValue(value);
+    const label = (value) => value === undefined ? t("snap.absentField") :
+      typeof value === "string" ? JSON.stringify(value) : displayValue(value);
     lines.push(path + " " + label(before) + " → " + label(after) + suffix);
+  }
+
+  function mirroredChanges(fields) {
+    // A flattened alias may contain literal dots. Render its actual child
+    // once, preserving the backend delta even for fractional readings.
+    const mirrored = new Set();
+    const deltas = new Map();
+    for (const [name, alias] of Object.entries(fields)) {
+      if (!alias?.alias_of || !name.startsWith(alias.alias_of + ".")) continue;
+      const parent = fields[alias.alias_of];
+      if (!parent) continue;
+      const key = name.slice(alias.alias_of.length + 1);
+      const matches = ["before", "after"].every((side) => {
+        const obj = parent[side];
+        if (obj != null && (typeof obj !== "object" || Array.isArray(obj))) return false;
+        const present = obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+        if (present) return alias[side + "_present"] !== false && obj[key] === alias[side];
+        return alias[side + "_present"] !== true && alias[side] == null;
+      });
+      if (!matches) continue;
+      mirrored.add(alias);
+      if (!deltas.has(parent)) deltas.set(parent, new Map());
+      deltas.get(parent).set(key, alias.delta);
+    }
+    return { mirrored, deltas };
   }
 
   function changeText(change) {
@@ -1263,18 +1302,25 @@
     if (change.machine_before != null && change.machine_before !== change.machine_after) {
       lines.push("machine " + change.machine_before + " → " + change.machine_after);
     }
+    if (change.runtime_class_before !== change.runtime_class_after) {
+      fieldLines(lines, "runtime_class", change.runtime_class_before, change.runtime_class_after);
+    }
     const raw = change.fields?.raw;
     const idField = change.fields?.mID || change.fields?.["raw.mID"];
     if (change.identity_changed && change.machine_id_before !== change.machine_id_after &&
         !idField && raw?.before?.mID === raw?.after?.mID) {
       lines.push("mID " + displayValue(change.machine_id_before) + " → " + displayValue(change.machine_id_after));
     }
+    const { mirrored, deltas } = mirroredChanges(change.fields || {});
     for (const [name, values] of Object.entries(change.fields || {})) {
-      if (!values) continue;
+      if (!values || mirrored.has(values)) continue;
       if (values.preview_path) {
         lines.push(values.preview_path + " · " + t("snap.omitted"));
       } else {
-        fieldLines(lines, name, values.before, values.after, values.delta);
+        const before = values.before_present === false ? undefined : values.before;
+        const after = values.after_present === false ? undefined : values.after;
+        const path = values.preview_masks ? name : diffPath("", name);
+        fieldLines(lines, path, before, after, values.delta, 0, deltas.get(values));
       }
     }
     return lines.join("\n");

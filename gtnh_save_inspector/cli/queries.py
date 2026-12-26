@@ -104,6 +104,8 @@ def cmd_scan(args):
         coverage = selection_summary(entries, sorted(requested))
         missing = (missing_fields(coverage) if entries else
                    unverified_fields(requested, scope.get("machine"), scope.get("profile")))
+        if any(group.get("unverified_members") for group in grouped.get("groups", ())):
+            missing.append(args.group_by)
         display["missing_fields"] = sorted(set(display["missing_fields"]) | set(missing))
     if display["missing_fields"] and "missing_fields" not in reasons:
         reasons.append("missing_fields")
@@ -188,6 +190,8 @@ def _print_diff(args, result, data, rows):
     for side in ("a", "b"):
         print("%s: %s (%s)" % (side.upper(), result[side]["source"], result[side]["captured"]))
     comparison = result["comparison"]
+    for side, dims in comparison.get("recorded_dims_only", {}).items():
+        print("%s coverage limited to recorded dimensions: %s" % (side.upper(), ", ".join(dims)))
     if comparison["status"] != "comparable":
         print("coverage %s: %s" % (comparison["status"], ", ".join(comparison["reasons"])))
         print("unobserved: %s" % comparison["unobserved"])
@@ -209,6 +213,8 @@ def _print_diff(args, result, data, rows):
                 change["status"], change.get("dim"), tuple(change.get("pos") or ()), change.get("machine") or ""))
             if change.get("machine_before") != change.get("machine_after"):
                 print("  machine: %s -> %s" % (change["machine_before"], change["machine_after"]))
+            if "runtime_class_before" in change:
+                print("  runtime class: %s -> %s" % (change["runtime_class_before"], change["runtime_class_after"]))
             if change.get("selection_changed"):
                 print(f"  matched: {change['matched_before']} -> {change['matched_after']}")
             if "machine_id_before" in change and "mID" not in change.get("fields", {}):
@@ -231,7 +237,7 @@ def cmd_diff(args):
     if args.group_by and args.group_by not in ("status", "machine", "dim"):
         raise ValueError("diff --group-by must be status, machine or dim")
     result = services.diff_files(args.a, args.b, machine=args.machine, ignore=ignored,
-                                 allow_partial=args.allow_partial)
+                                 allow_partial=args.allow_partial, allowed=allowed)
     changes = result["changes"]
     comparison = result["comparison"]
     status, reason, observed, examples = compare_changes(

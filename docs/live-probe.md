@@ -4,15 +4,15 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-**v1.3.4** uses Agent 19 and protocol 20. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+**v1.3.5** uses Agent 20 and protocol 21. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
 
 ## Sampling budget and what gets sampled
 
-The agent's `--max` value is a budget for the machines it **emits**, not for the tile entities it
-walks. Unless `--all` (or an explicit `--machine`) is given, pipes, cables and hatches are skipped
-inside the JVM before the budget is consumed — a base with thousands of cables would otherwise
-exhaust it long before a single multiblock controller was reached. An explicit `--machine` always
-wins over that pre-filter, so `--machine MTEHatchInput` really returns the hatches.
+`--max` limits the machines the JVM emits. The default filter uses the registered
+multiblock IDs. An exact class filter skips other classes with the same ID before
+counting rows. Auto mode also skips known registrations in a different category.
+On a pinned pack, a conflicting class needs investigation and can produce
+`identity_conflict`. The Python client checks the decoded category again.
 
 The six category names work with `probe dump` and `probe watch`. For example,
 `--machine "hatch,15410"` accepts hatches or the specified ID. Use `--all`,
@@ -26,13 +26,25 @@ by `15410,tectech` can match only the ID. Replay uses `runtime_class` and
 `runtime_full_class` to check each alternative. Recapture older snapshots
 before asserting class fragments. A single ID may cover only part of a runtime
 class. For example, both 15470 and 15473 can appear as MTEPipeData. Capture
-the class or all relevant IDs before checking class-wide counts.
+the class directly or use an unrestricted sample before checking class-wide counts.
 
-Protocol 20 distinguishes reflected Java BigInteger values from numeric text.
-Use `--safe-integers` and `integer_paths` when consuming large values in JavaScript.
-Recapture older live snapshots before comparing decimal strings in `extra` or
-`raw`. Their original Java type may be unknown.
-When overriding `GTNH_PROBE_AGENT_JAR`, use the matching Agent 19 build.
+In protocol 21, `scope.class_id_prefilter` records that no extra instance of
+the requested class's IDs was excluded. The reverse check uses
+`scope.excluded_runtime_classes` to identify classes omitted by the JVM.
+This list is absent at the row limit or above 512 distinct excluded classes.
+Without sufficient coverage, a wider query returns 3 with `target_not_covered`.
+Keep the original `--machine` when narrowing a capture. A row outside the
+requested dimensions or in a reported missing dimension cannot trigger a watch.
+Runtime class changes at a single position are visible in both CLI and GUI diffs.
+
+Integer values retain their full precision. Use `--safe-integers` and
+`integer_paths` in JavaScript. Protocol 21 represents Java `BigDecimal` as
+`{"$decimal":"1.000000000000000001"}`. Compare the field directly, for example
+`--until "extra.q>1"`. Missing fluid amounts and unreadable numbers make the
+affected reading unavailable, including inside a truncated array. Recapture
+older samples if the tool reports `legacy_number_unverified`.
+
+When overriding `GTNH_PROBE_AGENT_JAR`, use the matching Agent 20 build.
 The loader checks the manifest before attaching because older frames have
 no reliable indication of the original numeric type.
 
@@ -211,7 +223,7 @@ schema extractor, so a live sample and a save scan produce identical field names
 
 ## How it works
 
-1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-19.jar`) and attach helper
+1. `gtnh-inspect probe …` locates the included agent (`live/agent/live-probe-20.jar`) and attach helper
    (`live/agent/attach/AttachMain.class`).
 2. It runs `java --add-modules jdk.attach -cp <attach dir> AttachMain <pid> <agent.jar> <args>`.
    Long or non-ASCII options travel in a temporary UTF-8 file. The `file64=`
@@ -270,7 +282,7 @@ out=<jsonl path>;stop=<stop flag path>;interval=<ms>;timeoutNanos=<ns>;filter=<c
 
 ## Agent class versioning
 
-The agent class and jar are versioned (`LiveProbeAgent19` / `live-probe-19.jar`). A running
+The agent class and jar are versioned (`LiveProbeAgent20` / `live-probe-20.jar`). A running
 game keeps the first class it loaded, so bumping the version is what lets a fixed agent load
 without restarting Minecraft. Bump both names in `agents/java/`, `agents/build.ps1`,
 `agents/build.sh` and `gtnh_save_inspector/live/attach.py` when changing the agent.

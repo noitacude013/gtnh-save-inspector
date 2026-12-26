@@ -103,7 +103,8 @@ class GuiLiveTest(unittest.TestCase):
             with urllib.request.urlopen(request, timeout=20) as response:
                 return response.status, json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def wait_state(self, predicate, seconds=10):
         deadline = time.time() + seconds

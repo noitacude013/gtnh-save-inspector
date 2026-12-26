@@ -486,6 +486,21 @@ def machine_catalog(pack: Optional[str] = None) -> List[dict]:
     profiles = [profile] if profile is not None else list(reversed(registry.profiles))
     catalog = {}
     for item in profiles:
+        # IDs known only from the registration table can be scanned by ID
+        # and have the common tile schema, but no dedicated machine class.
+        for number in item._id_names:
+            mid = int(number)
+            machine = item.compatibility_machine(mid)
+            if machine is None:
+                continue
+            key = ("compatibility", mid, machine.label)
+            if key not in catalog:
+                catalog[key] = {
+                    "class": "", "label": machine.label, "name": _catalog_display(machine.label),
+                    "nameZh": "", "category": machine.category, "ids": [mid], "ids_by_pack": {},
+                    "pack": item.pack, "compatibility_only": True,
+                }
+            catalog[key]["ids_by_pack"][item.pack] = [mid]
         for class_name, machine in item._by_class.items():
             if machine.abstract:
                 continue
@@ -584,7 +599,7 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
     conditions = _as_list(until)
     if candidates is None and machines and (entries is None or expressions or conditions):
         from .live.convert import machine_to_entry
-        candidates = [machine_to_entry(row) for row in machines]
+        candidates = [machine_to_entry(row, protocol=sample.get("probeProtocol")) for row in machines]
     if candidates is None:
         candidates = entries or []
     rules = parse_filters(expressions)
@@ -633,7 +648,14 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
     failed = sample.get("failedDims", [])
     count_mismatch = ("count" in sample and
                       (type(sample["count"]) is not int or sample["count"] != len(machines)))
-    if failed or not isinstance(failed, list) or count_mismatch or not valid_missing:
+    if type(sample.get("probeProtocol")) is int and sample["probeProtocol"] == 21:
+        meta["scope"]["probe_protocol"] = 21
+        excluded = sample.get("excludedClasses")
+        if (isinstance(excluded, list) and len(excluded) <= 512
+                and all(isinstance(name, str) and name and name == name.strip() for name in excluded)):
+            meta["scope"]["excluded_runtime_classes"] = sorted(set(excluded))
+    if (failed or not isinstance(failed, list) or count_mismatch or not valid_missing
+            or sample.get("dimensionConflict") or sample.get("protocolConflict")):
         scope = meta["scope"]
         scope["status"] = "partial"
         scope["reasons"].append("incomplete_sample")
@@ -704,16 +726,19 @@ def diff_files(
     ignore: Optional[Iterable[str]] = None,
     machine: Optional[str] = None,
     allow_partial: bool = False,
+    *,
+    allowed: Iterable[str] = (),
 ) -> dict:
     if not isinstance(path_a, str) or not isinstance(path_b, str):
         raise ValueError("a and b snapshot paths are required")
     if machine is not None and not isinstance(machine, str):
         raise ValueError("machine must be a string")
     ignored = _split_ignore(ignore)
+    masks = set(ignored).union(allowed)
     first = load_snapshot(path_a)
     second = load_snapshot(path_b)
     result = diff_snapshots(first, second, machine=machine, allow_partial=allow_partial,
-                            preserve_legacy=False)
+                            preserve_legacy=False, masks=masks)
     changes = result["changes"]
     if ignored:
         changes = filter_diff_changes(changes, ignored)

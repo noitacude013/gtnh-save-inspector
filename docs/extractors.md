@@ -179,6 +179,18 @@ hints are excluded from queries and diffs. A literal `...` remains a normal
 key. Hidden values from two releases may use different naming rules.
 When their fingerprints cannot be compared, strict checks return 3.
 
+Version 1.3.5 tracks individual upgrade items and counts before merging them.
+Only real members enter the value. A group with an unverifiable member lists
+it in `unverified_members` and blocks a strict pass. Group keys include the
+fingerprints of hidden tails. The `.__omitted__` and `.__type__` markers describe
+changes. A field mask must identify a real field to cover those changes.
+
+`historySize` counts the full source sequence. Use `computationRemaining=0`
+to test research completion. The capacitor keeps its scalar `stored` and
+exposes additional storage keys in `storedEntries`. Spinmatron keeps
+`inventoryData` alongside the standard `inventory` summary. Purification
+units expose `controllerDetails` alongside the three `controller` coordinates.
+
 Byte arrays use the same hex view on stdout and in snapshot files.
 `byte_paths` lists their paths relative to the row's `fields`, with a
 string per literal key and an integer per list index. `byte_count` records
