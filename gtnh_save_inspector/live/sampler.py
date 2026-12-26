@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 
 def _damaged_record(line, session):
-    # Agent15 puts the session tag first. Only attribute damaged bytes to
+    # The agent puts the session tag first. Only attribute damaged bytes to
     # their known owner; a shared output may also contain unrelated writers.
     if session is not None:
         tag = re.match(rb'\s*\{\s*"_session"\s*:\s*"([^"]+)"', line)
@@ -19,11 +20,13 @@ def _damaged_record(line, session):
     return None
 
 
-def _records(path, offset, final, session, *, deadline_reached=False):
+def _records(path, offset, final, session, *, deadline_reached=False, limit=None):
     """Stream one poll's backlog, including offsets for skipped records."""
     with Path(path).open("rb") as handle:
         # A busy writer must not prevent the next timeout/liveness check.
         end = handle.seek(0, 2)
+        if limit is not None:
+            end = min(end, limit)
         handle.seek(offset)
         while offset < end:
             line = handle.readline(end - offset)
@@ -74,19 +77,61 @@ def follow_samples(
     offset: int = 0,
     session=None,
     is_alive: Optional[Callable[[], bool]] = None,
+    on_deadline: Optional[Callable[[], None]] = None,
 ) -> Iterator[dict]:
     """Drain the final records before reporting that the target JVM exited."""
-    deadline = time.monotonic() + timeout_s if timeout_s else None
-    seen_machines = 0
     target = Path(path)
+    deadline = time.monotonic() + timeout_s if timeout_s else None
+    cutoff_ms = (time.time() + timeout_s) * 1000 if timeout_s else None
+    # A caller can spend longer than the remaining watch window saving one
+    # frame. Freeze a byte boundary even while the generator is suspended.
+    boundary = None
+
+    def freeze():
+        nonlocal boundary
+        try:
+            boundary = target.stat().st_size
+        except OSError:
+            boundary = 0
+        if on_deadline is not None:
+            try:
+                on_deadline()
+            except OSError:
+                # The CLI retries on its normal cleanup path, where an
+                # unwritable stop flag can be reported to the caller.
+                pass
+
+    timer = None
+    if deadline is not None and timeout_s < threading.TIMEOUT_MAX:
+        timer = threading.Timer(max(0, deadline - time.monotonic()), freeze)
+        timer.daemon = True
+        timer.start()
+    try:
+        yield from _follow(target, max_machine_samples, offset, session, is_alive,
+                           deadline, cutoff_ms, lambda: boundary)
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+
+
+def _follow(target, max_machine_samples, offset, session, is_alive, deadline, cutoff_ms, boundary):
+    seen_machines = 0
     while True:
         exited = is_alive is not None and not is_alive()
-        closing = deadline is not None and time.monotonic() >= deadline
+        limit = boundary()
+        closing = limit is not None or (deadline is not None and time.monotonic() >= deadline)
         if target.is_file():
-            for next_offset, sample in _records(target, offset, exited, session, deadline_reached=closing):
+            for next_offset, sample in _records(target, offset, exited and not closing, session,
+                                                deadline_reached=closing, limit=limit):
                 offset = next_offset
                 if sample is None:
                     continue
+                # The timer can itself be delayed by scheduling. Agent times
+                # are epoch milliseconds on the same host as the reader.
+                stamp = sample.get("time")
+                if closing and type(stamp) is int and stamp > cutoff_ms:
+                    return
                 yield sample
                 if "machines" in sample:
                     seen_machines += 1

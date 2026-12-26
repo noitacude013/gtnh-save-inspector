@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3
+# GTNH Save Inspector v1.3.1
 
 只读检查 **GT New Horizons** 存档和运行中的机器。支持 Minecraft 1.7.10，内置 GTNH 2.8.4、2.9.0 机器配置包。
 
@@ -38,7 +38,7 @@ Windows 可双击 `launch-gui.cmd`。其他环境运行 `gtnh-inspect gui`。安
 - 点一行看详情。需要核对原始值时，点「原始 NBT」。
 - 搜索框支持坐标、机器名、数字 ID 和字段路径。试试 `15410` 或 `stored.fluid.hydrogen`。点 `PROGRESS` 或 `TOTALRUN` 排序。
 - 默认查多方块控制器。找单方块、仓、总线或管线时勾选「包含单方块/仓室/总线」。
-- 点「保存快照」留作对比。点「复制扫描命令」把相同查询交给 AI。复制的命令适用于 PowerShell。
+- 点「保存快照」留作对比。点「复制扫描命令」可在 Windows PowerShell 5.1 或 PowerShell 7 中重放查询。
 
 ![浏览三台机器，右侧显示鸿蒙之眼的进度和停机原因](docs/images/gui-scan.png)
 
@@ -87,8 +87,9 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 
 - `--where` 选出要检查的机器。`--expect` 要求选中的每台都满足条件。把待验证的条件放进 `--where` 会隐藏不合格的机器。
 - 用 `capabilities` 查参数依赖和冲突。自动验收建议指定 `--no-config`、存档绝对路径、版本和数字 ID。需要自动选版时用 `--profile auto`。
+- 用参数数组调用 CLI。单值选项只传一次，`--machine` 与 `--mte` 算同一项。`--where`、`--dim`、`--expect` 可以重复。
 - 只看数量用 `--count`，只看摘要用 `--summary`。分页从 `--offset 0 --limit 20` 开始，按 `page.next_offset` 续读。若看到 `page.restart_offset`，丢弃早停结果，从第 0 条重读。
-- 快照只能证明原采集范围内的情况。要断言某台机器不存在，先用 `--all` 收集完整范围，或直接扫描目标机型。遇到 `target_not_covered` 请重新采集。
+- 断言不存在时，优先用 `check --world` 加 `--machine ID`。跨类别查找需加 `--all`。遇到 `target_not_covered` 或 `unverified_chunks`，请用 `scan --strict --out` 重新采集。
 - 每次测试使用独立的文件名。`before.json` 是快照，`check.json` 是判定报告。给人复核时附上这两个路径。
 - 按 UTF-8 分开读取标准输出和标准错误。`--json` 输出一个 JSON 文档，`--jsonl` 每行一条。JavaScript 调用方可加 `--safe-integers`，超大整数将以十进制字符串输出。
 

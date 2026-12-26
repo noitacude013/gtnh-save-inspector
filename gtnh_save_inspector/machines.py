@@ -560,7 +560,7 @@ class Registry:
             self._id_support[mte_id] = known
         return known
 
-    def resolve(self, te: dict, profile: Optional[Profile] = None):
+    def resolve(self, te: dict, profile: Optional[Profile] = None, *, vote=True):
         """Return ``(machine, profile)`` for a tile entity compound."""
         if not gt_identity(te) or type(te.get("mID")) is not int:
             return None, None
@@ -632,7 +632,8 @@ class Registry:
         winners = [index for score, index in scores if score == best]
         if profile is None:
             if len(winners) == 1:
-                _record_decisive(self, ranked[winners[0]][0])
+                if vote:
+                    _record_decisive(self, ranked[winners[0]][0])
             else:
                 _record_ambiguous(state)
         best_index = winners[0]
@@ -725,6 +726,12 @@ def gt_identity(te):
     if host is None or host == "":
         return type(te.get("mID")) is int
     return isinstance(host, str) and host in GT_HOSTS
+
+
+def invalid_gt_id(te):
+    """A malformed explicit GT ID cannot safely exclude a numeric selector."""
+    return ("mID" in te and type(te["mID"]) is not int
+            and (te.get("id") in (None, "") or gt_identity(te)))
 
 
 def _matches_host(machine: Optional[Machine], pipe_host: bool) -> bool:
@@ -872,13 +879,13 @@ def prepare_scan_profile(world) -> bool:
 
 def infer_scan_profile(world, dims, cancel=None):
     """Recover the same pack for a standalone detail lookup on a metadata-free save."""
-    from .core.world import iter_tile_entities
+    from .core.world import iter_scan_rows
     from .core.region import RegionError
     if not prepare_scan_profile(world):
         return
     try:
-        for _, _, _, te in iter_tile_entities(world, dims, needle=b"mID", cancel=cancel):
-            if type(te.get("mID")) is int:
+        for (_, _, _, te), unique in iter_scan_rows(world, dims, needle=b"mID", cancel=cancel):
+            if unique and type(te.get("mID")) is int:
                 resolve_machine(te)
                 if _locked_pack():
                     break
@@ -987,8 +994,8 @@ def profile_for_pack(pack: Optional[str]) -> Optional[Profile]:
     return registry().profile_named(pack)
 
 
-def resolve_machine(te: dict, profile: Optional[Profile] = None):
-    return registry().resolve(te, profile if profile is not None else get_active_profile())
+def resolve_machine(te: dict, profile: Optional[Profile] = None, *, vote=True):
+    return registry().resolve(te, profile if profile is not None else get_active_profile(), vote=vote)
 
 
 def machine_label(te: dict) -> str:

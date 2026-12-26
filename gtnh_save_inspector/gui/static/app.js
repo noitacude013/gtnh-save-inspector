@@ -283,13 +283,36 @@
   }
 
   // PowerShell single-quoted strings keep paths and filter operators literal.
+  function psLiteral(text) {
+    return "'" + text.replace(/['\u2018-\u201b]/g, (quote) => quote + quote) + "'";
+  }
+
+  function psArgument(text) {
+    if (/^[a-zA-Z0-9._-]+$/.test(text)) return text;
+    if (!text.includes('"')) return psLiteral(text);
+    // Windows PowerShell rebuilds the native command line. With whitespace it
+    // supplies outer quotes, so a doubled quote is a literal CRT quote. Without
+    // whitespace a literal quote instead needs a backslash. Preserve runs of
+    // backslashes immediately before quotes in either form.
+    const quoted = /\s/.test(text);
+    const legacy = text.replace(/(\\*)"/g, (_, slashes) =>
+      slashes.repeat(2) + (quoted ? '""' : '\\"'));
+    return "$(if ($PSVersionTable.PSVersion -lt [version]'7.3' -or " +
+      "$PSNativeCommandArgumentPassing -eq 'Legacy') { " + psLiteral(legacy) +
+      " } else { " + psLiteral(text) + " })";
+  }
+
   // A negative X in --pos needs the --pos=... form for argparse.
   function option(name, value) {
     if (value == null || value === "") return "";
-    const text = String(value);
-    const literal = /^[a-zA-Z0-9._-]+$/.test(text) ? text :
-      "'" + text.replace(/['\u2018-\u201b]/g, (quote) => quote + quote) + "'";
-    return "--" + name + (text.startsWith("-") ? "=" : " ") + literal;
+    let text = String(value);
+    if (name === "where" || name === "until") {
+      // Both delimiters force string comparison in parse_where. Prefer the
+      // form requiring no native double quotes on either PowerShell version.
+      text = text.replace(/^([^!<>=]+(?:!=|[<>=]=?)\s*)"([^"]*)"(\s*)$/,
+        (_, prefix, body, suffix) => prefix + "'" + body + "'" + suffix);
+    }
+    return "--" + name + (text.startsWith("-") ? "=" : " ") + psArgument(text);
   }
 
   function command(...parts) {

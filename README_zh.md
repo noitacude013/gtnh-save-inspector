@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3 命令手册
+# GTNH Save Inspector v1.3.1 命令手册
 
 [返回首页](README.md) · [GUI 图解](README.md#gui) · [AI 调用指南](README.md#ai) · [English](README_en.md)
 
@@ -18,6 +18,8 @@
 | `--plugin PATH` | 加载可信的 Python 提取器。可重复，放在子命令前 |
 
 `--json` 和 `--jsonl` 二选一。`--compact-json`、`--safe-integers` 和 `--no-config` 可放在命令前或后。`--no-config` 不会禁用环境变量 `GTNH_INSPECTOR_PLUGINS` 指定的插件。
+
+程序调用建议直接传参数数组。单值选项重复会退出 2，例如同时传 `--machine` 和 `--mte`。可重复项见 `capabilities` 的 `repeatable`。Windows 下新建输出请用普通长文件名，避开 `LONGFI~1.JSO` 这样的短名。
 
 ## 2. 查命令、存档和字段
 
@@ -55,14 +57,18 @@ gtnh-inspect machines --query 15410 --profile 2.8.4 --schema --field progress,ma
 | `--box "X1,Y1,Z1,X2,Y2,Z2"` | `scan`、`check` 可选长方体，包含边界，端点可反向。与 `--pos` 二选一 |
 | `--where "FIELD OP VALUE"` | 按值筛选。重复条件需要同时成立 |
 | `--all` | 扫描全部 GT 机器，包括仓、总线和管线。默认查多方块，显式指定机型可直接查单方块 |
-| `--fast` | 先用 GT 特征键筛区块。加载第三方插件后自动关闭预筛选，实际状态见 `scope.fast` |
+| `--fast` | 浏览时先用 GT 特征键筛区块。加载插件、执行 `check` 或带 `--strict`、`--report`、`--out` 时关闭预筛选。实际状态见 `scope.fast` |
 | `--jobs N` | 并行读取区域文件，默认 1。提前停止的扫描按顺序读取 |
 
-自动选版先查 `level.dat` 中的模组版本，再用机器字段判断。`profile_source` 为 `pinned`、`detected` 或 `auto`。自动判断存在机型歧义时，可在 `scope.ambiguous_ids` 查看相关 ID。
+自动选版先查 `level.dat` 中的模组版本，再用机器字段判断。重复、缺失或错位的坐标不参与投票。`profile_source` 为 `pinned`、`detected` 或 `auto`。遇到歧义，请查看 `scope.ambiguous_ids`。
+
+普通浏览可按位置跳过无关区块。`check --world` 和带 `--strict`、`--report` 或 `--out` 的扫描会核对所选维度内的区块，防止漏掉放错位置的记录。`--limit`、`--top` 的早停规则仍生效。
 
 条件支持 `<`、`<=`、`=`、`==`、`!=`、`>=`、`>`。大小比较的右边填有限数字。相等比较可以用布尔值、数字或字符串。支持 `stored.fluid.hydrogen` 这样的路径，实际带点的键优先。
 
-大整数和十进制阈值按数值比较。布尔值用 `true` 或 `false`，不能用作数值排序条件。`NaN` 或无穷大的读数会标为不可用。一个数字维度对应多个实际目录时，用 `--dim` 给出完整目录名。一个 ZIP 只能有一个顶层世界。
+大整数和十进制阈值按数值比较。双精度读数恰好表示 64 位有符号大整数时，按其精确整数值输出和比较。布尔值用 `true` 或 `false`。`NaN` 和无穷大会标为不可用，包括预览省略的部分。
+
+一个数字维度对应多个实际目录时，用 `--dim` 给出完整目录名。一个 ZIP 只能有一个顶层世界。
 
 `scope.selection.missing` 统计候选机器缺少的字段。`unresolved` 单列仍可能影响结果的数量。候选数为零时，用已知字段定义核对拼写。无法验证的字段会提示 `missing_fields`。
 
@@ -115,6 +121,7 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 
 - `check --world PATH` 重新扫描，支持第 3 节的范围选项。`check --snapshot PATH` 直接复验已保存的记录，可继续用 `--dim`、`--pos`、`--box`、`--machine` 和 `--where` 缩小范围。
 - `--expect-count N` 要求正好 N 台，省略时至少一台。用 `--expect-count 0` 检查没有违规项时，把违规条件写进 `--where`。
+- 找指定机器优先用 `--machine ID`。例如检查 40 号能源仓，用 `--machine 40` 或 `--all --where "mID=40"`。默认范围只查多方块。`--where machine=名称` 需要准确拼写，区分大小写。
 - `--require-field A,B` 要求每台都有非空值。完整记录缺少必需字段时判失败，数字 0 和布尔假都是有效值。
 - `--expect "progress>0"` 检查每一台。多条规则可重复写。值缺失会导致无法判定。数量为 0 的断言不能同时要求字段。
 - `--report PATH` 保存报告。`check --json` 在标准输出返回同一份判定，报告中的机器样本最多 10 条。
@@ -129,6 +136,7 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 |---|---|
 | `scope_conflict` | 记录与声明的数量、位置或筛选条件矛盾。用原始存档重新生成快照 |
 | `unverified_world` | 世界头无效或缺失。核对路径和 `level.dat` |
+| `unverified_chunks` | 有区块未核实，不能据此断言不存在。改用 `check --world`，或用 `scan --strict --out` 重新采集 |
 | `ambiguous_dims` | 数字 ID 对应多个维度目录。改用明确目录名 |
 | `invalid_fields` | 存在无效读数。查看 `invalid_fields` 中的路径 |
 | `plugins_mismatch` | 两次采集的插件不同。使用相同插件重新采集 |
@@ -161,6 +169,8 @@ gtnh-inspect diff --a baseline.json --b after.json --ignore idleSinceStop --allo
 比较按维度和方块坐标对齐。`comparison.status` 为 `comparable`、`partial` 或 `unknown`。先检查 `reasons`、`duplicates`、`unobserved` 和 `unobserved_fields`，再看 `changes` 中的 `before`、`after`、`delta`。断言在忽略指定字段后、分页前执行。`--jsonl` 每行一条变化。
 
 长字段只显示预览。新快照用 `preview_hashes` 核对省略内容，变化路径以 `.__omitted__` 结尾。旧快照缺摘要时留意 `preview_warning` 和 `preview_unverified`。要检查省略部分的具体值，请用 `dump` 或专用提取器。两份快照都记录世界指纹且不匹配时，比较会提示来源不同。
+
+摘要路径里的字面点号写成 `%2E`。例如 `extra.box%2Esub` 是一个含点号的键，`extra.box.sub` 是两层键。忽略父字段时也会忽略它下面的数组变化。
 
 同一坐标换了机器时，`identity_changed` 为 `true`。机型名称相同但 ID 改变时，查看 `machine_id_before` 和 `machine_id_after`。忽略 `mID` 也会保留换机记录。
 
@@ -218,6 +228,8 @@ gtnh-inspect probe stop --pid 12345 --json
 | `--jsonl` | 每帧一行，包含命中帧。`--changes` 下无变化的帧为 `changes: []` |
 | `--json` | 一帧返回对象，多帧返回数组。未采到任何帧时标准输出可能为空。持续读取优先用 `--jsonl` |
 
+`--timeout` 限制采样窗口。窗口内写完的帧可稍后处理，超时后产生的帧不能触发命中。慢盘可能让命令稍晚返回。同一维度的冲突坐标不会因机型筛选或数量上限而变为可靠证据。
+
 达到 `--max` 时，符合 `--where` 的机器可能还没被采到。先缩小机型和维度，再酌情提高上限。`--require-match` 下，可靠命中为 0，观察充分但没命中为 1，执行错误为 2，样本不足、没有目标或证据不全为 3。外部停止和被另一会话接管共用 `stopped_or_superseded`。
 
 探针只能读取已加载维度和区块。没有在线记录不能证明存档里没有这台机器。达到上限时，`--changes` 只比较两帧中能可靠对齐的坐标。`--min-delta` 只过滤数值变化，开关状态仍会显示。普通监控在没有样本或未达到指定样本数时被停止，返回 1。
@@ -237,6 +249,8 @@ gtnh-inspect config unset profile
 `gui` 默认使用本机地址 `127.0.0.1` 和随机端口。`--browser` 打开浏览器，配合 `--no-open` 只打印链接。`--host`、`--port` 调整监听地址。启动时给 `--profile` 只影响本次会话。
 
 `config path` 查文件位置。`config show` 看已保存的值，`config list` 是同义写法。`--sources` 同时显示路径来源和可用键。`config set KEY VALUE` 保存，`config unset KEY` 移除。这几条命令都支持 `--json`。
+
+`config unset KEY --json` 的 `removed` 表示本次是否真的删除了值。原本就不存在时返回 `false`，退出码仍为 0。`GTNH_INSPECTOR_CONFIG` 建议使用绝对路径，变量值中的 `~` 按字面目录名处理。
 
 | 设置键 | 可用值 |
 |---|---|

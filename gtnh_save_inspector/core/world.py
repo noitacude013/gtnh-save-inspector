@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import zipfile
+from collections import Counter
 from functools import cached_property
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple, Union
@@ -14,7 +15,7 @@ from . import nbt
 from .region import RegionFile, level_of, tile_entities_of
 
 REGION_DIR_RE = re.compile(r"(?:(?P<dir>.+)/)?region/")
-REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca")
+REGION_FILE_RE = re.compile(r"r\.(-?\d+)\.(-?\d+)\.mca", re.IGNORECASE | re.ASCII)
 ChunkNeedle = Union[bytes, Tuple[bytes, ...]]
 
 
@@ -29,12 +30,20 @@ def validate_output_name(path) -> None:
     if os.name != "nt":
         return
     name = Path(path)
+    prefix = Path()
     for part in name.parts:
+        prefix /= part
         if part in (name.anchor, ".."):
             continue
         if (part.endswith((".", " ")) or ":" in part
                 or re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", part.split(".")[0])):
             raise ValueError("ambiguous Windows output path: %s" % path)
+        # NTFS may assign this name to a different file *after* preflight.
+        # Keep existing short directory prefixes (notably Windows TEMP), but
+        # never create a prospective alias or replace a file via its alias.
+        if re.fullmatch(r"[^.]{0,6}~[0-9]+(?:\.[^.]{1,3})?", part) and len(part.split(".")[0]) <= 8:
+            if not prefix.exists() or (prefix == name and prefix.resolve().name.casefold() != part.casefold()):
+                raise ValueError("ambiguous Windows short output name: %s" % path)
 
 
 def protected_world_path(path) -> bool:
@@ -337,6 +346,16 @@ def read_tile_entity(world: WorldSource, dim: str, pos: Tuple[int, int, int]):
     return next(iter_tile_entities_at(world, dim, pos), None)
 
 
+def _regions_by_position(world, dim):
+    """Point and bulk reads must agree on physical files, including mixed-case ZIP members."""
+    seen = set()
+    for path, rx, rz in world.region_entries(dim):
+        if (rx, rz) in seen:
+            raise WorldError("multiple region files for %s (%d,%d)" % (dim, rx, rz))
+        seen.add((rx, rz))
+        yield path, rx, rz
+
+
 def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int]):
     """Strict point queries must notice duplicate records in the same chunk."""
     if not world._dimension_belongs_here(dim):
@@ -344,10 +363,11 @@ def iter_tile_entities_at(world: WorldSource, dim: str, pos: Tuple[int, int, int
     x, y, z = pos
     chunk_x, chunk_z = x >> 4, z >> 4
     region_x, region_z = chunk_x >> 5, chunk_z >> 5
-    relpath = "%sregion/r.%d.%d.mca" % ("" if dim == "overworld" else dim + "/", region_x, region_z)
-    if not world.exists(relpath):
+    paths = [path for path, rx, rz in _regions_by_position(world, dim)
+             if (rx, rz) == (region_x, region_z)]
+    if not paths:
         return
-    region = world.open_region(relpath)
+    region = world.open_region(paths[0])
     chunk = region.read_chunk_nbt(chunk_x, chunk_z)
     if chunk is None:
         return
@@ -361,7 +381,7 @@ def _region_tasks(world, dims, bounds):
     if bounds is not None:
         x0, z0, x1, z1 = (bounds[i] >> 4 for i in (0, 2, 3, 5))
     for dim in dims:
-        for path, rx, rz in world.region_entries(dim):
+        for path, rx, rz in _regions_by_position(world, dim):
             window = None
             if bounds is not None:
                 left, top = rx * 32, rz * 32
@@ -382,6 +402,14 @@ def _selected_slots(region, window):
             slot = (z << 5) | x
             if region.slot_info(slot) is not None:
                 yield slot
+
+
+def _block_position(te):
+    if isinstance(te, dict):
+        x, y, z = te.get("x"), te.get("y"), te.get("z")
+        if type(x) is type(y) is type(z) is int:
+            return x, y, z
+    return None
 
 
 def _iter_region(
@@ -433,11 +461,14 @@ def _iter_region(
         chunk_z = level.get("zPos")
         # A misplaced chunk or entity is still useful for inspection, but
         # position-based queries cannot establish absence from this evidence.
-        if stats is not None and region_pos is not None:
-            expected = (region_pos[0] * 32 + slot % 32, region_pos[1] * 32 + slot // 32)
-            if (type(chunk_x) is not int or type(chunk_z) is not int
-                    or (chunk_x, chunk_z) != expected):
-                stats.add(parse_errors=1)
+        expected = ((region_pos[0] * 32 + slot % 32, region_pos[1] * 32 + slot // 32)
+                    if region_pos is not None else None)
+        aligned = type(chunk_x) is int and type(chunk_z) is int and (chunk_x, chunk_z) == expected
+        if stats is not None and expected is not None and not aligned:
+            stats.add(parse_errors=1)
+        # Look only at this already decoded chunk. Duplicate/invalid positions
+        # must not cast a version vote even when outside the requested box.
+        counts = Counter(map(_block_position, entities)) if len(entities) > 1 else None
         for te in entities:
             if not isinstance(te, dict):
                 if stats is not None:
@@ -450,14 +481,26 @@ def _iter_region(
                     for axis, index in zip(("x", "z"), expected)
                 ):
                     stats.add(parse_errors=1)
-            yield dim, chunk_x, chunk_z, te
+            pos = _block_position(te)
+            unique = (aligned and pos is not None and (pos[0] >> 4, pos[2] >> 4) == expected
+                      and (counts is None or counts[pos] == 1))
+            yield (dim, chunk_x, chunk_z, te), unique
 
 
 def iter_tile_entities(
     world: WorldSource, dims: List[str], needle: ChunkNeedle = None, jobs: int = 1,
     stats=None, cancel=None, progress=None, bounds=None,
 ):
-    """Yield (dim, chunk_x, chunk_z, tile_entity) for every tile entity in the dimensions.
+    """Yield (dim, chunk_x, chunk_z, tile_entity) for every tile entity in the dimensions."""
+    for row, _ in iter_scan_rows(world, dims, needle, jobs, stats, cancel, progress, bounds):
+        yield row
+
+
+def iter_scan_rows(
+    world: WorldSource, dims: List[str], needle: ChunkNeedle = None, jobs: int = 1,
+    stats=None, cancel=None, progress=None, bounds=None,
+):
+    """Yield (row, can_vote) without modifying any of the original NBT fields.
 
     When ``needle`` is given, chunks containing none of the requested byte strings are skipped
     before NBT parsing (a large speed-up on big dimensions). ``jobs > 1`` parses region

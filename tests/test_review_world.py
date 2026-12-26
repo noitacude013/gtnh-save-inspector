@@ -120,7 +120,8 @@ class WorldReviewTest(CommandTest):
 
     def test_misplaced_chunk_or_entity_preserves_rows_but_marks_partial(self):
         for slot, x in ((0, 17), (1, 17)):
-            self.region.write_bytes(build_region({slot: [dict(TILE_ENTITIES[0], x=x)]}))
+            self.region.write_bytes(build_region({slot: [dict(TILE_ENTITIES[0], x=x)]},
+                                                 positions={slot: (0, 0)}))
             result = self.query("--machine", 15410, "--expect-count", 1)
             self.assertEqual(result["observations"]["count"], 1)
             self.assertIn("parse_errors", result["scope"]["reasons"])

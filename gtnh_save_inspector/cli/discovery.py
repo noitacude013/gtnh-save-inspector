@@ -165,10 +165,12 @@ def cmd_config(args):
         config.set_value(key, value)
         data.update(key=key, value=value)
     elif args.action == "unset":
-        config.unset_value(key)
-        data.update(key=key, removed=True)
+        _, removed = config.unset_with_status(key)
+        data.update(key=key, removed=removed)
     if args.json:
         print(_json_text(args, data))
+    elif args.action == "unset" and not data["removed"]:
+        print("%s was not set in %s" % (key, path))
     elif key:
         print("%s %s in %s" % ("saved" if args.action == "set" else "cleared", key, path))
     else:
@@ -243,7 +245,12 @@ def describe_cli(args, parser):
                        "2": "invalid input or execution error", "3": "inconclusive evidence"},
         "verdict_codes": EXIT_CODES, "encoding": "UTF-8",
         "coverage": {"queries": "scan and diff may return PARTIAL with exit 0",
-                     "strict": "use --strict, --report, or an assertion to require complete coverage"},
+                     "strict": "use --strict, --report, or an assertion to require complete coverage",
+                     "offline": "check --world and scan with --strict, --report or --out inspect all "
+                                "chunks in the selected dimensions before asserting absence",
+                     "targets": "use --machine ID or --all for non-multiblocks. An unverified zero "
+                                "match requires a new capture",
+                     "single_value": "a non-repeatable value option can occur only once, including aliases"},
         "formats": {"json": "single document, probe watch emits one object for one frame or an array otherwise",
                     "jsonl": "one record per line", "errors": "stderr JSON with error and code",
                     "required_without_defaults": "at least one of the listed flags is required without saved defaults",

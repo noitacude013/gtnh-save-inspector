@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Live probe agent for gtnh-save-inspector (protocol version 16).
+ * Live probe agent for gtnh-save-inspector (protocol version 17).
  *
  * Attached to a running GTNH client/server JVM, it periodically writes one JSON line
  * describing every GregTech meta tile entity it can find:
@@ -31,6 +31,7 @@ import java.util.TreeSet;
  *  "dim":180,"x":..,"y":..,"z":..,"chunk":[cx,cz],"chunkModified":true,
  *  "fields":{...},"inventory":{...}}]}
  *
+ * Version 17 marks position conflicts even across filters and machine caps.
  * Version 16 reports incomplete dimensions, verifies cached chunk coordinates
  * and accumulates inventory totals in a long.
  *
@@ -50,7 +51,7 @@ import java.util.TreeSet;
  * out=PATH;stop=PATH;session=ID;interval=1000;filter=A,B;samples=1;log=PATH;maxfields=400
  * mbonly=true;delegates=false;mode=machines|worlds|chunk|te;max=500
  */
-public class LiveProbeAgent15 {
+public class LiveProbeAgent16 {
 
     /** Parse the filter once per attach, even for multi-ID pipe families. */
     static final class MachineFilter {
@@ -285,14 +286,14 @@ public class LiveProbeAgent15 {
         // Changing current invalidates the previous sampler. Only its own
         // thread may close the streams, after notifying its reader of exit.
         Session session;
-        synchronized (LiveProbeAgent15.class) {
+        synchronized (LiveProbeAgent16.class) {
             generationCounter++;
             session = new Session(generationCounter, out, log, stopPath, sessionTag, filter, mode,
                     maxMachines, maxFields, dimFilter, targetX, targetY, targetZ,
                     intervalMs, samplesLeft, multiblocksOnly, expandDelegates);
             current = session;
         }
-        logline(session, "live probe 15 attached (protocol=16, generation=" + session.generation
+        logline(session, "live probe 16 attached (protocol=17, generation=" + session.generation
                 + ", interval=" + intervalMs + "ms, filter=" + filter
                 + ", mbonly=" + multiblocksOnly + ")");
         retirePreviousAgent(session);
@@ -309,7 +310,7 @@ public class LiveProbeAgent15 {
                     writeLine(session, "{\"status\":\"" + (completed ? "done" : "stopped")
                             + "\",\"time\":" + System.currentTimeMillis() + "}");
                     closeQuietly(session);
-                    synchronized (LiveProbeAgent15.class) {
+                    synchronized (LiveProbeAgent16.class) {
                         if (current == session) current = null;
                     }
                     if (session.stopPath != null && session.stopPath.contains(".stop.")) {
@@ -337,14 +338,17 @@ public class LiveProbeAgent15 {
     }
 
     // A new class name avoids the JVM reusing old bytecode on a hot attach.
-    // Invalidate v14 just as a v14 reattach would. Its own thread writes the
+    // Invalidate older sessions just as a reattach would. Each thread writes the
     // terminal record and closes its streams on the next stale() check.
     static void retirePreviousAgent(Session session) {
-        for (Class<?> prior : loadedClasses("LiveProbeAgent14")) {
-            if (prior.getClassLoader() != LiveProbeAgent15.class.getClassLoader()) continue;
+        if (inst == null) return;
+        for (Class<?> prior : inst.getAllLoadedClasses()) {
+            String name = prior.getName();
+            if (!"LiveProbeAgent14".equals(name) && !"LiveProbeAgent15".equals(name)) continue;
+            if (prior.getClassLoader() != LiveProbeAgent16.class.getClassLoader()) continue;
             try {
                 Field currentField = prior.getDeclaredField("current");
-                if (!"LiveProbeAgent14$Session".equals(currentField.getType().getName())) continue;
+                if (!(name + "$Session").equals(currentField.getType().getName())) continue;
                 synchronized (prior) {
                     currentField.setAccessible(true);
                     currentField.set(null, null);
@@ -709,8 +713,9 @@ public class LiveProbeAgent15 {
 
     static String sample(Session session, Object server) {
         int tick = tickOf(server);
-        StringBuilder machines = new StringBuilder();
-        int count = 0;
+        Map<BlockPosition, BlockPosition> seen = new HashMap<>();
+        List<BlockPosition> emitted = new ArrayList<>();
+        List<String> rows = new ArrayList<>();
         Set<Integer> failedDims = new TreeSet<Integer>();
         // Mark a world present before reading entities. An empty list, a
         // read failure and an exhausted machine budget all differ from
@@ -739,9 +744,18 @@ public class LiveProbeAgent15 {
                     if (stopRequested(session)) return null;
                     lastStopCheck = now;
                 }
-                if (!isGregTechTile(tileEntity)) {
-                    continue;
+                // Census positions independently of the output budget. A later
+                // filtered tile may conflict with a machine already serialized.
+                if (tileEntity == null) continue;
+                BlockPosition position = positionOf(tileEntity, dimension);
+                if (position != null) {
+                    BlockPosition first = seen.putIfAbsent(position, position);
+                    if (first != null) {
+                        first.duplicate = true;
+                        position = first;
+                    }
                 }
+                if (rows.size() >= session.maxMachines || !isGregTechTile(tileEntity)) continue;
                 Object mte = mteOf(tileEntity);
                 if (mte == null) {
                     continue;
@@ -752,19 +766,11 @@ public class LiveProbeAgent15 {
                 if (session.filter != null && !session.filter.matches(tileEntity, mte)) {
                     continue;
                 }
-                // Only count machines that will actually be emitted: checking the
-                // budget first let pipes and hatches consume it.
-                if (count >= session.maxMachines) {
-                    break;
-                }
                 try {
-                    String json = machineJson(session, mte, tileEntity, world, dimension);
+                    String json = position == null ? null : machineJson(session, mte, tileEntity, world, position);
                     if (json != null) {
-                        if (machines.length() > 0) {
-                            machines.append(',');
-                        }
-                        machines.append(json);
-                        count++;
+                        rows.add(json);
+                        emitted.add(position);
                     } else {
                         failedDims.add(dimension);
                     }
@@ -773,11 +779,21 @@ public class LiveProbeAgent15 {
                 }
             }
         }
+        StringBuilder machines = new StringBuilder();
+        for (int i = 0; i < rows.size(); i++) {
+            if (i > 0) machines.append(',');
+            String row = rows.get(i);
+            if (emitted.get(i).duplicate) {
+                machines.append("{\"duplicatePosition\":true,").append(row, 1, row.length());
+            } else {
+                machines.append(row);
+            }
+        }
         return "{\"time\":" + System.currentTimeMillis()
             + ",\"tick\":" + tick
             + ",\"failedDims\":" + failedDims
             + ",\"missingDims\":" + missingDims
-            + ",\"count\":" + count
+            + ",\"count\":" + rows.size()
             + ",\"machines\":[" + machines + "]}";
     }
 
@@ -1073,8 +1089,46 @@ public class LiveProbeAgent15 {
         return -1;
     }
 
-    static String machineJson(Session session, Object mte, Object tileEntity, Object world,
-                              int dimension) {
+    static final class BlockPosition {
+        final int dim, x, y, z;
+        boolean duplicate;
+
+        BlockPosition(int dim, int x, int y, int z) {
+            this.dim = dim; this.x = x; this.y = y; this.z = z;
+        }
+        @Override public int hashCode() {
+            return ((dim * 31 + x) * 31 + y) * 31 + z;
+        }
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof BlockPosition)) return false;
+            BlockPosition p = (BlockPosition) other;
+            return dim == p.dim && x == p.x && y == p.y && z == p.z;
+        }
+    }
+
+    // Vanilla coordinates are public int fields inherited by all tiles.
+    // Avoid three reflective hierarchy searches per loaded tile per sample.
+    static final ClassValue<Field[]> POSITION_FIELDS = new ClassValue<Field[]>() {
+        protected Field[] computeValue(Class<?> type) {
+            for (String[] names : new String[][] {{"xCoord", "yCoord", "zCoord"},
+                                                  {"field_145851_c", "field_145848_d", "field_145849_e"}}) {
+                try {
+                    return new Field[] {type.getField(names[0]), type.getField(names[1]), type.getField(names[2])};
+                } catch (NoSuchFieldException | SecurityException ignored) {}
+            }
+            return new Field[0];
+        }
+    };
+
+    static BlockPosition positionOf(Object tileEntity, int dimension) {
+        Field[] fields = POSITION_FIELDS.get(tileEntity.getClass());
+        if (fields.length == 3) {
+            try {
+                return new BlockPosition(dimension, fields[0].getInt(tileEntity),
+                                        fields[1].getInt(tileEntity), fields[2].getInt(tileEntity));
+            } catch (IllegalAccessException | IllegalArgumentException ignored) {}
+        }
+        if (!isGregTechTile(tileEntity)) return null;
         Integer x = intMethodValue(tileEntity, "getXCoord", "func_145834_a");
         Integer y = intMethodValue(tileEntity, "getYCoord", "func_145835_b");
         Integer z = intMethodValue(tileEntity, "getZCoord", "func_145839_c");
@@ -1087,6 +1141,12 @@ public class LiveProbeAgent15 {
             return null;
         }
 
+        return new BlockPosition(dimension, x, y, z);
+    }
+
+    static String machineJson(Session session, Object mte, Object tileEntity, Object world,
+                              BlockPosition position) {
+        int x = position.x, y = position.y, z = position.z, dimension = position.dim;
         LinkedPayload fields = new LinkedPayload();
         // Meta tile entity first: the backing tile entity only contributes
         // bookkeeping fields and must not starve or overwrite the machine schema.

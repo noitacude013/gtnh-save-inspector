@@ -6,6 +6,9 @@ from .. import __version__
 from ..dimensions import dimension_key
 from ..filters import matches, parse_filters, resolve_field
 
+_IDENTITY_FIELDS = frozenset(("mID", "machine", "machineName", "machineClass",
+                              "machineCategory", "machineDisplay", "machineDisplayZh"))
+
 
 class Selection:
     """Field availability before filtering, including rows rejected by an earlier rule."""
@@ -14,11 +17,17 @@ class Selection:
         self.candidates = 0
         self.available = dict.fromkeys(names, 0)
         self.rules = rules or ()
+        self.identity_rules = [r for r in self.rules if r[0] in _IDENTITY_FIELDS]
+        self.identity_observed = False
         self.unresolved = self.available.copy()
         self.invalid_fields = set()
 
     def observe(self, entry):
         self.candidates += 1
+        if self.identity_rules and not self.identity_observed:
+            # A later progress/temperature condition may legitimately leave
+            # zero results. Check the full conjunction of identity predicates.
+            self.identity_observed = matches(entry, self.identity_rules)
         if entry.get("invalid_fields"):
             self.invalid_fields.update(entry["invalid_fields"])
         absent = set()
@@ -134,7 +143,7 @@ def capture_scope(*, kind, profile, profile_source, dims, machine, where, includ
         reasons.append("invalid_positions")
     if truncated:
         reasons.append("sample_limit" if kind == "live" else "limit_reached")
-    return {
+    scope = {
         "tool_version": __version__, "kind": kind, "profile": profile,
         "profile_source": profile_source, "dims": list(dims), "machine": (machine or "").strip() or None,
         "where": list(where), "include_fallback": bool(include_fallback),
@@ -145,6 +154,24 @@ def capture_scope(*, kind, profile, profile_source, dims, machine, where, includ
         "missing_dims": list(missing_dims), "status": "partial" if reasons else "complete",
         "reasons": reasons, **extra,
     }
+    if kind == "offline" and not count and not reasons:
+        # Empty results can be reused verbatim as evidence. Apply the same
+        # identity and dimension checks here as when reading a saved capture.
+        if unchecked_chunks(scope):
+            reasons.append("unverified_chunks")
+        elif scope["where"] and not covers_snapshot_query(
+                scope, None, scope["where"], parse_filters(scope["where"]), spatial=False, found=False):
+            reasons.append("target_not_covered")
+        if reasons:
+            scope["status"] = "partial"
+    return scope
+
+
+def unchecked_chunks(scope):
+    """A quick view of selected physical slots cannot establish logical absence."""
+    return scope.get("kind") == "offline" and (
+        scope.get("position_pruned", bool(scope.get("bounds"))) or
+        (scope.get("stats") or {}).get("chunks_skipped", 0))
 
 
 def project_scope(scope, *, fields=None, offset=0, limit=None, count=None, entries=None):
@@ -256,8 +283,15 @@ def covers_machine_query(scope, machine, found):
         return True
     catalog = registry()
     numeric = wanted.removeprefix("-").isdecimal()
-    if not numeric and scope.get("plugins") and wanted.casefold() not in catalog.exact_names:
-        return False
+    if scope.get("plugins"):
+        # The catalog can prove a class/ID belongs to a category. It cannot
+        # prove which extractor a plugin chose for all instances of that ID.
+        if (original not in ("multiblock", "machine", "hatch", "pipe", "storage", "other")
+                and not original.removeprefix("-").isdecimal()
+                and original.casefold() not in catalog.exact_names):
+            return False
+        if not numeric and wanted.casefold() not in catalog.exact_names:
+            return False
     profile = catalog.profile_named(scope.get("profile"))
     packs = [profile] if profile else catalog.profiles
     seen = False
@@ -279,7 +313,27 @@ def covers_machine_query(scope, machine, found):
     return seen
 
 
-def covers_snapshot_query(scope, selector, where, rules, *, spatial, found):
+def _known_identity_literal(scope, key, value):
+    """Equality in --where is case-sensitive, unlike the fuzzy --machine selector."""
+    if key == "machineCategory":
+        return value in ("multiblock", "machine", "hatch", "pipe", "storage", "other")
+    from ..extractors import EXTRACTORS
+    from ..machines import registry
+    if key == "machine":
+        if any(value == item.name for item in EXTRACTORS):
+            return True
+        if any(value == item.partition(":")[2].rpartition(":")[0] for item in scope.get("plugins", ())):
+            return True
+    catalog = registry()
+    pack = catalog.profile_named(scope.get("profile"))
+    attribute = {"machine": "label", "machineName": "label", "machineClass": "class_name",
+                 "machineDisplay": "display", "machineDisplayZh": "display_zh"}[key]
+    return any(getattr(machine, attribute) == value
+               for profile in ([pack] if pack else catalog.profiles)
+               for machine in (*profile._by_class.values(), *profile._machines.values()))
+
+
+def covers_snapshot_query(scope, selector, where, rules, *, spatial, found, selector_seen=False):
     """A bare replay asserts only the saved records. New targets need proof."""
     if not (selector or rules or spatial):
         return True
@@ -288,29 +342,43 @@ def covers_snapshot_query(scope, selector, where, rules, *, spatial, found):
         conditions.append("mID=" + selector.strip())
     if not covers_query(scope, conditions):
         return False
-    identities = {"mID", "machine", "machineName", "machineClass", "machineCategory",
-                  "machineDisplay", "machineDisplayZh"}
+    if selector and not (found or selector_seen) and not known_machine(selector, scope.get("profile")):
+        return False
     targets = [selector] if selector else []
     identity_rule = False
+    captured = _conditions(scope)
+    witnessed = scope.get("count") or scope.get("identity_observed")
     for key, op, val in rules:
+        if (witnessed and key in _IDENTITY_FIELDS and op not in ("=", "==")
+                and (key, op, type(val) is bool, val) in captured):
+            # Repeating an existing range/exclusion introduces no new target.
+            # The implication check above still rejects dropped or wider terms.
+            continue
         if key == "dim":
             if op in ("=", "==") and (not isinstance(val, str) or val not in scope["dims"]):
                 return False
             if op not in ("=", "==") and not scope.get("all_dimensions"):
                 return False
-        if key not in identities:
+        if key not in _IDENTITY_FIELDS:
             continue
         identity_rule = True
         if op not in ("=", "=="):
             continue
         if key == "mID":
             if isinstance(val, (str, bool)) or val != int(val):
-                continue
+                return False
             val = int(val)
+        elif not isinstance(val, str) or not val.strip():
+            return False
+        elif not found:
+            witnessed_literal = witnessed and (key, "=", False, val) in captured
+            if not witnessed_literal and not _known_identity_literal(scope, key, val):
+                return False
         targets.append(str(val))
     if targets:
         # Conjunctive rules: any one exact selector can bound the others.
-        return any(covers_machine_query(scope, target, found) for target in targets)
+        return any(covers_machine_query(scope, target, found or (selector_seen and target == selector))
+                   for target in targets)
     if identity_rule:
         # A range or an exclusion can span every category. A capture of
         # just one machine type cannot prove that no others would match.
@@ -380,7 +448,8 @@ def _valid_scope(scope, count):
         if scope.get(key) is not None and not isinstance(scope[key], str):
             return False
     if any(key in scope and not isinstance(scope[key], bool)
-           for key in ("fast", "fast_requested", "unverified_world", "all_dimensions")):
+           for key in ("fast", "fast_requested", "unverified_world", "all_dimensions",
+                       "position_pruned", "identity_observed")):
         return False
     for key in ("pid", "tick", "time"):
         if scope.get(key) is not None and type(scope[key]) not in (str, int, float):
@@ -389,6 +458,8 @@ def _valid_scope(scope, count):
                 "raw_count", "received_count", "ambiguous", "duplicates", "invalid"):
         if scope.get(key) is not None and not _is_count(scope[key]):
             return False
+    if scope["kind"] == "offline" and "selection" not in scope:
+        return False
     for key in ("selection", "projection", "until_selection"):
         if key in scope and not _valid_selection(scope[key]):
             return False
@@ -435,9 +506,25 @@ def _consistent_rows(scope, entries):
         if scope["kind"] == "offline" and "fields" not in row:
             return False
         fields = row.get("fields") or {}
-        if (scope["kind"] == "offline" and fields.get("machineIds")
-                and type(fields.get("mID")) is not int):
-            return False
+        if scope["kind"] == "offline":
+            ids, mid = fields.get("machineIds"), fields.get("mID")
+            identity = row.get("source_identity")
+            if identity is not None:
+                if not isinstance(identity, dict) or not row.get("extractor"):
+                    return False
+                if "mID" in identity and (type(mid) is not int or identity["mID"] != mid):
+                    return False
+            if not row.get("extractor") and ids is not None and (
+                    not isinstance(ids, list) or any(type(v) is not int for v in ids)
+                    or ids and (type(mid) is not int or mid not in ids)):
+                return False
+            if not scope.get("plugins") and not row.get("extractor"):
+                if not fields and row.get("machine"):
+                    return False
+                if fields.get("machineName") and fields.get("machineCategory") and type(mid) is not int:
+                    return False
+            if mid is not None and type(mid) is not int and not row.get("extractor"):
+                return False
         dim = row.get("dim")
         if dims and dimension_key(dim) not in dims:
             return False
@@ -469,6 +556,9 @@ def assess_scope(meta, count, duplicates=0, invalid=0, *, entries=None):
         reasons = list(scope["reasons"])
         duplicates = max(duplicates, scope.get("duplicates") or 0)
         invalid = max(invalid, scope.get("invalid") or 0)
+        if (scope["kind"] == "offline" and ("profile" in meta or "profile_source" in meta)
+                and meta.get("profile") != scope["profile"]):
+            reasons.append("scope_conflict")
         if entries is not None and not _consistent_rows(scope, entries):
             reasons.append("scope_conflict")
         if entries is not None and any(row.get("invalid_fields") for row in entries):

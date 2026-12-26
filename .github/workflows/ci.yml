@@ -6,7 +6,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # setup-python has no CPython 3.9 build for Ubuntu 26.04.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +43,7 @@ jobs:
           assert any('gui/static/app.js' in n for n in names)
           assert any('gui/static/i18n.js' in n for n in names)
           assert any('data/profiles/gtnh-2.9.0.json' in n for n in names)
-          assert any('live/agent/live-probe-15.jar' in n for n in names)
+          assert any('live/agent/live-probe-16.jar' in n for n in names)
           print('wheel static assets OK')
           PY
       - name: Install frontend test deps

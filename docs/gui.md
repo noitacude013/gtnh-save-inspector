@@ -46,6 +46,8 @@ Microsoft. If pywebview/WebView2 fails, the tool automatically falls back to the
 On Machines, click `PROGRESS` or `TOTALRUN` to cycle through sort orders.
 Search and sorting apply across result pages. Changing a table filter leaves the
 scan and its exports intact. Copy a command to repeat the underlying operation in PowerShell.
+The clipboard form accounts for native argument quoting on Windows PowerShell
+5.1 and PowerShell 7. Programmatic callers should pass an argument array directly.
 Search includes numeric machine IDs and nested field paths. A duplicate position
 blocks a raw NBT lookup because the selected row is ambiguous.
 

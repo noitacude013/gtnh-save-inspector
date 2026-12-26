@@ -150,6 +150,7 @@ class CaptureScopeTest(unittest.TestCase):
                                mte="MTEIndustrialCentrifuge", where="mID=790")
         self.assertEqual(result["scope"]["profile"], "2.8.4")
         self.assertEqual(result["scope"]["stats"]["chunks"], 2)
+        self.assertEqual(result["scope"]["stats"]["parse_errors"], 0)
         self.assertEqual(result["scope"]["selection"]["candidates"], 1)
         self.assertEqual([row["machine"] for row in result["entries"]], ["MTEIndustrialCentrifuge"])
 

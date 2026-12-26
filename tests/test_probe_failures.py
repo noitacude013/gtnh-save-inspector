@@ -31,8 +31,12 @@ class ProbeFailureTest(unittest.TestCase):
         self.agent = stack.enter_context(mock.patch.object(live, "attach_agent", return_value=""))
 
     def run_probe(self, command, *options):
-        args = ["probe", command, "--pid", str(os.getpid()), "--out", str(self.out),
-                "--all", "--timeout", "0.05", *options]
+        args = ["probe", command, "--all"]
+        supplied = {str(token).partition("=")[0] for token in options}
+        for flag, default in (("--pid", os.getpid()), ("--out", self.out), ("--timeout", "0.05")):
+            if flag not in supplied:
+                args.extend((flag, str(default)))
+        args.extend(options)
         with contextlib.redirect_stdout(io.StringIO()) as stdout, \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             code = cli.main(args)

@@ -25,8 +25,8 @@ from .core.snapshot import (
     filter_diff_changes,
     load as load_snapshot_file,
     matches_machine as matches_machine,
-    position_issues,
     preserve_machine_identity,
+    remember_selector,
     snapshot_entry as snapshot_entry,
 )
 from .core.world import (
@@ -116,6 +116,19 @@ def validate_snapshot(payload, label="snapshot") -> dict:
             raise ValueError("%s entry %d dim is not a string" % (label, index))
         if "machine" in entry and not isinstance(entry["machine"], str):
             raise ValueError("%s entry %d machine is not a string" % (label, index))
+        for key in ("machine_alias", "extractor"):
+            if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
+                raise ValueError("%s entry %d has invalid %s" % (label, index, key))
+        if "source_identity" in entry:
+            source = entry["source_identity"]
+            if (not isinstance(source, dict) or entry.get("extractor") != entry.get("machine")
+                    or not entry.get("extractor")
+                    or ("mID" in source and type(source["mID"]) is not int)
+                    or any(k in source and not isinstance(source[k], str)
+                           for k in ("machineName", "machineClass", "machineCategory"))
+                    or not isinstance(source.get("aliases", []), list)
+                    or any(not isinstance(v, str) for v in source.get("aliases", []))):
+                raise ValueError("%s entry %d has invalid source identity" % (label, index))
         if "pos" in entry:
             pos = entry["pos"]
             if not (isinstance(pos, list) and len(pos) == 3):
@@ -205,6 +218,7 @@ def scan(
     progress: Optional[Callable[[float, str, int], None]] = None,
     cancel=None,
     bounds=None,
+    verify_coverage: bool = False,
 ) -> dict:
     if (limit is not None and limit < 0) or (top is not None and top < 0):
         raise ValueError("limit and top must be non-negative")
@@ -229,8 +243,9 @@ def scan(
     include_fallback = include_fallback or requested in ("gtmachine", "all", "*")
     # Retain legacy progress-only compounds as well as non-processing GT machines.
     plugins = plugin_signature()
-    # A third-party matcher may use no GT markers at all.
-    needle = (b"mID", b"mMaxProgresstime") if fast and not plugins else None
+    # A third-party matcher may use no GT markers. A proof must also
+    # distinguish marker-free damaged chunks from well-formed empty ones.
+    needle = (b"mID", b"mMaxProgresstime") if fast and not plugins and not verify_coverage else None
     # The top-level stats remain opt-in. Scope must always report skipped data.
     stats = ScanStats()
     report: dict = {}
@@ -242,6 +257,7 @@ def scan(
         world, selected, find_extractor, machine_filter=mte, limit=cap, needle=needle,
         jobs=jobs, filter_rules=rules, include_fallback=include_fallback, stats=stats,
         cancel=cancel, dimension_progress=progress, report=report, bounds=bounds,
+        verify_coverage=verify_coverage,
     )
     entries = snapshot.entries
     if len(selected) > 1:
@@ -301,6 +317,8 @@ def scan(
         machine=mte, where=expressions, include_fallback=include_fallback, bounds=bounds,
         sort=sort, limit=limit, top=top, fast=bool(needle), truncated=truncated,
         plugins=plugins, fast_requested=bool(fast),
+        position_pruned=report.get("position_pruned", False),
+        identity_observed=report["identity_observed"],
         ambiguous_dims=ambiguous_dims, unverified_world=not has_header,
         all_dimensions=not requested_dims,
         world_fingerprint=source_id,
@@ -349,7 +367,8 @@ def describe_tile_entity(world, dim, pos, te, *, scan_dims=None, infer_profile=T
         if infer_profile and type(te.get("mID")) is int and gt_identity(te):
             infer_scan_profile(world, scan_dims or dims_of(world, None))
         before = scan_report()["ambiguous"]
-        machine, profile = resolve_machine(te)
+        # The inference walk already counted eligible blocks, including this one.
+        machine, profile = resolve_machine(te, vote=False)
         report = scan_report()
         ambiguous = []
         mid = te.get("mID")
@@ -376,6 +395,7 @@ def describe_tile_entity(world, dim, pos, te, *, scan_dims=None, infer_profile=T
         "machine": label,
         "fields": fields,
     })
+    remember_selector(entry, te, machine, extractor)
     if ambiguous:
         entry.update(ambiguous_ids=ambiguous, reason="ambiguous_profile")
     return entry
@@ -510,7 +530,10 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
     until_selection = selection_summary(tested, (rule[0] for rule in until_rules), until_rules)
     # A filtered result or trigger can hide one half of a duplicate position.
     # Preserve the evidence from the candidate set in every derived snapshot.
-    duplicates, invalid = position_issues(candidates)
+    from .live.evidence import position_counts
+    positions = position_counts(candidates)
+    invalid = positions.pop(None, 0)
+    duplicates = sum(n > 1 for n in positions.values())
     # Only the server's loaded-world census can prove a dimension was
     # absent. Older recordings and empty or capped machine lists cannot.
     missing = sample.get("missingDims", [])

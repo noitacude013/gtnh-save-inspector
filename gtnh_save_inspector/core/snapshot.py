@@ -19,7 +19,7 @@ from ..dimensions import ambiguous_dimensions, dimension_key
 from ..filters import field_path, matches as entry_matches, normalize_measurements, resolve_field
 from .preview import preview_changes
 from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query
-from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_tile_entities
+from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_scan_rows
 
 SNAPSHOT_FORMAT = 1
 JS_SAFE_INTEGER = (1 << 53) - 1
@@ -105,9 +105,8 @@ def remaining_fields(changes, ignored):
     """Apply the same field masks to diff display and allow-list assertions."""
     result = {}
     for name, values in changes.items():
-        if name in ignored or values.get("alias_of") in ignored or (values.get("preview_path") and any(
-                values["preview_path"] == key or values["preview_path"].startswith(key + ".")
-                for key in ignored)):
+        if (name in ignored or values.get("alias_of") in ignored
+                or any(path in ignored for path in values.get("preview_masks", ()))):
             continue
         nested = []
         for key in ignored:
@@ -499,7 +498,10 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
             comparison["unobserved_fields"] += len(before_fields.keys() ^ after_fields.keys())
         else:
             names = before_fields.keys() | after_fields.keys()
-            field_changes.update(preview_changes(before, after, comparison))
+            field_changes.update(preview_changes(
+                before, after, comparison,
+                legacy=(a.get("tool_version") == "1.3", b.get("tool_version") == "1.3"),
+            ))
         for name in sorted(names):
             if projected is None:
                 old = before_fields.get(name)
@@ -579,7 +581,55 @@ def preserve_machine_identity(fields, te, machine, extractor):
     return fields
 
 
-def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, aliases=()) -> bool:
+def _legacy_alias(machine, te):
+    """A custom name must not impersonate a different registered machine."""
+    name = te.get("machineName")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if machine is not None:
+        from ..machines import registry
+        if name.casefold() in registry().exact_names:
+            return None
+    return name
+
+
+def _registered_aliases(machine):
+    return (machine.label, machine.class_name, machine.class_name.rsplit(".", 1)[-1],
+            machine.category, machine.display, machine.display_zh)
+
+
+def remember_selector(entry, te, machine, extractor):
+    """Retain selector input which the extractor's normalized fields can lose."""
+    from ..machines import invalid_gt_id
+    if extractor is not None and not getattr(extractor, "builtin", False):
+        # Plugin payloads may have their own unrelated 'machineName', 'raw'
+        # or 'machineClass'. Save the selector inputs separately, without
+        # copying unrelated NBT or depending on the plugin at replay time.
+        entry["extractor"] = extractor.name
+        source = {}
+        if type(te.get("mID")) is int:
+            source["mID"] = te["mID"]
+        alias = _legacy_alias(machine, te)
+        if alias:
+            source["machineName"] = alias
+        if machine is not None:
+            source["aliases"] = list(dict.fromkeys(a for a in _registered_aliases(machine) if a))
+            source["machineCategory"] = machine.category
+        else:
+            for name in ("machineCategory", "machineClass"):
+                if isinstance(te.get(name), str):
+                    source[name] = te[name]
+        entry["source_identity"] = source
+    else:
+        alias = _legacy_alias(machine, te)
+        if alias and alias != entry["fields"].get("machineName"):
+            entry["machine_alias"] = alias
+    if invalid_gt_id(te):
+        entry["invalid_fields"] = sorted(set(entry.get("invalid_fields", ())) | {"mID"})
+    return entry
+
+
+def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, aliases=(), *, plugin=False) -> bool:
     from ..machines import canonical_machine_name, registry
     wanted = canonical_machine_name(text)
     if not wanted or wanted in ("all", "*"):
@@ -593,32 +643,30 @@ def _matches_machine_filter(text: str, machine, extractor_name: str, te: dict, a
     if wanted in ("multiblock", "machine", "hatch", "pipe", "storage", "other"):
         category = machine.category if machine is not None else te.get("machineCategory")
         return category == wanted
+    # A registered selector always means that machine, even when a plugin
+    # happens to use the same name for a different source.
+    registered = wanted.casefold() in registry().exact_names
+    if plugin and registered:
+        extractor_name = ""
     if wanted.casefold() in registry().ambiguous_names:
         if machine is not None:
             return wanted in (machine.label, machine.class_name, machine.class_name.rsplit(".", 1)[-1])
+        if plugin:
+            return wanted in aliases
         return wanted in (extractor_name, te.get("machineClass"), te.get("machineName"))
     candidates = {extractor_name.casefold()}
     candidates.update(alias.casefold() for alias in aliases if isinstance(alias, str))
     if machine is not None:
-        candidates.update({
-            machine.label.casefold(),
-            machine.class_name.casefold(),
-            machine.class_name.split(".")[-1].casefold(),
-            machine.category.casefold(),
-        })
-        if machine.display:
-            candidates.add(machine.display.casefold())
-        if machine.display_zh:
-            candidates.add(machine.display_zh.casefold())
-    legacy = te.get("machineName")
-    if isinstance(legacy, str):
+        candidates.update(name.casefold() for name in _registered_aliases(machine) if name)
+    legacy = _legacy_alias(machine, te)
+    if legacy and not (plugin and registered):
         candidates.add(legacy.casefold())
     mte_id = te.get("mID")
     if isinstance(mte_id, int):
         candidates.add(str(mte_id))
     if wanted in candidates:
         return True
-    if wanted.casefold() in registry().exact_names:
+    if registered:
         return False
     # Accept the historical short names too: "QuantumComputer" should select
     # MTEQuantumComputer, and "turbine" every turbine class.
@@ -634,6 +682,10 @@ def matches_machine(entry, wanted, profile=None):
         return False
     fields = entry.get("fields") or {}
     label = entry.get("machine") or ""
+    identity = entry.get("source_identity")
+    if isinstance(identity, dict) and entry.get("extractor"):
+        return _matches_machine_filter(wanted, None, entry["extractor"], identity,
+                                       identity.get("aliases", ()), plugin=True)
     if "mID" not in fields and isinstance(fields.get("raw"), dict):
         fields = {**fields, "mID": fields["raw"].get("mID")}
     if not wanted or wanted.strip().removeprefix("-").isdecimal():
@@ -661,8 +713,19 @@ def matches_machine(entry, wanted, profile=None):
         if machine and not machine.factory:
             resolved = machine
             break
-    if resolved is not None:
+    # A plugin can keep the registered ID and class but owns its own selector.
+    # Older snapshots have no extractor tag. Infer a built-in only if its
+    # saved label actually agrees with the registration, not from class alone.
+    extractor = entry.get("extractor")
+    if isinstance(extractor, str) and extractor:
+        aliases.append(extractor)
+    elif resolved is not None and label in (resolved.label, resolved.class_name):
         aliases.append("GTMachineProfile")
+    alias = entry.get("machine_alias")
+    if not alias and isinstance(fields.get("extra"), dict):
+        alias = fields["extra"].get("machineName")
+    if isinstance(alias, str):
+        aliases.append(_legacy_alias(resolved, {"machineName": alias}))
     return _matches_machine_filter(wanted, resolved, label, fields, aliases)
 
 
@@ -682,6 +745,7 @@ def collect(
     report: dict = None,
     dimension_progress=None,
     bounds=None,
+    verify_coverage=False,
 ) -> Snapshot:
     """Walk a world and collect every tile entity matched by an extractor.
 
@@ -694,7 +758,7 @@ def collect(
     to infer the version of a limited result.
     """
     from ..machines import (
-        canonical_machine_name, finish_profile_detection, gt_identity, prepare_scan_profile,
+        canonical_machine_name, finish_profile_detection, gt_identity, invalid_gt_id, prepare_scan_profile,
         registry, resolve_machine, scan_report, scan_scope,
     )
 
@@ -714,19 +778,21 @@ def collect(
     def rows():
         # A capped walk must not enqueue the remaining regions speculatively.
         options = dict(needle=needle, jobs=1 if limit else jobs, stats=stats, cancel=cancel)
-        # Unknown versions can depend on votes outside the requested box.
-        # Once pinned by the caller or level.dat, unrelated chunks are irrelevant.
-        if bounds is not None and not detecting:
+        # Browsing can restrict I/O to physical slots. A verdict cannot:
+        # a misplaced entity may claim this position from a different slot.
+        if bounds is not None and not detecting and not verify_coverage:
             options["bounds"] = bounds
+            if report is not None:
+                report["position_pruned"] = True
         if dimension_progress is None:
-            yield from iter_tile_entities(world, dims, progress=progress, **options)
+            yield from iter_scan_rows(world, dims, progress=progress, **options)
             return
         for index, dim in enumerate(dims):
             def update(done, total, index=index, dim=dim):
                 fraction = (index + done / max(1, total)) / len(dims)
                 dimension_progress(fraction, dim, len(snapshot.entries))
 
-            yield from iter_tile_entities(world, [dim], progress=update, **options)
+            yield from iter_scan_rows(world, [dim], progress=update, **options)
             update(1, 1)
 
     def possibly_inside(te):
@@ -747,7 +813,8 @@ def collect(
             # Third-party callable that only accepts the tile entity.
             extractor = extractor_for(te)
         target = extractor is not None and (
-            not wanted or _matches_machine_filter(wanted, machine, extractor.name, te))
+            not wanted or _matches_machine_filter(wanted, machine, extractor.name, te,
+                                                  plugin=not getattr(extractor, "builtin", False)))
         if target and not include_fallback and not explicit:
             if machine is not None and machine.category != "multiblock":
                 target = False
@@ -769,6 +836,7 @@ def collect(
         fields = preserve_machine_identity(fields, te, machine, extractor)
         entry = make_entry(dim, (chunk_x, chunk_z), (te.get("x"), te.get("y"), te.get("z")),
                            label, fields)
+        remember_selector(entry, te, machine, extractor)
         if report is not None:
             (provisional if replayable else selection).observe(entry)
         if filter_rules and not entry_matches(entry, filter_rules):
@@ -778,12 +846,16 @@ def collect(
     with scan_scope(), tempfile.SpooledTemporaryFile(max_size=_PROFILE_BUFFER_BYTES) as history:
         detecting = prepare_scan_profile(world)
         pending = []
-        for row in rows():
+        for row, can_vote in rows():
             te = row[3]
             selected = bounds is None or possibly_inside(te)
             if not selected and not detecting:
                 continue
-            machine, profile = resolve_machine(te)
+            if selected and invalid_gt_id(te):
+                # The ID filter itself can hide this row. Preserve the gap
+                # even if no extractor accepts the malformed entity.
+                selection.invalid_fields.add("mID")
+            machine, profile = resolve_machine(te, vote=can_vote)
             candidate = detecting and type(te.get("mID")) is int and gt_identity(te)
             if candidate:
                 if report is not None and selected:
@@ -833,6 +905,7 @@ def collect(
         if report is not None:
             report.update(scan_report())
             report["selection"] = selection.summary(provisional)
+            report["identity_observed"] = selection.identity_observed or provisional.identity_observed
             # An ID common to several versions need not be ambiguous: only
             # different identities make a tie consequential for selection.
             ambiguous_ids = []

@@ -31,7 +31,7 @@ from ..machines import (
 from ..machine_decoders import (
     DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, apply_decoders, decoder_name,
 )
-from ..core.preview import fingerprint
+from ..core.preview import PreviewHashes, child_path, fingerprint
 
 #: Keys that are structural rather than machine state.
 BOOKKEEPING_KEYS = frozenset({
@@ -112,7 +112,7 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
     if profile is None:
         return {"raw": _scalars(te)}
     fields: dict = {}
-    previews = {}
+    previews = PreviewHashes()
     consumed: set = set()
 
     specs = profile.schema(machine)
@@ -122,7 +122,8 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         if spec.dynamic:
             matched = {}
             skipped = {}
-            for key, value in te.items():
+            for key in sorted(te, key=_preview_order):
+                value = te[key]
                 name = str(key)
                 if spec.dynamic == "suffix":
                     matches = name.endswith(spec.key)
@@ -136,12 +137,12 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
                 if len(matched) >= DYNAMIC_LIMIT:
                     skipped[name] = value
                     continue
-                matched[name] = _compact(normalize_value(spec, value), previews, spec.name + "." + name)
+                matched[name] = _compact(normalize_value(spec, value), previews, child_path(spec.name, name))
             if matched:
                 fields[spec.name] = matched
                 if skipped:
-                    fields[spec.name]["..."] = "%d more" % len(skipped)
-                    previews[spec.name] = fingerprint(skipped)
+                    fields[spec.name].setdefault("...", "%d more" % len(skipped))
+                    previews.record(spec.name, skipped)
             continue
         value = read_spec(te, spec, live=live)
         if live and value is None and spec.java_field:
@@ -218,16 +219,20 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
         # The complete list belongs in the catalog, once per class.
         if type(te.get("mID")) is int:
             fields["machineIds"] = [te["mID"]]
-    elif machine.ids:
+    elif machine.ids and (live or te.get("mID") in machine.ids):
+        # Signature inference can recognize a runtime ID that was never
+        # registered. Do not claim its class's other IDs describe this row.
         fields["machineIds"] = list(machine.ids)
 
-    if previews:
-        previews = _decoded_paths(previews, decoder_name(machine, profile))
     extra = _extra_fields(te, observed=consumed, previews=previews)
     if extra:
         fields["extra"] = extra
     if previews:
-        fields["_preview_hashes"] = previews
+        family = decoder_name(machine, profile)
+        fields["_preview_hashes"] = _decoded_paths(previews, family)
+        if previews.invalid:
+            invalid = {path: previews[path] for path in previews.invalid}
+            fields["_preview_invalid"] = sorted(_decoded_paths(invalid, family))
     return fields
 
 
@@ -253,28 +258,39 @@ def _decoded_paths(previews, family):
             for name, parts in grouped.items()}
 
 
+def _preview_order(key):
+    # Preserve the leading slots of numbered series (slot2 before slot10).
+    name = str(key)
+    base = name.rstrip("0123456789")
+    digits = name[len(base):]
+    # Never let a display marker impersonate a real "..." key in the tail.
+    return (name != "...", not digits, base, len(digits), digits)
+
+
 def _compact(value, previews, path):
     """Bound nested payloads: lists/compounds keep a preview, bytes become hex."""
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
         if len(raw) > 32:
-            previews[path] = fingerprint(memoryview(raw)[32:])
+            previews.record(path, memoryview(raw)[32:])
         return {"hex": raw[:32].hex(), "length": len(raw)}
     if isinstance(value, dict):
         preview = {}
-        for index, (key, item) in enumerate(value.items()):
-            if index >= CONTAINER_LIMIT:
-                previews[path] = fingerprint({k: v for k, v in value.items() if k not in preview})
-                preview["..."] = "%d more" % (len(value) - CONTAINER_LIMIT)
-                break
-            preview[str(key)] = _compact(item, previews, path + "." + str(key))
+        keys = sorted(value, key=_preview_order) if len(value) > CONTAINER_LIMIT else value
+        if len(keys) > CONTAINER_LIMIT:
+            previews.record(path, {k: value[k] for k in keys[CONTAINER_LIMIT:]})
+            keys = keys[:CONTAINER_LIMIT]
+        for key in keys:
+            preview[str(key)] = _compact(value[key], previews, child_path(path, key))
+        if len(value) > CONTAINER_LIMIT:
+            preview.setdefault("...", "%d more" % (len(value) - CONTAINER_LIMIT))
         return preview
     if isinstance(value, (list, tuple)):
         preview = [_compact(item, previews, "%s[%d]" % (path, index))
                    for index, item in enumerate(value[:CONTAINER_LIMIT])]
         if len(value) > CONTAINER_LIMIT:
             preview.append("... %d more" % (len(value) - CONTAINER_LIMIT))
-            previews[path] = fingerprint(value[CONTAINER_LIMIT:])
+            previews.record(path, value[CONTAINER_LIMIT:])
         return preview
     return value
 
@@ -282,7 +298,8 @@ def _compact(value, previews, path):
 def _extra_fields(te: dict, observed, previews) -> dict:
     extra = {}
     skipped = {}
-    for key, value in te.items():
+    for key in sorted(te, key=_preview_order) if len(te) > EXTRA_LIMIT else te:
+        value = te[key]
         name = str(key)
         if name in observed or name in BOOKKEEPING_KEYS:
             continue
@@ -293,10 +310,10 @@ def _extra_fields(te: dict, observed, previews) -> dict:
         if len(extra) >= EXTRA_LIMIT:
             skipped[name] = value
             continue
-        extra[name] = _compact(value, previews, "extra." + name)
+        extra[name] = _compact(value, previews, child_path("extra", name))
     if skipped:
-        extra["..."] = "%d more" % len(skipped)
-        previews["extra"] = fingerprint(skipped)
+        extra.setdefault("...", "%d more" % len(skipped))
+        previews.record("extra", skipped)
     return extra
 
 

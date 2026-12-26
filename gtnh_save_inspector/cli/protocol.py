@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from contextlib import contextmanager, suppress
@@ -112,6 +113,11 @@ def prepare_outputs(args):
     for name, value in outputs.items():
         dest = Path(value).resolve()
         ensure_output_target(value)
+        # A Windows hard-link backup shares the read-only attribute with
+        # the original. Refuse before staging or linking, never chmod either.
+        if (os.name == "nt" and dest.is_file()
+                and dest.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise ValueError("--%s destination is read-only: %s" % (name, value))
         if (args.command == "probe" and name in ("out", "log", "history")
                 and dest.is_file() and dest.stat().st_nlink > 1):
             raise ValueError("--%s cannot append to a file with multiple hard links" % name)
@@ -163,6 +169,10 @@ def scan_destinations(args):
             ensure_output_target(path)
             os.replace(staged[key], path)
             committed.append(key)
+            if os.name == "nt":
+                # Publishing can allocate a DOS alias for an output that was
+                # absent during staging. Recheck while rollback is still possible.
+                _check_output_paths(**targets)
     except BaseException as exc:
         args._report_allowed = False
         failed = []

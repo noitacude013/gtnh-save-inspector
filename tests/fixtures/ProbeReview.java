@@ -8,6 +8,11 @@ class LiveProbeAgent14 {
     static volatile Session current = new Session();
 }
 
+class LiveProbeAgent15 {
+    static class Session {}
+    static volatile Session current = new Session();
+}
+
 public class ProbeReview {
     static class Stack { public int stackSize = 1500000000; }
     static class Inventory { public Object[] mInventory = {new Stack(), new Stack()}; }
@@ -38,33 +43,33 @@ public class ProbeReview {
         world.loadedTileEntityList = new ArrayList<Object>() {
             public Iterator<Object> iterator() { throw new ConcurrentModificationException(); }
         };
-        LiveProbeAgent15.Session session = new LiveProbeAgent15.Session(1, null, null, null, "test",
+        LiveProbeAgent16.Session session = new LiveProbeAgent16.Session(1, null, null, null, "test",
             null, "machines", 500, 400, new HashSet<>(Arrays.asList(180, 93, 999, -1)),
             104, 49, 104, 100, 1, true, false);
-        LiveProbeAgent15.current = session;
-        System.out.println(LiveProbeAgent15.sample(session, server));
-        System.out.println(LiveProbeAgent15.worldSummaries(session, server));
-        System.out.println(LiveProbeAgent15.inventoryJson(new Inventory()));
-        System.out.println(LiveProbeAgent15.arrayJson(new double[] {Double.NaN, 1, Double.POSITIVE_INFINITY}));
+        LiveProbeAgent16.current = session;
+        System.out.println(LiveProbeAgent16.sample(session, server));
+        System.out.println(LiveProbeAgent16.worldSummaries(session, server));
+        System.out.println(LiveProbeAgent16.inventoryJson(new Inventory()));
+        System.out.println(LiveProbeAgent16.arrayJson(new double[] {Double.NaN, 1, Double.POSITIVE_INFINITY}));
 
         Chunk base = new Chunk();
         Block block = new Block();
         base.chunkTileEntityMap.put(new Position(), block);
         world.chunkProvider.loaded.put((6L << 32) | 6, base);
         world.chunkProvider.loaded.put((7L << 32) | 7, base);
-        if (LiveProbeAgent15.findChunk(world, 120, 120) != null
-                || LiveProbeAgent15.findTileEntity(world, 120, 49, 120) != null
-                || LiveProbeAgent15.findTileEntity(world, 104, 49, 104) != block)
+        if (LiveProbeAgent16.findChunk(world, 120, 120) != null
+                || LiveProbeAgent16.findTileEntity(world, 120, 49, 120) != null
+                || LiveProbeAgent16.findTileEntity(world, 104, 49, 104) != block)
             throw new AssertionError("chunk lookup");
         block.xCoord = 120;
-        if (LiveProbeAgent15.findTileEntity(world, 104, 49, 104) != null)
+        if (LiveProbeAgent16.findTileEntity(world, 104, 49, 104) != null)
             throw new AssertionError("stale block");
 
-        LiveProbeAgent15.inst = (Instrumentation) Proxy.newProxyInstance(
+        LiveProbeAgent16.inst = (Instrumentation) Proxy.newProxyInstance(
             ProbeReview.class.getClassLoader(), new Class<?>[] {Instrumentation.class},
-            (proxy, method, params) -> new Class<?>[] {LiveProbeAgent14.class});
-        LiveProbeAgent15.retirePreviousAgent(session);
-        if (LiveProbeAgent14.current != null || LiveProbeAgent15.current != session)
+            (proxy, method, params) -> new Class<?>[] {LiveProbeAgent14.class, LiveProbeAgent15.class});
+        LiveProbeAgent16.retirePreviousAgent(session);
+        if (LiveProbeAgent14.current != null || LiveProbeAgent15.current != null || LiveProbeAgent16.current != session)
             throw new AssertionError("agent handover");
     }
 }

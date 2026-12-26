@@ -120,6 +120,8 @@ def scan_world(args):
         top=None if paged else getattr(args, "top", None),
         include_fallback=args.all, fast=args.fast, jobs=args.jobs,
         with_stats=getattr(args, "stats", False),
+        verify_coverage=bool(args.command == "check" or getattr(args, "strict", False)
+                             or getattr(args, "report", None) or getattr(args, "out", None)),
     )
 
 

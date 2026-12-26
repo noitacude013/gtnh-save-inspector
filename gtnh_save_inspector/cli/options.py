@@ -59,7 +59,9 @@ def query_options(parser, *, check=False):
     area.add_argument("--box", help="inclusive block range x1,y1,z1,x2,y2,z2")
     parser.add_argument("--where", action="append", help="filter entries, e.g. progress>0 (repeatable, AND)")
     parser.add_argument("--all", action="store_true", help="include all GT machines, including hatches and buses")
-    parser.add_argument("--fast", action="store_true", help="prefilter chunks for GT keys before parsing")
+    parser.add_argument("--fast", action="store_true",
+                        help="request a GT marker prefilter for browsing. Disabled for plugins, "
+                             "check, --strict, --report and --out. See scope.fast")
     parser.add_argument("--jobs", type=int, default=1, help="parallel region readers (default: 1)")
     parser.add_argument("--profile", help="pack version, e.g. 2.9.0, or auto to override saved settings")
     report_option(parser)

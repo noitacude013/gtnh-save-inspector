@@ -4,7 +4,7 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-**v1.3** uses Agent 15 and protocol 16. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+**v1.3.1** uses Agent 16 and protocol 17. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
 
 ## Sampling budget and what gets sampled
 
@@ -17,6 +17,11 @@ wins over that pre-filter, so `--machine MTEHatchInput` really returns the hatch
 The six category names work with `probe dump` and `probe watch`. For example,
 `--machine "hatch,15410"` accepts hatches or the specified ID. Use `--all`,
 `--machine all` or `--machine "*"` to select every category.
+
+Agent 16 checks positions before filtering and capping emitted rows. It marks
+conflicting positions with `duplicatePosition`. A saved entry carries
+`duplicate_position`. Such rows cannot prove a hit. Older agents cannot report
+conflicts already hidden by their filters.
 
 Each attach creates its own session inside the agent. Attaching again (a reconnect, or `probe te` /
 `probe chunk` while a watch is running) invalidates the previous session, so a slow old sampler can
@@ -124,7 +129,10 @@ separate file paths. `--jsonl` includes frames with zero changes.
 
 Without `--require-match`, `--until` controls when to stop. A timeout or external stop
 with no frames or fewer than requested returns 1. An observed data gap can return 3.
-`--timeout 0` disables the time limit.
+`--timeout 0` disables the time limit. With a deadline, the reader freezes the
+byte range available at expiry and requests a stop even during a slow save.
+Complete frames written inside the window can still be processed afterwards.
+Finishing a file write may delay command exit without extending the window.
 An explicit stop and a newer session can both produce `stopped_or_superseded`.
 
 The probe sees loaded chunks only. Use an offline scan to verify absence.
@@ -159,7 +167,7 @@ schema extractor, so a live sample and a save scan produce identical field names
 
 ## How it works
 
-1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-15.jar`) and attach helper
+1. `gtnh-inspect probe …` locates the packaged agent (`live/agent/live-probe-16.jar`) and attach helper
    (`live/agent/attach/AttachMain.class`).
 2. It runs `java --add-modules jdk.attach -cp <attach dir> AttachMain <pid> <agent.jar> <args>`.
    Long or non-ASCII options travel in a temporary UTF-8 file. The `file64=`
@@ -218,7 +226,7 @@ out=<jsonl path>;stop=<stop flag path>;interval=<ms>;filter=<class>[,<class>...]
 
 ## Agent class versioning
 
-The agent class and jar are versioned (`LiveProbeAgent15` / `live-probe-15.jar`). A running
+The agent class and jar are versioned (`LiveProbeAgent16` / `live-probe-16.jar`). A running
 game keeps the first class it loaded, so bumping the version is what lets a fixed agent load
 without restarting Minecraft. Bump both names in `agents/java/`, `agents/build.ps1`,
 `agents/build.sh` and `gtnh_save_inspector/live/attach.py` when changing the agent.

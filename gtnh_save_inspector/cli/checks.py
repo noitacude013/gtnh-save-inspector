@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import services
 from ..core.preview import preview_unknown
-from ..core.scope import covers_snapshot_query, missing_fields, selection_summary
+from ..core.scope import covers_snapshot_query, missing_fields, selection_summary, unchecked_chunks
 from ..core.snapshot import changed_paths, remaining_fields
 from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
 from ..field_catalog import unverified_fields
@@ -61,6 +61,7 @@ def _snapshot_selection(args, rules):
     if args.mte:
         entries = [entry for entry in entries if services.matches_machine(
             entry, args.mte, profile=scope.get("profile"))]
+    selector_seen = bool(args.mte and entries)
     if rules:
         selection = selection_summary(entries, (key for key, _, _ in rules), rules)
         scope["query_selection"] = selection
@@ -71,8 +72,11 @@ def _snapshot_selection(args, rules):
             reasons.append("missing_fields")
         entries = filter_entries(entries, rules)
     if not covers_snapshot_query(scope, args.mte, args.where, rules,
-                                 spatial=bool(bounds or args.dim), found=bool(entries)):
+                                 spatial=bool(bounds or args.dim), found=bool(entries),
+                                 selector_seen=selector_seen):
         reasons.append("target_not_covered")
+    if not entries and unchecked_chunks(scope):
+        reasons.append("unverified_chunks")
     if reasons:
         scope["reasons"] = list(dict.fromkeys(reasons))
         if scope.get("status") == "complete":

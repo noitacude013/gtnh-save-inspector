@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3
+# GTNH Save Inspector v1.3.1
 
 Read machine state from **GT New Horizons** saves, ZIP backups or a running game. Supports Minecraft 1.7.10 with bundled GTNH 2.8.4 and 2.9.0 profiles. The inspector leaves game saves unchanged.
 
@@ -85,11 +85,13 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 ```
 
 - Look in `capabilities` for each command's `output` and any option dependencies in `requires`.
+- Pass an argument array. Supply a single-value option once, including aliases such as `--machine` and `--mte`. Repeat `--where`, `--expect` or `--dim` as needed.
 - Use `--no-config` to ignore saved defaults. Use `--profile auto` to detect the pack for this run.
 - Select targets with `--where`. Test every target with `--expect`. Filtering on the expected value hides failing rows.
 - For a bounded area use `--box "1,49,1,3,64,3"`. Use `--pos="-5,67,101"` for negative coordinates.
 - Use `--count` or `--summary` for short replies. Start paging with `--offset 0 --limit 20` and follow `page.next_offset`. If `page.restart_offset` is present, discard the early result and restart at offset zero.
-- Before asserting absence, scan the target directly or use `--all`. A snapshot covers only its original selection. Rescan if you get `target_not_covered`.
+- To assert absence, use `check --world` with `--machine ID` or `--all`. For `target_not_covered` or `unverified_chunks`, recapture with `scan --strict --out`.
+- Browsing can skip chunks. Offline assertions and scans with `--strict`, `--report` or `--out` disable the GT marker prefilter and check placement across the selected dimensions. Caps still apply.
 - Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. In JavaScript, use `--safe-integers` for large decimal strings. Snapshots retain full integers.
 - Use distinct paths outside the game save for each run. A parse error may leave an earlier report in place. Read `status`, `reason`, `scope` or `comparison`, and `evidence`. Return the snapshot and report paths for human review.
 

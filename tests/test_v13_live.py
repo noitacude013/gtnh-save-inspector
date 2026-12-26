@@ -65,8 +65,12 @@ class LiveContractTest(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def watch(self, *opts):
-        return self.invoke("watch", "--out", self.raw, "--all", "--timeout", "0.02",
-                           "--report", self.report, *opts)
+        args = ["watch", "--all"]
+        supplied = {str(token).partition("=")[0] for token in opts}
+        for flag, default in (("--out", self.raw), ("--timeout", "0.02"), ("--report", self.report)):
+            if flag not in supplied:
+                args.extend((flag, default))
+        return self.invoke(*args, *opts)
 
     def assert_verdict(self, status, reason, code):
         result = read(self.report)

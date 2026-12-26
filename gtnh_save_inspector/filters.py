@@ -60,14 +60,24 @@ def parse_filters(expressions: Optional[Iterable[str]]) -> List[Tuple[str, str, 
     return [parse_where(expression) for expression in expressions or []]
 
 
+def _large_integral_reading(value):
+    """An integer-valued double in Java's long range can have a rounded decimal spelling."""
+    return value.is_integer() and abs(value) >= (1 << 53) and -(1 << 63) <= value < (1 << 63)
+
+
 def normalize_measurements(entry):
     """Preserve gaps and preview metadata, including in saved evidence."""
     missing = set(entry.get("invalid_fields") or ())
 
     def clean(value, path):
-        if type(value) is float and not math.isfinite(value):
-            missing.add(path)
-            return None
+        if type(value) is float:
+            if not math.isfinite(value):
+                missing.add(path)
+                return None
+            if _large_integral_reading(value):
+                # Emit the same exact digits as TAG_Long and let --safe-integers
+                # preserve them across JavaScript and snapshot round trips.
+                return int(value)
         if isinstance(value, (dict, list, tuple)):
             result = value
             data = value.items() if isinstance(value, dict) else enumerate(value)
@@ -87,6 +97,7 @@ def normalize_measurements(entry):
         if isinstance(fields.get("_preview_hashes"), dict):
             fields = fields.copy()
             entry["preview_hashes"] = fields.pop("_preview_hashes")
+            missing.update(fields.pop("_preview_invalid", ()))
         entry["fields"] = clean(fields, "")
     if missing:
         entry["invalid_fields"] = sorted(missing)
@@ -127,9 +138,9 @@ def _compare(actual, operator: str, expected) -> bool:
     if (type(actual) is bool) != (type(expected) is bool):
         return operator == "!="
     if type(expected) in (int, Decimal) and type(actual) is float:
-        # Use the decimal spelling seen in JSON. Integer readings compare
-        # directly to Decimal, without a lossy conversion to double.
-        actual = Decimal(str(actual))
+        # Include older, unnormalized snapshots. Fractional and out-of-long
+        # scientific quantities retain their displayed decimal semantics.
+        actual = int(actual) if _large_integral_reading(actual) else Decimal(str(actual))
     if operator in ("=", "=="):
         return actual == expected
     if operator == "!=":

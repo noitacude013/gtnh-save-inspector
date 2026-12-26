@@ -571,6 +571,7 @@ try {
   check("copy scan command uses the completed job and PowerShell quoting",
     lastCopy().includes("--machine 'O''Brien'") && !lastCopy().includes("draft") &&
     lastCopy().includes("--where 'progress>1' --where 'active=1'") &&
+    lastCopy().includes("--where 'machine!=''a,b'''") &&
     lastCopy().includes("--all --fast --jobs 1") && lastCopy().endsWith("--json --stats"));
   el("browse-last").click();
   check("last page reaches all records after 500", rowsIn("browse").length === 16);

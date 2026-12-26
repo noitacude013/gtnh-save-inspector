@@ -98,3 +98,11 @@ gtnh-inspect [--plugin FILE ...] <command> ...
 `PluginError` is reported on stderr and the command exits with code 2 if a plugin cannot be
 imported or defines no extractors. Tests can register/unregister extractors programmatically via
 `gtnh_save_inspector.extractors.plugins.register()` / `unregister()`.
+
+## Identity during replay
+
+An offline plugin entry records `extractor` and `source_identity` separately
+from the plugin's `fields`. This keeps ID, category and class selection stable
+when another process opens the snapshot without executing the plugin.
+An exact registered machine name takes precedence over a plugin label or
+custom alias. Use a distinct extractor name for direct CLI selection.

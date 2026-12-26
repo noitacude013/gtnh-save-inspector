@@ -20,13 +20,14 @@ def chunk_nbt(chunk_x: int, chunk_z: int, tile_entities) -> dict:
     }
 
 
-def build_region(chunks) -> bytes:
-    """chunks: {slot: (chunk_x, chunk_z, [tile entities])}"""
+def build_region(chunks, *, positions=None) -> bytes:
+    """Build r.0.0 from slot -> entities. Override positions only to test corrupted headers."""
     header = bytearray(8192)
     body = bytearray()
     next_sector = 2
     for slot, tile_entities in chunks.items():
-        payload = zlib.compress(nbt_root(chunk_nbt(0, 0, tile_entities)))
+        x, z = (positions or {}).get(slot, (slot % 32, slot // 32))
+        payload = zlib.compress(nbt_root(chunk_nbt(x, z, tile_entities)))
         chunk = struct.pack(">i", len(payload) + 1) + b"\x02" + payload
         sector_count = (len(chunk) + 4095) // 4096
         header[slot * 4 : slot * 4 + 3] = next_sector.to_bytes(3, "big")

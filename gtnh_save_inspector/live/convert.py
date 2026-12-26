@@ -89,6 +89,8 @@ def machine_to_entry(machine: dict, dim_labels=None) -> dict:
     }
     if sample.get("chunkModified") is not None:
         entry["chunk_modified"] = sample["chunkModified"]
+    if sample.get("duplicatePosition") is True:
+        entry["duplicate_position"] = True
     return normalize_measurements(entry)
 
 

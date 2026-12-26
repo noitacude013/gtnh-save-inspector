@@ -18,14 +18,16 @@ CONFIG_KEYS = ("world", "saves", "pid", "java", "profile",
 
 
 def config_path() -> Path:
+    # Environment paths have always been literal (even a leading "~").
+    # Anchor them before CLI/GUI path comparisons can expand that component.
     override = os.environ.get("GTNH_INSPECTOR_CONFIG")
     if override:
-        return Path(override)
+        return Path(override).absolute()
     if os.name == "nt":
         base = os.environ.get("APPDATA") or str(Path.home())
-        return Path(base) / "gtnh-save-inspector" / "config.json"
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "gtnh-save-inspector" / "config.json"
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base).absolute() / "gtnh-save-inspector" / "config.json"
 
 
 def workspace_path() -> Path:
@@ -99,12 +101,17 @@ def get_value(key: str, default=None):
 
 
 def unset_value(key: str) -> Path:
+    return unset_with_status(key)[0]
+
+
+def unset_with_status(key: str) -> tuple[Path, bool]:
+    """Report the mutation under the same lock that guards the update."""
     with _value_lock:
         config = load()
         if key not in config:
-            return config_path()
+            return config_path(), False
         del config[key]
-        return save(config)
+        return save(config), True
 
 
 def apply_defaults(args) -> None:

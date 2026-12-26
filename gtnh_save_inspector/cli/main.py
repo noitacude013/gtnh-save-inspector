@@ -127,7 +127,7 @@ def _point_query(args, *, raw):
                        field == name or field.startswith(name + ".") or name.startswith(field + ".")
                        for name in names)]
         if invalid:
-            warning = "non-finite fields unavailable: %s" % ", ".join(invalid)
+            warning = "invalid fields unavailable: %s" % ", ".join(invalid)
             if args.strict:
                 return _error(args, warning, 3, reason="invalid_fields")
             if not args.json:
@@ -204,6 +204,17 @@ class _DescribedCommands(argparse._SubParsersAction):
         return super().add_parser(name, **kwargs)
 
 
+class _SingleValue(argparse._StoreAction):
+    """Check actual option occurrences after argparse binds aliases and values."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if option_string:
+            if self.dest in parser._seen_values:
+                raise argparse.ArgumentError(self, "may only be specified once")
+            parser._seen_values.add(self.dest)
+        super().__call__(parser, namespace, values, option_string)
+
+
 class _JsonArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that emits JSON usage errors when the caller asked for JSON."""
 
@@ -211,6 +222,12 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
         self.register("action", "parsers", _DescribedCommands)
+        self.register("action", None, _SingleValue)
+        self.register("action", "store", _SingleValue)
+
+    def parse_known_args(self, args=None, namespace=None):
+        self._seen_values = set()
+        return super().parse_known_args(args, namespace)
 
     def parse_args(self, args=None, namespace=None):
         argv = list(args) if args is not None else sys.argv[1:]
@@ -555,6 +572,15 @@ def cmd_probe_watch(args) -> int:
     text_mode = not (args.json or args.jsonl)
     end = "timeout"
     message = None
+
+    def stop_at_deadline():
+        # The reader freezes its byte boundary before requesting a stop, so
+        # the resulting terminal record cannot masquerade as an external stop.
+        # Keep the sampler bounded even while a snapshot write is blocked.
+        nonlocal finished
+        _stop_probe(args.pid, stop, out, offset=offset)
+        finished = True
+
     with WatchOutput(args) as stream:
         clear_stop_flag(args.pid)
         try:
@@ -568,6 +594,7 @@ def cmd_probe_watch(args) -> int:
             for sample in follow_samples(
                 out, max_machine_samples=args.samples, timeout_s=args.timeout,
                 offset=offset, session=stop.name, is_alive=lambda: process_alive(args.pid),
+                on_deadline=stop_at_deadline,
             ):
                 status = sample.get("status")
                 if status:

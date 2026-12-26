@@ -171,3 +171,10 @@ Long values use bounded previews. New snapshots put a fingerprint of the hidden
 part in `preview_hashes`. A change to that part appears as `.__omitted__` in a diff.
 For older snapshots check `comparison.preview_unverified` before relying on a
 zero-change result. Use `dump` with an appropriate `--max-items` to inspect raw values.
+
+From 1.3.1, compound keys are ordered before taking a preview. Lists retain
+their original order. Literal `%`, `.`, `[`, `]` and `,` in a key become `%25`,
+`%2E`, `%5B`, `%5D` and `%2C` in its fingerprint path. Thus `box%2Esub`
+is distinct from `box.sub`. Field selectors still prefer the actual literal
+key. Ignoring a parent includes its list descendants. A 1.3 fingerprint
+shared by two visible preview paths is ambiguous and cannot prove equality.
