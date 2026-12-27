@@ -20,6 +20,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-java@v4
+        if: matrix.python-version == '3.12'
+        with:
+          distribution: temurin
+          java-version: "17"
       - name: Run unit tests
         run: python -m unittest discover -v
       - name: Check CLI entry point
@@ -28,6 +33,11 @@ jobs:
         run: python scripts/check_profiles.py
       - name: Offline e2e (fixture)
         run: python scripts/ci_offline.py
+      - name: Independent CLI verdicts from raw NBT
+        run: python scripts/verify_cli_verdicts.py
+      - name: Live probe on an isolated fixture JVM
+        if: matrix.python-version == '3.12'
+        run: python scripts/check_live_fixture.py
       - name: GUI API smoke
         run: python scripts/gui_smoke.py
       - name: GUI static checks

@@ -8,6 +8,7 @@ from pathlib import Path
 from gtnh_save_inspector import __version__
 from gtnh_save_inspector.services import diff_files, load_snapshot
 from gtnh_save_inspector.cli.main import _describe_command, build_parser
+from tests.test_v13_cli import CommandTest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,19 @@ def _flags(node):
         yield from option["flags"]
     for child in node.get("subcommands", {}).values():
         yield from _flags(child)
+
+
+class ExampleChecks(CommandTest):
+    def test_tutorial_snapshots_certify_the_documented_machine(self):
+        for name, progress in (("before.json", 29178), ("after.json", 29378)):
+            path = ROOT / "examples" / name
+            data = load_snapshot(path)
+            self.assertEqual(data["tool_version"], __version__)
+            self.assertEqual(data["snapshot"]["meta"]["scope"]["tool_version"], __version__)
+            verdict = self.result("--no-config", "check", "--snapshot", path, "--machine", 15410,
+                                  "--expect-count", 1, "--expect", f"progress={progress}",
+                                  "--expect", "recipeRunning=true")
+            self.assertEqual(verdict["status"], "PASS")
 
 
 class ReadmeTest(unittest.TestCase):

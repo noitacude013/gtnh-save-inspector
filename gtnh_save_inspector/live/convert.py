@@ -14,6 +14,7 @@ from __future__ import annotations
 from functools import lru_cache
 import re
 
+from ..core.observations import validate_entry
 from ..dimensions import label_for_id
 from ..filters import normalize_measurements
 from ..machines import get_active_profile
@@ -120,6 +121,25 @@ def captured_selectors(scope):
     return live_selectors(machine, scope.get("profile"))
 
 
+def _selector_key(tokens, profile):
+    """Describe the actual union of JVM tests, retaining client categories."""
+    from ..machines import registry
+    catalog = registry()
+    pack = catalog.profile_named(profile)
+    atoms = set()
+    for token, literal in tokens:
+        if literal:
+            atoms.add(("literal", token))
+        elif token in _CATEGORIES or token == "all":
+            atoms.add(("category", token))
+        else:
+            # Public labels and qualified names can denote the very same
+            # exact JVM test. Factory labels can instead map to one ID.
+            targets = _registered_targets(catalog, token, pack)
+            atoms.update(("test", name) for name in (targets or ("#" + token,)))
+    return frozenset(atoms)
+
+
 def live_filter_key(scope):
     """Do not conflate a legacy JVM heuristic with the registered ID filter."""
     parts = frozenset(captured_selectors(scope))
@@ -130,7 +150,7 @@ def live_filter_key(scope):
             return ("legacy_default", parts)
         if any(not literal and token in _CATEGORIES for token, literal in parts):
             return ("legacy_category", parts)
-    return ("registered", parts)
+    return ("registered", _selector_key(parts, scope.get("profile")))
 
 
 def _class_census(scope):
@@ -145,6 +165,7 @@ def _class_census(scope):
 
 def covers_live_query(scope, machine, found):
     """A replay may narrow the actual JVM filter, never widen it."""
+    from ..core.legacy import _PRE_140
     from ..machines import registry
     catalog = registry()
     pack = catalog.profile_named(scope.get("profile"))
@@ -157,8 +178,12 @@ def covers_live_query(scope, machine, found):
     requested = live_selectors(machine, pack)
     unrestricted = ("all", False) in captured and scope.get("include_fallback")
     complete = scope.get("runtime_names_complete")
+    simple_only = scope.get("runtime_simple_only")
+    original_tests = _selector_key(captured, scope.get("profile"))
     covered = None
     for wanted, raw in requested:
+        if simple_only and _needs_qualification(simple_only, wanted, raw, catalog, pack):
+            return False
         # A registered name can translate to an exact JVM class as well as to
         # IDs. An old file with just the decoded label cannot reapply that test.
         if raw:
@@ -168,8 +193,14 @@ def covers_live_query(scope, machine, found):
         if (not complete and wanted not in _CATEGORIES
                 and any(t.startswith("=") for t in _registered_targets(catalog, wanted, pack))):
             return False
-        if unrestricted or ((wanted, False) in captured and (modern or wanted not in _CATEGORIES)):
+        if unrestricted or ((modern or wanted not in _CATEGORIES)
+                            and _selector_key(((wanted, False),), scope.get("profile")) <= original_tests):
             continue
+        # Before 1.4, a contradictory runtime class could be discarded
+        # before checking its ID. Do not widen a filtered legacy sample.
+        if (scope.get("tool_version") in _PRE_140 and scope.get("raw_count") is not None
+                and scope["raw_count"] > scope.get("selection", {}).get("candidates", 0)):
+            return False
         # Even the entire registered ID set cannot rule out an unregistered
         # instance of a runtime class. Require the JVM's exclusion census
         # and proof that no additional rows were removed by the client.
@@ -208,14 +239,43 @@ def covers_live_query(scope, machine, found):
     return bool(requested)
 
 
+def runtime_name_evidence(entries):
+    """Simple names can prove a prefix, but cannot exclude the same name in a package."""
+    seen = False
+    simple_only = set()
+    for row in entries or ():
+        names = runtime_names(row)
+        if not names:
+            return False, []
+        if names[0] == names[1]:
+            simple_only.add(names[0])
+        seen = True
+    return seen, sorted(simple_only)
+
+
 def runtime_names_complete(entries):
     """An empty or legacy capture cannot prove JVM fragment coverage."""
-    seen = False
-    for row in entries or ():
-        if not runtime_names(row):
-            return False
-        seen = True
-    return seen
+    return runtime_name_evidence(entries)[0]
+
+
+def _needs_qualification(names, token, literal, catalog, pack):
+    if literal:
+        return "." in token and token.rsplit(".", 1)[-1] in names
+    return any(name.startswith("=") and name.rsplit(".", 1)[-1] in names
+               for name in _registered_targets(catalog, token, pack))
+
+
+def uncertain_runtime_match(entry, machine, profile):
+    """A simple name does not establish which Java package supplied it."""
+    names = runtime_names(entry)
+    if not names or names[0] != names[1] or not machine:
+        return False
+    from ..machines import registry
+    catalog = registry()
+    pack = catalog.profile_named(profile)
+    return (any(_needs_qualification((names[0],), token, literal, catalog, pack)
+                for token, literal in live_selectors(machine, profile))
+            and not matches_live_machine(entry, machine, profile))
 
 
 def decoded_identity_target(scope, key, value):
@@ -373,9 +433,7 @@ def machine_to_entry(machine: dict, dim_labels=None, *, protocol=None) -> dict:
         "machine": label,
         "fields": fields,
     }
-    if sample.get("chunkModified") is not None:
-        entry["chunk_modified"] = sample["chunkModified"]
-    if sample.get("duplicatePosition") is True:
+    if "duplicatePosition" in sample and sample["duplicatePosition"] is not False:
         entry["duplicate_position"] = True
     # Preserve the JVM names separately from the profile's decoded class.
     # Some bridges emit only an unqualified class name.
@@ -385,6 +443,11 @@ def machine_to_entry(machine: dict, dim_labels=None, *, protocol=None) -> dict:
     profile = get_active_profile()
     if invalid_id or live_identity_conflict(entry, profile.pack if profile else None):
         entry["invalid_fields"] = ["mID"]
+    if sample.get("chunkModified") is not None:
+        if type(sample["chunkModified"]) is bool:
+            entry["chunk_modified"] = sample["chunkModified"]
+        else:
+            entry.setdefault("invalid_fields", []).append("chunk_modified")
     for root in ("extra", "raw"):
         for key, value in (fields.get(root) or {}).items():
             if isinstance(value, dict) and "fluid" in value and value.get("amount") is None:
@@ -394,7 +457,8 @@ def machine_to_entry(machine: dict, dim_labels=None, *, protocol=None) -> dict:
         entry.setdefault("invalid_fields", []).extend(("inventory.itemCount", "inventory.slotsUsed"))
         if isinstance(fields.get("inventory"), dict):
             fields["inventory"].update(itemCount=None, slotsUsed=None)
-    return validate_extension_numbers(normalize_measurements(entry), protocol)
+    entry = validate_extension_numbers(normalize_measurements(entry), protocol)
+    return validate_entry(entry, profile=profile, live=True)
 
 
 def _class_ids(catalog, pack, token):

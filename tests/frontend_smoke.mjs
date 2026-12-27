@@ -925,6 +925,18 @@ try {
     requests.some((r) => r.route === "/api/workspace/clean" && r.body.revision === "one"));
 
   window.document.querySelector('[data-tab="live"]').click();
+  for (const [id, raw] of [["live-min-delta", "9007199254740990.1"], ["live-min-delta", "1e-500"],
+                           ["live-max", "200.000000000000001"], ["live-interval", "1e3"]]) {
+    const before = requests.length, copies = copied.length, initial = el(id).value;
+    fire(id, raw);
+    el("live-connect").click();
+    el("live-copy").click();
+    await wait(0);
+    check(id + " rejects " + raw + " before conversion",
+      !requests.slice(before).some((r) => r.route === "/api/probe/connect") &&
+      el("toast").classList.contains("err") && copied.length === copies);
+    fire(id, initial);
+  }
   for (const id of ["live-machine", "live-dims", "live-where", "live-until"]) {
     const before = requests.length, copies = copied.length, initial = el(id).value;
     fire(id, ",");
@@ -935,6 +947,16 @@ try {
       !requests.slice(before).some((r) => r.route === "/api/probe/connect") &&
       el("toast").classList.contains("err") && copied.length === copies);
     fire(id, initial);
+  }
+  for (const id of ["inspect-dim", "inspect-x", "inspect-z"]) {
+    const before = requests.length;
+    for (const target of ["inspect-dim", "inspect-x", "inspect-z"]) fire(target, "1");
+    fire(id, "1e-500");
+    el("inspect-chunk").click();
+    await wait(0);
+    check(id + " rejects a fractional coordinate instead of inspecting zero",
+      !requests.slice(before).some((r) => r.route === "/api/probe/chunk") &&
+      el("toast").classList.contains("err"));
   }
   const watch = {
     pid: 77, dims: [180], max: 1000, interval: 750, machine: "MTEReview",
@@ -963,6 +985,7 @@ try {
   el("live-copy").click();
   check("copy watch includes the active sample arguments",
     lastCopy().includes("gtnh-inspect probe watch --pid 77") && lastCopy().includes("--dim 180") &&
+    lastCopy().includes("--no-config") && !lastCopy().includes("--world") &&
     lastCopy().includes("--where 'active=1'") && lastCopy().endsWith("--jsonl"));
   liveState.changes = changes;
   liveState.changes_enabled = true;

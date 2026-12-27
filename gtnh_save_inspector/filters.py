@@ -14,9 +14,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, Optional, Tuple
 
 from .core.byte_values import ByteArrayView
+from .core.equality import same_value
 from .core.preview import (
-    SHADOWABLE_METADATA, PreviewHashes, ambiguous_metadata, ambiguous_path, encoded_path,
-    has_preview_marker, mask_path,
+    PreviewHashes, ambiguous_metadata, ambiguous_path, encoded_path,
+    has_preview_marker, mask_path, row_selector, selected_invalid_fields,
 )
 from .measurements import DecimalReading, INVALID_READING, large_integral_reading as _large_integral_reading, reading
 
@@ -25,11 +26,11 @@ _OPERATOR = re.compile("|".join(map(re.escape, OPERATORS)))
 
 
 def _expects_number(field):
-    from .field_catalog import scalar_fields
+    from .field_catalog import INVENTORY_COUNTS, scalar_fields
     name = field.removeprefix("fields.")
     if name.startswith(("extra.", "raw.")):
         return False
-    return name in ("inventory.itemCount", "inventory.slotsUsed", "inventory.slots") or name in scalar_fields()
+    return name in INVENTORY_COUNTS or name in scalar_fields()
 
 
 def _coerce(text: str, field: str):
@@ -71,8 +72,11 @@ def parse_where(expression: str) -> Tuple[str, str, object]:
         raw = expression[op.end():].strip()
         if field and "!" not in field and raw:
             quoted = raw[0] in "\"'"
-            valid = (len(raw) >= 2 and raw[-1] == raw[0] if quoted
-                     else raw[0] not in "<>=!" and not _OPERATOR.search(raw))
+            # One flag is exactly one predicate. A second predicate outside a
+            # quoted value must not become part of a string for != or count 0.
+            valid = (len(raw) >= 2 and raw.find(raw[0], 1) == len(raw) - 1 if quoted
+                     else raw[0] not in "<>=!" and not _OPERATOR.search(raw)
+                     and not raw.endswith(("'", '"')))
             if valid:
                 try:
                     value = raw[1:-1] if quoted else _coerce(raw, field)
@@ -137,6 +141,7 @@ def normalize_measurements(entry):
             hashes = fields.pop("_preview_hashes")
             if isinstance(hashes, PreviewHashes):
                 entry["preview_kinds"] = hashes.kinds
+                entry["preview_equality"] = hashes.equality_info()
             entry["preview_hashes"] = dict(hashes)
             # New captures preserve dotted-key precedence before truncating.
             # Keep a count separate from the map so a partially stripped
@@ -167,11 +172,11 @@ def payload_path(entry, field):
 
 def resolve_field(entry: dict, field: str):
     value = entry.get("fields") or {}
-    if field.removeprefix("fields.") in (entry.get("invalid_fields") or ()):
+    if entry.get("invalid_fields") and selected_invalid_fields(entry, (field,)):
         return None
     # These keys were added to rows after plugins could already define them.
     # Historical row selectors (machine, dim, pos, ...) still win by default.
-    if field in entry and not (field in SHADOWABLE_METADATA and field in value):
+    if row_selector(entry, field):
         return None if ambiguous_metadata(entry, field) else entry[field]
     if field in value and not field.startswith("fields."):
         return value[field]
@@ -183,49 +188,62 @@ def resolve_field(entry: dict, field: str):
     return value
 
 
-def _compare(actual, operator: str, expected) -> bool:
+def evaluate_rule(entry, rule, *, expectation=False):
+    """Return True/False for an observed fact, None for unavailable evidence.
+
+    A domain mismatch cannot establish an inequality or remove a candidate
+    from a count. Direct positive equality can safely refute such a claim.
+    """
+    field, operator, expected = rule
+    actual = resolve_field(entry, field)
     if actual is None or (type(actual) is float and not math.isfinite(actual)):
-        return False
-    if (type(actual) is bool) != (type(expected) is bool):
-        return operator == "!="
-    if type(expected) in (int, float, Decimal) and type(actual) in (int, float, Decimal):
-        actual, expected = reading(actual), reading(expected)
-    if operator in ("=", "=="):
-        return actual == expected
-    if operator == "!=":
-        return actual != expected
-    if type(actual) in (int, float, Decimal) and type(expected) in (int, float, Decimal):
+        return None
+    if (field == "runtime_full_class" and actual == entry.get("runtime_class")
+            and isinstance(expected, str) and "." in expected
+            and expected.rsplit(".", 1)[-1] == actual):
+        # A bridge may only supply a short name. It proves neither equality
+        # nor inequality to a qualified name with the same final component.
+        return None
+    if isinstance(actual, DecimalReading):
+        actual = Decimal(actual["$decimal"])
+    elif field.endswith(".$decimal") and isinstance(actual, str):
+        path = payload_path(entry, field)
+        if (path and path[-1] == "$decimal"
+                and isinstance(resolve_field(entry, field.removesuffix(".$decimal")), DecimalReading)):
+            raise ValueError("compare the decimal field itself, without .$decimal")
+    numbers = (int, float, Decimal)
+    numeric = type(actual) in numbers and type(expected) in numbers
+    if operator in ("<", "<=", ">", ">="):
+        if not numeric:
+            raise ValueError("field %r cannot be ordered numerically" % field)
+        a, b = reading(actual), reading(expected)
         if operator == "<":
-            return actual < expected
+            return a < b
         if operator == "<=":
-            return actual <= expected
-        if operator == ">":
-            return actual > expected
-        if operator == ">=":
-            return actual >= expected
-    return False
+            return a <= b
+        return a > b if operator == ">" else a >= b
+    if numeric or type(actual) is type(expected) and type(actual) in (bool, str):
+        return same_value(actual, expected) == (operator != "!=")
+    if isinstance(actual, (dict, list)):
+        # A scalar operand cannot exclude a structured observation. Only
+        # open payloads intentionally admit mixed literal text, bytes and
+        # compounds at the same path. Never mistake row metadata for one.
+        if isinstance(expected, str) and operator != "!=" and not row_selector(entry, field):
+            path = payload_path(entry, field)
+            if (entry.get("extractor")
+                    or path and len(path) > 1 and path[0] in ("stored", "storedEntries", "extra", "raw")):
+                return False
+        return None
+    if expectation and operator in ("=", "=="):
+        return False
+    raise ValueError("field %r needs a comparable scalar of the same type" % field)
 
 
 def matches(entry: dict, rules) -> bool:
     matched = True
-    for field, operator, expected in rules:
-        if entry.get("invalid_fields"):
-            from .core.preview import selected_invalid_fields
-            if selected_invalid_fields(entry, (field,)):
-                matched = False
-                continue
-        actual = resolve_field(entry, field)
-        if isinstance(actual, DecimalReading):
-            actual = Decimal(actual["$decimal"])
-        elif field.endswith(".$decimal") and isinstance(actual, str):
-            path = payload_path(entry, field)
-            if (path and path[-1] == "$decimal"
-                    and isinstance(resolve_field(entry, field.removesuffix(".$decimal")), DecimalReading)):
-                raise ValueError("compare the decimal field itself, without .$decimal")
-        if (operator in ("<", "<=", ">", ">=") and actual is not None
-                and type(actual) not in (int, float, Decimal)):
-            raise ValueError("field %r cannot be ordered numerically" % field)
-        if not _compare(actual, operator, expected):
+    # Validate every predicate even when an earlier one excluded this row.
+    for rule in rules:
+        if not evaluate_rule(entry, rule):
             matched = False
     return matched
 

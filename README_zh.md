@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.5 命令手册
+# GTNH Save Inspector v1.4.0 命令手册
 
 [返回首页](README.md) · [GUI 图解](README.md#gui) · [AI 调用指南](README.md#ai) · [English](README_en.md)
 
@@ -137,8 +137,11 @@ gtnh-inspect check --snapshot baseline.json --dim overworld --machine 15410 --ex
 
 - `check --world PATH` 重新扫描，支持第 3 节的范围选项。`check --snapshot PATH` 直接复验已保存的记录，可继续用 `--dim`、`--pos`、`--box`、`--machine` 和 `--where` 缩小范围。
 - `--expect-count N` 要求正好 N 台，省略时至少一台。用 `--expect-count 0` 检查没有违规项时，把违规条件写进 `--where`。
+- 对 `extra`、`raw`、`stored` 和 `storedEntries` 下类型不固定的子字段，文本等值条件只选相同的文本。字节和字典不会转成同名文本。
+- 过滤和断言只比较单个值。用 `--pos "1,49,1"` 指定坐标，用 `mID=15410` 查编号，用 `inventory.itemCount>0` 查物品总数。不要直接比较 `pos`、`machineIds` 或 `inventory`。
 - 找指定机器优先用 `--machine ID`。例如检查 40 号能源仓，用 `--machine 40` 或 `--all --where "mID=40"`。默认范围只查多方块。`--where machine=名称` 需要准确拼写，区分大小写。
 - `--require-field A,B` 要求每台都有非空值。完整记录缺少必需字段时判失败，数字 0 和布尔假都是有效值。
+- 每个参数只传一条条件。写成 `--where "progress>0" --where "max>0"`。开关用 `true` 或 `false`，计数用数字。文本、布尔值和数值不能靠 `!=` 互相排除。
 - `--expect "progress>0"` 检查每一台。多条规则可重复写。值缺失会导致无法判定。数量为 0 的断言不能同时要求字段。
 - `--report PATH` 保存报告。`check --json` 在标准输出返回同一份判定，报告中的机器样本最多 10 条。
 
@@ -162,7 +165,10 @@ v1.3.3 及更早版本可能漏扫 `overworld/region` 子目录。复验时，`s
 | `legacy_dimensions_unverified` | 旧版可能漏扫同名目录。用实际维度名重采，确认全世界为空时请重扫所有维度 |
 | `legacy_bytes_unverified` | 无法区分旧字节数组、文本和同形对象。用同一新版工具重采两边 |
 | `legacy_number_unverified` | 旧读数丢失类型，或无法确认大整数的零值。请重新采集 |
-| `legacy_fields_unverified` | 旧版仅保存了控制器的部分字段。用新版重新采集 |
+| `legacy_fields_unverified` | 旧版缺少部分控制器信息或动态开关的完整读数。请重采 |
+| `legacy_boolean_unverified` | 旧版把不同的非零值都保存成 `true`。要验证原始开关，请重采 |
+| `legacy_identity_unverified` | 旧文件可能漏掉了缺少 ID 的 GT 机器。请按目标机型重新扫描 |
+| `unverified_chunk_modified` | 只有一边记录了区块修改状态。请用一致的设置重采 |
 | `identity_conflict` | 机器 ID、运行时类或选定版本不一致。核对 `--profile` 和实际整合包 |
 | `unverified_world` | 世界头无效或缺失。核对路径和 `level.dat` |
 | `unverified_chunks` | 有区块未核实，零命中和非零数量都无法确认。改用 `check --world`，或用 `scan --strict --out` 重新采集 |
@@ -180,6 +186,10 @@ gtnh-inspect scan --world tests/fixtures/world --summary --out after.json --json
 gtnh-inspect diff --a baseline.json --b after.json --strict --summary --json
 gtnh-inspect diff --a baseline.json --b after.json --ignore idleSinceStop --allow-field progress,totalRun --max-changes 2 --report diff.json --json
 ```
+
+`chunk_modified` 表示区块修改状态，`fields.chunk_modified` 表示同名业务字段。`--ignore`、`--allow-field` 也按这两个路径分别生效。
+
+`comparison.preview_equality` 为 `legacy-representation` 时，旧摘要可能把省略部分的 `1` 和 `1.0` 算成一次变化。`comparison.legacy_boolean_fields` 列出的开关只能比较保存后的状态。要核对原始值，用新版对两边重新采集。
 
 要复现 GUI 教程里的两条变化，运行 `gtnh-inspect diff --a examples/before.json --b examples/after.json --strict --json`。
 
@@ -269,6 +279,8 @@ gtnh-inspect probe stop --pid 12345 --json
 
 在线多选如 `hatch,15410` 可以单独复验 `15410`。未登记的 JVM 类名前缀和后缀区分大小写，复验时保留原拼写。精确查找优先用数字 ID。
 
+监控要求命中行本身可用。损坏的行、重复或倒序的采样帧不能触发成功。后续独立、有效的命中仍然成立。一次命中只能证明存在符合条件的机器，无法证明所有机器都已检查。
+
 达到 `--max` 时，符合 `--where` 的机器可能还没被采到。先缩小机型和维度，再酌情提高上限。`--require-match` 下，可靠命中为 0，观察充分但没命中为 1，执行错误为 2，样本不足、没有目标或证据不全为 3。外部停止和被另一会话接管共用 `stopped_or_superseded`。
 
 探针只能读取已加载维度和区块。没有在线记录不能证明存档里没有这台机器。达到上限时，`--changes` 只比较两帧中能可靠对齐的坐标。`--min-delta` 只过滤数值变化，开关状态仍会显示。普通监控在没有样本或未达到指定样本数时被停止，返回 1。
@@ -277,7 +289,7 @@ gtnh-inspect probe stop --pid 12345 --json
 
 在线快照保留 `runtime_class` 和 `runtime_full_class`。复验类名片段时使用 JVM 的大小写和前后缀规则。一种运行时类可能对应多个 ID。只采了 `15470` 时，不能确认所有 `MTEPipeData` 的数量。按类名或完整范围重新采集。
 
-v1.3.5 使用 Agent 20 和协议 21。按精确类名采集时，同 ID 的其他类不会占用 `--max` 名额。按类别或 ID 采集后改查运行时类，需要有该类未被漏采的证据。遇到 `target_not_covered`，请直接按所需类名重采。
+v1.4.0 使用 Agent 20 和协议 21。按精确类名采集时，同 ID 的其他类不会占用 `--max` 名额。按类别或 ID 采集后改查运行时类，需要有该类未被漏采的证据。遇到 `target_not_covered`，请直接按所需类名重采。
 
 扩展字段保留 Java 大整数，精确小数用 `{"$decimal":"1.000000000000000001"}` 表示。断言直接写 `extra.q>1`。不要读取内部标记做比较。缺失流体数量、无效数字和库存读取失败会标记 `invalid_fields`。请求范围外的维度不能触发监控。服务中断且未可靠命中时，`--require-match` 返回 3。
 

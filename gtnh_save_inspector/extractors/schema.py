@@ -35,8 +35,10 @@ from ..machine_decoders import (
 from ..core.byte_values import ByteArrayView
 from ..core.preview import (
     BYTE_LIMIT, CONTAINER_LIMIT, DYNAMIC_LIMIT, EXTRA_LIMIT, PreviewHashes, child_path,
-    decoder_paths, fingerprint, shadows_child,
+    decoder_paths, shadows_child,
 )
+from ..measurements import DecimalReading, INVALID_READING
+from ..core.observations import valid_member, validate_children
 
 #: Keys that are structural rather than machine state.
 BOOKKEEPING_KEYS = frozenset({
@@ -116,13 +118,18 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
     consumed: set = set()
 
     specs = profile.schema(machine)
+    # A broad prefix (e.g. upgrade*) must never consume a declared tag
+    # (upgrades), even when the wildcard occurs first in the source schema.
     has_inventory_tag = any(s.name == "inventory" and not s.container for s in specs)
     # Long-power controllers persist lEUt under the inherited mEUt key.
     long_power = any(s.key == "mEUt" and s.java_field == "lEUt" for s in specs)
-    for spec in specs:
+    # For overlapping wildcard names prefer fuelsamount* to fuels*, etc.
+    # Python's stable sort preserves source order for equally specific keys.
+    for spec in sorted(specs, key=lambda s: (1, -len(s.key)) if s.dynamic else (0, 0)):
         if spec.dynamic:
             matched = {}
             skipped = {}
+            original = None
             for key in _ordered_keys(te):
                 value = te[key]
                 name = str(key)
@@ -135,15 +142,23 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
                 # Mark every match consumed so the remainder does not leak into
                 # `extra` and bypass the size cap.
                 consumed.add(name)
+                # Type errors must survive clipping. Earlier writers hashed
+                # the raw tail, so retain it only when a conversion occurred.
+                normalized = normalize_value(spec, value)
+                if not valid_member(spec.key, spec.dynamic, spec.kind, name, normalized):
+                    normalized = INVALID_READING
                 if len(matched) >= DYNAMIC_LIMIT:
-                    skipped[name] = value
+                    if normalized is not value and original is None:
+                        original = skipped.copy()
+                    if original is not None:
+                        original[name] = value
+                    skipped[name] = normalized
                     continue
-                matched[name] = _compact(normalize_value(spec, value), previews,
-                                         child_path(child_path("", spec.name), name))
+                matched[name] = _compact(normalized, previews, child_path(child_path("", spec.name), name))
             if matched:
                 fields[spec.name] = matched
                 if skipped:
-                    previews.clip_map(child_path("", spec.name), matched, skipped)
+                    previews.clip_map(child_path("", spec.name), matched, skipped, original=original)
                     if spec.dynamic == "suffix" and spec.key in UPGRADE_SUFFIXES:
                         # Only a plain index can be safely hidden without
                         # shadowing a visible dotted or indexed selector.
@@ -190,6 +205,10 @@ def extract_machine(te: dict, machine: Machine, profile: Profile, live: bool = F
             if isinstance(value, dict):
                 if spec.name in EOH_OUTPUTS:
                     value = eoh_output(value)
+                if len(value) > CONTAINER_LIMIT:
+                    # Check the unabridged compound before a preview can
+                    # hide an invalid counter, including numbered children.
+                    value = validate_children(spec.name, value)
                 if len(value) <= CONTAINER_LIMIT:
                     for child_key, child in value.items():
                         if type(child) in (str, int, float, bool):
@@ -301,7 +320,7 @@ def _decoded_paths(previews, family):
             grouped.setdefault(public, {})[path] = digest
     decoded = PreviewHashes()
     for name, parts in grouped.items():
-        decoded[name] = next(iter(parts.values())) if len(parts) == 1 else fingerprint(parts)
+        decoded.merge(name, parts, previews)
         if not previews.invalid.isdisjoint(parts):
             decoded.invalid.add(name)
         if family == "MTEForgeOfGods" and name == "upgrades":
@@ -334,6 +353,8 @@ def _ordered_keys(values):
 
 def _compact(value, previews, path):
     """Bound nested payloads: lists/compounds keep a preview, bytes become hex."""
+    if isinstance(value, DecimalReading):
+        return value
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
         if len(raw) > BYTE_LIMIT:

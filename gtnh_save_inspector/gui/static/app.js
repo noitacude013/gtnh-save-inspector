@@ -200,8 +200,23 @@
     return true;
   }
 
+  const integerText = /^[+-]?\d+$/;
+
+  function validIntegers(ids) {
+    for (const id of ids) {
+      const input = $(id);
+      if (input.validity.badInput || (input.value && !integerText.test(input.value))) {
+        input.focus();
+        toast(t("live.integerRequired"), true);
+        return false;
+      }
+    }
+    return true;
+  }
+
   function validLiveSelectors() {
-    return validateSelectors(["live-machine", "live-dims", "live-where", "live-until"]);
+    return validIntegers(["live-max", "live-interval", "live-min-delta"]) &&
+      validateSelectors(["live-machine", "live-dims", "live-where", "live-until"]);
   }
 
   function rememberMachineClasses(entries) {
@@ -357,7 +372,7 @@
     if (name === "where" || name === "until") {
       // Both delimiters force string comparison in parse_where. Prefer the
       // form requiring no native double quotes on either PowerShell version.
-      text = text.replace(/^([^!<>=]+(?:!=|[<>=]=?)\s*)"([^"]*)"(\s*)$/,
+      text = text.replace(/^([^!<>=]+(?:!=|[<>=]=?)\s*)"([^"']*)"(\s*)$/,
         (_, prefix, body, suffix) => prefix + "'" + body + "'" + suffix);
     }
     return "--" + name + (text.startsWith("-") ? "=" : " ") + psArgument(text);
@@ -405,6 +420,9 @@
       ? recorded.profile || state.live?.scope?.profile || "auto"
       : state.profileOverride || state.config.profile || "auto";
     return command("probe", "watch", option("pid", p.pid),
+      // A watch without a world uses numeric dimension labels. Do not
+      // silently reapply a saved world when pasting this command in a shell.
+      !p.world && "--no-config", !p.world && option("java", state.config.java),
       option("world", p.world), option("machine", p.machine),
       p.dims.map((dim) => option("dim", dimId(dim) ?? dim)), option("max", p.max),
       option("interval", p.interval), p.all && "--all", p.changes && "--changes",
@@ -1497,19 +1515,24 @@
     updateWatchHint();
   }
 
+  function liveInteger(id, fallback) {
+    const raw = $(id).value;
+    if (!raw) return fallback;
+    // Validate the spelling before a fractional value can round to an integer.
+    return integerText.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : raw;
+  }
+
   function liveParams() {
-    const minDelta = $("live-min-delta").value || "0";
-    const numericDelta = Number(minDelta);
     return {
       pid: $("live-pid").value.trim() || "auto",
       world: $("live-world").value || null,
       machine: $("live-machine").value.trim() || null,
       dims: asLines($("live-dims").value),
-      max: Number($("live-max").value || 200),
-      interval: Number($("live-interval").value || 1000),
+      max: liveInteger("live-max", 200),
+      interval: liveInteger("live-interval", 1000),
       all: $("live-all").checked,
       changes: $("live-changes").checked,
-      min_delta: Number.isSafeInteger(numericDelta) ? numericDelta : minDelta,
+      min_delta: liveInteger("live-min-delta", 0),
       where: asLines($("live-where").value),
       until: asLines($("live-until").value),
     };
@@ -1701,10 +1724,11 @@
     const x = $("inspect-x").value;
     const z = $("inspect-z").value;
     if (!dim || (chunk ? !x || !z : !pos)) return toast(t("app.noData"), true);
+    if (!validIntegers(chunk ? ["inspect-dim", "inspect-x", "inspect-z"] : ["inspect-dim"])) return;
     const request = ++state.inspectRequest;
     const body = JSON.stringify({
-      pid: $("live-pid").value.trim() || "auto", dim: Number(dim),
-      ...(chunk ? { x: Number(x), z: Number(z) } : { pos }),
+      pid: $("live-pid").value.trim() || "auto", dim: liveInteger("inspect-dim"),
+      ...(chunk ? { x: liveInteger("inspect-x"), z: liveInteger("inspect-z") } : { pos }),
     });
     setLiveBusy(true);
     $("inspect-result").textContent = t("app.loading");

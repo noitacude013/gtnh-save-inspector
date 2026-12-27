@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
 
 from .. import __version__
 from ..dimensions import dimension_key
 from ..filters import parse_filters, resolve_field
 from ..measurements import (
-    NUMERIC_KINDS, computation_progress, difference, offline_gaps, scalar_valid, valid_inventory_summary,
+    NUMERIC_KINDS, computation_progress, difference,
+)
+from .observations import (
+    declared_types as _declared_types, hidden_flags, normalized_true_fields,
+    row_types as _row_types, stored_history_size, validate_entry,
 )
 
 _EARLY = ("1.3", "1.3.0", "1.3.1")
 _OLD = (*_EARLY, "1.3.2")
 _PRE_134 = (*_OLD, "1.3.3")
 _PRE_135 = (*_PRE_134, "1.3.4")
-_WRITERS = (*_PRE_135, __version__)
+_PRE_140 = (*_PRE_135, "1.3.5")
+_WRITERS = (*_PRE_140, __version__)
 _TOTALS = ("inventory.itemCount", "inventory.slotsUsed")
 # Names emitted by historical writers, after decoder aliases. Keep this
 # independent of which pack is active in the process reading the file.
@@ -56,32 +60,6 @@ def legacy_folders(scope, version=None):
     return frozenset(aliases)
 
 
-@lru_cache(maxsize=1024)
-def _declared_types(pack, label, mid):
-    """Use the captured schema, including public names produced by decoders."""
-    from ..field_catalog import describe_fields
-    from ..machines import registry
-
-    catalog = registry()
-    pinned = catalog.profile_named(pack)
-    kinds = {}
-    for profile in ([pinned] if pinned else catalog.profiles):
-        machine = profile.machine_for_id(mid) if mid is not None else None
-        if machine is None or machine.label != label:
-            machine = profile.machine_for_class(label)
-        if machine and machine.label == label:
-            for item in describe_fields(profile, machine):
-                kinds[item["name"]] = item["kind"]
-    return kinds
-
-
-def _row_types(entry, scope):
-    pack = scope.get("profile")
-    mid = entry.get("fields", {}).get("mID")
-    return _declared_types(pack if isinstance(pack, str) else None, entry.get("machine") or "",
-                           mid if type(mid) is int else None)
-
-
 def _recover_derived(row):
     """Recompute legacy results only from the actual saved inputs."""
     fields = row.get("fields", {})
@@ -92,21 +70,36 @@ def _recover_derived(row):
         else:
             return {"computationProgress"}
     if row.get("machine") == "MTENanochipAssemblyComplex" and "historySize" in fields:
-        history = fields.get("history")
-        if isinstance(history, list):
-            if len(history) <= 8 and "history" not in row.get("preview_hashes", {}):
-                fields["historySize"] = len(history)
-                return set()
-            if (len(history) == 9 and isinstance(history[-1], str)
-                    and "history" in row.get("preview_hashes", {})
-                    and row.get("preview_kinds", {}).get("history", "list") == "list"):
-                marker = re.fullmatch(r"\.\.\. ([1-9][0-9]{0,9}) more", history[-1])
-                if marker and 8 + int(marker[1]) <= 2**31 - 1:
-                    fields["historySize"] = 8 + int(marker[1])
-                    return set()
+        count = stored_history_size(row)
+        if count is not None:
+            fields["historySize"] = count
+            return set()
         if fields["historySize"] is not None:
             return {"historySize"}
     return set()
+
+
+def _recover_fuel_amounts(row):
+    """Earlier wildcard matching put numbered fuel amounts among fuel names."""
+    from ..field_catalog import indexed_member
+
+    fields = row.get("fields", {})
+    for prefix in ("fuels", "burnedfuels"):
+        parent = prefix + "*"
+        target = prefix + "amount*"
+        payload = fields.get(parent)
+        if not isinstance(payload, dict):
+            continue
+        keys = [k for k in payload if indexed_member(prefix + "amount", "prefix", k)]
+        if not keys:
+            continue
+        # No safe way to repartition a digest or to merge two competing values.
+        if parent in row.get("preview_hashes", {}) or target in fields:
+            row["invalid_fields"] = sorted(set(row.get("invalid_fields", ())) | {parent, target})
+            continue
+        fields[target] = {key: payload.pop(key) for key in keys}
+        if not payload:
+            del fields[parent]
 
 
 def prepare_legacy(data):
@@ -122,30 +115,16 @@ def prepare_legacy(data):
     for row in data["entries"]:
         if row.get("extractor"):
             continue
-        if scope.get("kind") == "live" and version == __version__:
+        if scope.get("kind") == "live" and version not in _PRE_135:
             from ..live.evidence import validate_extension_numbers
             validate_extension_numbers(row, scope.get("probe_protocol"))
         fields = row.get("fields", {})
-        inventory = fields.get("inventory")
-        if isinstance(inventory, dict) and not scope.get("fields"):
-            if not valid_inventory_summary(inventory):
-                row["invalid_fields"] = sorted(set(row.get("invalid_fields", ())) | set(_TOTALS))
+        if version in _PRE_140 and row.get("machine") == "MTEHighTempGasCooledReactor":
+            _recover_fuel_amounts(row)
         if version in _PRE_135:
             gaps = _recover_derived(row)
-            if scope.get("kind") == "offline":
-                gaps.update(offline_gaps(fields))
-                kinds = _row_types(row, scope)
-                for key, value in fields.items():
-                    if key == "stored" and isinstance(value, dict):
-                        # A historical name collision needs path-specific
-                        # handling, not invalidation of the entire machine.
-                        continue
-                    if value is not None and not scalar_valid(kinds.get(key), value):
-                        gaps.add(key)
             if gaps:
                 row["invalid_fields"] = sorted(gaps.union(row.get("invalid_fields", ())))
-        if version not in _OLD:
-            continue
         # From 1.3.1, plugins identify their own rows via 'extractor'. A
         # plugin loaded for some other machine does not own this reading.
         unknown_source = scope.get("plugins") and version in ("1.3", "1.3.0")
@@ -154,14 +133,26 @@ def prepare_legacy(data):
             gaps = set(legacy_text_gaps(fields))
             if gaps:
                 row["invalid_fields"] = sorted(gaps.union(row.get("invalid_fields", ())))
+        # Recompute the display duration from the two counters before checking
+        # the row. A stale cache must not overrule the exact original readings.
         counters = fields.get("totalRun"), fields.get("lastWorkingTick")
         if ("idleSinceStop" in fields and fields["idleSinceStop"] is not None
+                and (version in _OLD or type(fields["idleSinceStop"]) in (int, float))
                 and all(type(v) in (int, float) for v in counters)):
             duration = difference(*counters)
             if not unknown_source:
                 fields["idleSinceStop"] = duration
             if duration is None or fields["idleSinceStop"] != duration:
                 row["invalid_fields"] = sorted(set(row.get("invalid_fields", ())) | {"idleSinceStop"})
+        # Recovery depends on the historical writer. Validity does not.
+        # A name collision is not a bad reading. Only block queries on the
+        # affected paths, using the original, actionable legacy reason.
+        ambiguous = ()
+        if version in _PRE_135:
+            ambiguous = {name for name in ("stored", "controller") if name in fields
+                         and uncertain_type(row, version, scope, {name})}
+        validate_entry(row, profile=scope.get("profile"), live=scope.get("kind") == "live",
+                       projected=bool(scope.get("fields")), ambiguous=ambiguous)
 
 
 def recorded_dims_only(scope, version):
@@ -173,6 +164,35 @@ def recorded_dims_only(scope, version):
 def unverified_empty_world(scope, version, count=None):
     """An old all-dimension scan may have missed the entire matching dimension."""
     return recorded_dims_only(scope, version) and not (scope["count"] if count is None else count)
+
+
+def unverified_machine_census(scope, version):
+    """Old scans silently skipped a GT host with no machine ID.
+
+    A targeted count is conclusive when all tile entities reached selection
+    or when the capture contains the one position requested. Otherwise a
+    skipped host and an unrelated tile can leave exactly the same record.
+    """
+    if scope.get("kind") != "offline" or capture_version(scope, version) not in _PRE_140:
+        return False
+    candidates = scope.get("selection", {}).get("candidates")
+    tiles = (scope.get("stats") or {}).get("tile_entities")
+    if type(candidates) is not int or type(tiles) is not int or tiles <= candidates:
+        return False
+    # In an unlocked automatic scan, resolve() records at most one pack
+    # tie per GT host with an integer ID. If every tile produced a tie, none
+    # could have gone missing for lack of identity. Pinned or replayed scans
+    # and custom extractors do not provide this one-pass guarantee.
+    if (scope.get("profile_source") == "auto" and scope.get("profile") is None
+            and not scope.get("plugins") and not scope.get("custom_extractors")
+            and scope.get("ambiguous") == tiles):
+        return False
+    bounds = scope.get("bounds")
+    if candidates and bounds and bounds[:3] == bounds[3:] and len(scope.get("dims", ())) == 1:
+        return False
+    # A skipped GT host with no ID might also have been a multiblock.
+    # The default scan cannot establish its category any better than --all.
+    return True
 
 
 def unverified_nested_alias(scope, version, requested):
@@ -213,6 +233,8 @@ def _lost_offline_input(scope, field, op):
 
 def unverified_filter(scope, version, entries=None):
     """Rechecking retained rows cannot account for candidates filtered out by old decoders."""
+    from ..field_catalog import incompatible_operands, unchecked_filter
+
     if scope.get("kind") == "offline" and scope.get("machine"):
         from ..machines import validate_offline_machine
         try:
@@ -220,7 +242,7 @@ def unverified_filter(scope, version, entries=None):
         except ValueError:
             return True
     version = capture_version(scope, version)
-    if version not in _PRE_135:
+    if version not in _PRE_140:
         return False
     trigger = scope.get("role") == "trigger"
     if entries:
@@ -236,9 +258,30 @@ def unverified_filter(scope, version, entries=None):
         expressions.extend(scope["where"])
     if trigger and tested != scope["count"]:
         expressions.extend(scope.get("until", ()))
-    for name, op, value in parse_filters(expressions):
+    fallback = scope["kind"] == "offline"
+    if fallback and expressions:
+        from ..machines import registry
+        profile = registry().profile_named(scope.get("profile"))
+        target = (scope.get("machine") or "").strip()
+        if profile and target.isdecimal() and len(target) <= 10:
+            fallback = profile.machine_for_id(int(target)) is None
+    rules = parse_filters(expressions)
+    # Older writers treated a coordinate/list compared with a scalar as
+    # a mismatch and stored no row to revalidate. Check discarded clauses
+    # against the same known domains used for an empty direct query.
+    if (rules and not scope.get("plugins") and not scope.get("custom_extractors")
+            and incompatible_operands(rules, scope.get("machine"), scope.get("profile"))):
+        return True
+    for name, op, value in rules:
         field = name.removeprefix("fields.")
         root = field.partition(".")[0]
+        # Before the public-schema check, a derived reading or a nested
+        # value of the wrong type could silently remove an entire row. We
+        # can recheck retained rows, never rows the old writer discarded.
+        if unchecked_filter(field, value, scope.get("profile"), fallback=fallback):
+            return True
+        if version not in _PRE_135:
+            continue
         if root in ("historySize", "computationProgress", "storedEntries", "inventoryData",
                     "controller", "controllerDetails") or field == "stored":
             return True
@@ -358,7 +401,12 @@ def _untyped_preview(value):
 
 def uncertain_type(entry, version, scope, paths=None, *, counterpart=None):
     """Detect values that a legacy writer mapped to the same representation."""
-    if version not in _PRE_135 or not entry:
+    if version not in _PRE_140 or not entry:
+        return None
+    hidden = hidden_flags(entry, scope)
+    if hidden and (paths is None or any(p.partition(".")[0] in hidden for p in paths)):
+        return "legacy_fields_unverified"
+    if version not in _PRE_135:
         return None
     if scope.get("kind") == "live":
         from ..live.evidence import legacy_extension_unverified, legacy_number_unverified
@@ -399,7 +447,7 @@ def uncertain_type(entry, version, scope, paths=None, *, counterpart=None):
 
 
 def query_uncertainty(entries, version, scope, required, rules):
-    if version not in _PRE_135 or not (required or rules):
+    if version not in _PRE_140 or not (required or rules):
         return None
     if inventory_query_unverified(entries, version, required, rules, offline=scope.get("kind") == "offline"):
         return "legacy_inventory_unverified"
@@ -409,11 +457,25 @@ def query_uncertainty(entries, version, scope, required, rules):
         reason = uncertain_type(entry, version, scope, paths)
         if reason:
             return reason
+        # Earlier extractors coalesced 1, 2 and -1. A stored True proves
+        # neither that a flag was valid nor that a false filter may exclude
+        # the machine. A check on an unrelated counter is unaffected.
+        if paths.intersection(normalized_true_fields(entry, scope)):
+            return "legacy_boolean_unverified"
     return None
 
 
+def recorded_booleans(rows, keys, version, scope):
+    """Diff compares stored states only. Advertise where raw flags cannot be verified."""
+    result = set()
+    if version in _PRE_140:
+        for key in keys:
+            result.update(normalized_true_fields(rows.get(key), scope))
+    return result
+
+
 def comparison_uncertainty(keys, rows, version, scope, *, peers=None):
-    if version not in _PRE_135:
+    if version not in _PRE_140:
         return None
     if unverified_empty_world(scope, version, len(keys)):
         return "legacy_dimensions_unverified"

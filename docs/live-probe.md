@@ -4,7 +4,7 @@ The live probe attaches to a **running GTNH client/server JVM** and samples mach
 memory. It complements the offline inspector: offline answers "what is on disk", live answers "what
 is in memory right now".
 
-**v1.3.5** uses Agent 20 and protocol 21. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
+**v1.4.0** uses Agent 20 and protocol 21. [Command reference](../README_zh.md) · [GUI tutorial](../README_en.md#gui)
 
 ## Sampling budget and what gets sampled
 
@@ -200,7 +200,9 @@ unloaded request keeps the no-target exit code 1 for `dump` and 3 for
 is inconclusive. A valid observed match can still prove that a condition occurred.
 
 When a sample reaches the cap, changes are compared only at reliable shared
-positions. `--min-delta` affects numbers. Boolean switches remain visible.
+positions. A row containing an unreadable measurement cannot trigger a hit. A healthy row in the same frame or a later valid frame can. When the sampler supplies `elapsedMs`, repeated or decreasing values in one session make the frame unusable. A wall-clock adjustment alone does not invalidate a sample.
+
+`--min-delta` affects numbers. Boolean switches remain visible.
 
 ## What it samples
 

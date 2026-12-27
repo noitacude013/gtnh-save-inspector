@@ -1,9 +1,9 @@
 {
   "format": 1,
   "tool": "gtnh-save-inspector",
-  "tool_version": "1.3.5",
+  "tool_version": "1.4.0",
   "snapshot": {
-    "captured": "2026-12-26T23:16:05.932532+08:00",
+    "captured": "2026-12-27T15:28:13.577247+08:00",
     "source": "FixtureWorld (demo)",
     "world": "world",
     "meta": {
@@ -15,7 +15,7 @@
         "overworld"
       ],
       "scope": {
-        "tool_version": "1.3.5",
+        "tool_version": "1.4.0",
         "kind": "offline",
         "profile": "2.8.4",
         "profile_source": "pinned",
@@ -40,13 +40,11 @@
           "parse_errors": 0,
           "tile_entities": 4
         },
-        "parse_errors": 0,
         "selection": {
           "candidates": 3,
           "available": {},
           "missing": {}
         },
-        "missing_fields": [],
         "missing_dims": [],
         "status": "complete",
         "reasons": [],
@@ -69,7 +67,9 @@
         "ambiguous_ids": [],
         "level_name": "FixtureWorld",
         "duplicates": 0,
-        "invalid": 0
+        "invalid": 0,
+        "missing_fields": [],
+        "parse_errors": 0
       },
       "example": true
     }

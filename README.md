@@ -1,8 +1,8 @@
-# GTNH Save Inspector v1.3.5
+# GTNH Save Inspector v1.4.0
 
 只读检查 **GT New Horizons** 存档和运行中的机器。支持 Minecraft 1.7.10，内置 GTNH 2.8.4、2.9.0 机器配置包。
 
-[GUI 图解](#gui) · [AI 调用指南](#ai) · [全部命令](#commands) · [完整参数](README_zh.md) · [本版修复](docs/v1.3.5.md) · [English](README_en.md)
+[GUI 图解](#gui) · [AI 调用指南](#ai) · [全部命令](#commands) · [完整参数](README_zh.md) · [v1.4.0 变化和验收](docs/v1.4.0.md) · [English](README_en.md)
 
 ## 先跑一次
 
@@ -89,6 +89,7 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 
 - `--where` 选出要检查的机器。`--expect` 要求选中的每台都满足条件。把待验证的条件放进 `--where` 会隐藏不合格的机器。
 - 用 `capabilities` 查参数依赖和冲突。自动验收建议指定 `--no-config`、存档绝对路径、版本和数字 ID。需要自动选版时用 `--profile auto`。
+- 一个参数只放一个条件。多项都要满足时，重复写 `--where` 或 `--expect`。开关写 `true`、`false`，计数写数字。文本 `"0"`、数字 `0` 和布尔 `false` 含义不同。
 - 用参数数组调用 CLI。单值选项只传一次，`--machine` 与 `--mte` 算同一项。`--where`、`--dim`、`--expect` 可以重复。
 - 离线 `--machine` 每次填一个 ID。逗号多选只用于在线采样。数字不要加千位分隔符。查主世界用 `--dim 0`，查同名子目录用 `--dim ./0`。
 - 只看数量用 `--count`，只看摘要用 `--summary`。分页从 `--offset 0 --limit 20` 开始，按 `page.next_offset` 续读。若看到 `page.restart_offset`，丢弃早停结果，从第 0 条重读。
@@ -165,4 +166,4 @@ gtnh-inspect probe watch --pid auto --dim 180 --machine MTEEyeOfHarmony --until 
 
 [机器识别](docs/extractors.md) · [在线探针](docs/live-probe.md) · [GUI 接口](docs/gui.md) · [插件](docs/plugins.md) · [分享前检查隐私](docs/privacy.md) · [MIT 许可](LICENSE)
 
-运行 `python -m unittest discover -v` 和 `python scripts/ci_offline.py` 可在本地验证。装有 JDK 11+ 时，运行 `python scripts/check_live_fixture.py` 可用模拟机器测试在线探针，无需启动游戏。
+运行 `python scripts/verify_cli_verdicts.py` 可用合成存档检验真实 CLI 的判定。完整步骤见[本地验收](docs/v1.4.0.md#acceptance)。装有 JDK 11+ 时，运行 `python scripts/check_live_fixture.py` 可用模拟机器测试在线探针，无需启动游戏。

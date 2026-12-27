@@ -117,14 +117,16 @@ class MeasurementTest(CommandTest):
 
     def test_a15_outside_long_range_diff_and_predicates_share_decimal_semantics(self):
         self.capture(self.a, TILE_ENTITIES[0])
+        # Exercise the decimal/float contract on a double field. outputEU
+        # is an exact BigInteger and must reject floating point encodings.
         template = json.loads(self.a.read_bytes())
         exact, decimal = 1 << 63, 9223372036854776000
         def write(path, value):
-            template["entries"][0]["fields"].update(outputEU=value, gauge={"energy": value})
+            template["entries"][0]["fields"].update(pityChance=value, gauge={"energy": value})
             path.write_text(json.dumps(template), encoding="utf8")
         for value, expected in ((exact, exact), (decimal, decimal), (float(exact), decimal)):
             write(self.a, value)
-            for field in ("outputEU", "gauge.energy"):
+            for field in ("pityChance", "gauge.energy"):
                 for threshold in (exact, decimal):
                     check = ("check", "--snapshot", self.a)
                     expression = f"{field}={threshold}"
@@ -133,17 +135,35 @@ class MeasurementTest(CommandTest):
         write(self.a, exact)
         write(self.b, float(exact))
         fields = self.compare(rc=1)["changes"][0]["fields"]
-        self.assertEqual(fields["outputEU"]["delta"], 192)
+        self.assertEqual(fields["pityChance"]["delta"], 192)
         self.assertIn("gauge", fields)
-        self.compare("--ignore", "outputEU", rc=1)
+        self.compare("--ignore", "pityChance", rc=1)
         write(self.a, decimal)
         self.compare()
         write(self.a, float(exact))
         write(self.b, exact)
-        self.assertEqual(self.compare(rc=1)["changes"][0]["fields"]["outputEU"]["delta"], -192)
+        self.assertEqual(self.compare(rc=1)["changes"][0]["fields"]["pityChance"]["delta"], -192)
         write(self.a, float(1 << 60))
         write(self.b, 1 << 60)
         self.compare()
+
+    def test_a15_big_integer_preserves_digits_and_rejects_float_encodings(self):
+        self.capture(self.a, TILE_ENTITIES[0])
+        template = json.loads(self.a.read_bytes())
+        for path, number in ((self.a, 1 << 63), (self.b, 9223372036854776000)):
+            template["entries"][0]["fields"]["outputEU"] = number
+            path.write_text(json.dumps(template), encoding="utf8")
+            self.result("check", "--snapshot", path, "--expect", f"outputEU={number}")
+            self.result("check", "--snapshot", path, "--expect", f"outputEU={number + 1}", rc=1)
+        fields = self.compare(rc=1)["changes"][0]["fields"]
+        self.assertEqual(fields["outputEU"]["delta"], 192)
+        for value in (1.0, float(1 << 60), float(1 << 63)):
+            template["entries"][0]["fields"]["outputEU"] = value
+            self.b.write_text(json.dumps(template), encoding="utf8")
+            self.result("check", "--snapshot", self.b, "--expect", f"outputEU={value}", rc=3)
+            self.result("check", "--snapshot", self.b, "--where", "outputEU=0",
+                        "--expect-count", 0, rc=3)
+            self.compare(rc=3)
 
     def test_a15_sort_orders_the_same_numeric_values_as_check(self):
         plugin = self.root / "power.py"

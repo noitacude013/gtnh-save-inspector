@@ -160,7 +160,8 @@ def item_from_tag(tag, *, used=None):
 
 
 EOH_PREFIX = "eyeOfHarmonyOutput"
-EOH_OUTPUTS = (EOH_PREFIX + "itemOutput", EOH_PREFIX + "fluidOutput")
+EOH_COUNTERS = {"itemOutput": "numberOfItems", "fluidOutput": "numberOfFluids"}
+EOH_OUTPUTS = tuple(EOH_PREFIX + key for key in EOH_COUNTERS)
 
 
 def eoh_output(tag):
@@ -256,8 +257,7 @@ def _eye_of_harmony(fields, te, machine, profile, live):
             del fields[source]
     # The count lives inside the item/fluid output compounds; surface it
     # directly because it is the useful "how much is queued" number.
-    for container, target in (("itemOutput", "outputItems"), ("fluidOutput", "outputFluids"),
-                              ("recipeFixedOutputs", "fixedOutputs")):
+    for container, name in EOH_COUNTERS.items():
         _drop_children(fields, container)
         payload = fields.get(container)
         if not isinstance(payload, dict):
@@ -266,11 +266,10 @@ def _eye_of_harmony(fields, te, machine, profile, live):
         raw = te.get(EOH_PREFIX + container, payload)
         if not isinstance(raw, dict):
             raw = payload
-        for name in ("numberOfItems", "numberOfFluids", "numberOfOutputs"):
-            count = raw.get(EOH_PREFIX + name, raw.get(name))
-            if count is not None:
-                fields[target] = count
-                break
+        # A fluid count can never establish an item count or vice versa.
+        count = raw.get(EOH_PREFIX + name, raw.get(name))
+        if count is not None:
+            fields[EOH_NAMES[name]] = count
 
 
 # --------------------------------------------------------------------------- #

@@ -758,9 +758,17 @@ def gt_identity(te):
 
 
 def invalid_gt_id(te):
-    """A malformed explicit GT ID cannot safely exclude a numeric selector."""
-    return ("mID" in te and type(te["mID"]) is not int
-            and (te.get("id") in (None, "") or gt_identity(te)))
+    """An identified GT host with no usable ID cannot exclude a numeric target."""
+    if type(te.get("mID")) is int:
+        return False
+    if te.get("id") not in (None, ""):
+        return gt_identity(te)
+    if "mID" in te:
+        return True
+    # A partial export with just the two progress counters can still be
+    # recognized as a GT multiblock. It provides no evidence about its ID.
+    from .extractors.generic import has_multiblock_progress
+    return has_multiblock_progress(te)
 
 
 def _matches_host(machine: Optional[Machine], pipe_host: bool) -> bool:
@@ -1080,7 +1088,8 @@ def normalize_value(spec: FieldSpec, value):
             # Keep the invalid reading until normalize_measurements records
             # both the underlying field and any public aliases.
             return value
-        if scalar_valid("int", value):
+        # A nonzero counter is not evidence that a boolean flag was set.
+        if scalar_valid("int", value) and value in (0, 1):
             return bool(value)
         return INVALID_READING
     if (spec.key in ("mFacing", "mMainFacing") and isinstance(value, str)

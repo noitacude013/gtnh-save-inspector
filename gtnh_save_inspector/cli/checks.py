@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from .. import services
 from ..core.legacy import (
-    capture_version, legacy_folders, query_uncertainty, unverified_empty_world, unverified_nested_alias,
+    capture_version, legacy_folders, query_uncertainty, unverified_empty_world,
+    unverified_nested_alias,
 )
-from ..core.preview import preview_unknown
+from ..core.preview import preview_unknown, selected_invalid_fields
 from ..core.scope import covers_snapshot_query, missing_fields, selection_summary
 from ..core.snapshot import changed_paths, identity_changed, remaining_fields
 from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
-from ..field_catalog import unverified_fields
-from ..filters import filter_entries, matches, parse_filters, resolve_field
+from ..field_catalog import incompatible_operands, unverified_fields
+from ..filters import evaluate_rule, filter_entries, parse_filters, resolve_field
 from ..machines import validate_offline_machine
 from .protocol import EXIT_CODES, _json_text, _write_report
 from .selection import absolute, bounds_of, field_names, scan_world, selected_byte_paths
@@ -92,6 +93,8 @@ def _snapshot_selection(args, rules, required, expectations):
             # that the saved scan actually observed a plugin-only field.
             seen = scope.get("selection", {}).get("available", {})
             missing = [name for name in missing if not seen.get(name)]
+        if not entries:
+            missing.extend(incompatible_operands(rules, args.mte or scope.get("machine"), scope.get("profile")))
         if missing:
             scope["missing_fields"] = sorted(set(scope["missing_fields"]) | set(missing))
             reasons.append("missing_fields")
@@ -134,13 +137,14 @@ def _observe(entries, required, rules):
         absent, unknown = [], []
         for name in required:
             if resolve_field(entry, name) is None:
-                omitted = preview_unknown(entry, name) or name in (entry.get("invalid_fields") or ())
+                omitted = preview_unknown(entry, name) or selected_invalid_fields(entry, (name,))
                 (unknown if omitted else absent).append(name)
         failed = []
         for rule in rules:
-            if resolve_field(entry, rule[0]) is None:
+            result = evaluate_rule(entry, rule, expectation=True)
+            if result is None:
                 unknown.append(rule[0])
-            elif not matches(entry, [rule]):
+            elif not result:
                 failed.append(rule[0])
         observations["missing_required"] += int(bool(absent))
         observations["unavailable"] += int(bool(unknown))

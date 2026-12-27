@@ -161,7 +161,13 @@ def cmd_config(args):
         elif not value:
             raise ValueError("empty setting, use config unset %s" % key)
         elif key in ("saves", "world", "csv_dir", "snapshot_dir"):
-            value = os.path.abspath(os.path.expanduser(value))
+            value = os.path.expanduser(value)
+            if os.name == "nt" and not os.path.isabs(value) and not os.path.splitdrive(value)[0]:
+                # The launcher can inherit an 8.3 working directory. Anchor
+                # relative settings there by its full name, leaving explicit
+                # paths and links in the user's argument intact.
+                value = os.path.join(os.path.realpath(os.curdir), value)
+            value = os.path.abspath(value)
         config.set_value(key, value)
         data.update(key=key, value=value)
     elif args.action == "unset":
@@ -259,15 +265,21 @@ def describe_cli(args, parser):
                      "catalog": "compatibility_only means a registration with common fields but no dedicated class",
                      "comparison": "use --max-changes 0 for no changes. A change in --machine membership "
                                    "sets selection_changed and cannot be ignored by field masks. "
-                                   "Mask real fields, not __type__ or __omitted__ change labels",
+                                   "Mask real fields, not __type__ or __omitted__ change labels. "
+                                   "Use fields.chunk_modified for business data and chunk_modified for row metadata",
+                     "predicates": "use one condition per --where, --expect or --until. Repeat to combine. "
+                                   "Use true/false for flags. Type mismatches cannot prove inequality or a zero count",
                      "legacy": "recapture for preview_unverified, legacy_filter_unverified, "
                                "legacy_inventory_unverified, legacy_dimensions_unverified, "
-                               "legacy_bytes_unverified, legacy_fields_unverified or legacy_number_unverified. "
+                               "legacy_bytes_unverified, legacy_fields_unverified, legacy_boolean_unverified, "
+                               "legacy_identity_unverified or legacy_number_unverified. "
+                               "legacy_boolean_fields compares recorded states only. "
                                "recorded_dims_only restricts old results to the listed dimensions",
                      "live": "runtime_class and runtime_full_class preserve JVM matching. "
                              "An ID may cover only part of a class. Recapture the class or all machines. "
                              "Runtime class changes count as identity changes. "
-                             "Unreadable inventory counts or fluid amounts set invalid_fields",
+                             "An invalid row or replayed sample cannot trigger a match. "
+                             "A valid hit proves existence only, not complete coverage",
                      "single_value": "a non-repeatable value option can occur only once, including aliases"},
         "formats": {"json": "single document, probe watch emits one object for one frame or an array otherwise",
                     "jsonl": "one record per line", "errors": "stderr JSON with error and code. "
@@ -282,6 +294,8 @@ def describe_cli(args, parser):
                                   "Ordinary objects can also have a hex key",
                     "preview_kinds": "identifies the type at each truncated path. Generated size hints "
                                      "are unavailable as field values",
+                    "preview_equality": "numeric-v1 compares hidden numbers by value. For legacy-representation "
+                                        "recapture both sides to distinguish changes from numeric spellings",
                     "grouping": "preview_hashes distinguish hidden tails. unverified_members indicates "
                                 "an incomplete upgrade group",
                     "live_decimal": "protocol 21 stores exact decimal readings as {$decimal: string}. "

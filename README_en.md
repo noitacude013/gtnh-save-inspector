@@ -1,4 +1,4 @@
-# GTNH Save Inspector v1.3.5
+# GTNH Save Inspector v1.4.0
 
 Read machine state from **GT New Horizons** saves, ZIP backups or a running game. Supports Minecraft 1.7.10 with bundled GTNH 2.8.4 and 2.9.0 profiles. The inspector leaves game saves unchanged.
 
@@ -100,11 +100,17 @@ gtnh-inspect check --snapshot before.json --dim 0 --pos "1,49,1" --machine 15410
 - Parse stdout and stderr separately as UTF-8. `--json` returns one document. `--jsonl` emits one record per line on `scan`, `diff` and `probe watch`. With `--safe-integers`, follow `integer_paths` in scan and diff results, groups, individual rows, point queries and reports. Only convert tagged strings. Snapshots saved with `--out` retain full integers.
 - Use `--max-changes 0` to require zero changes. `--strict` requires comparable coverage. A machine entering or leaving a `--machine` selection at the same position counts as a change even when its fields stay equal.
 - `fields.level` selects the business field `level`. Use `fields.fields.level` for the literal key `fields.level`. Omit underscores and thousands separators in numbers. Write exponents in full (`1e+3`) and quote numeric-looking text.
+- For mixed data under `extra`, `raw`, `stored` or `storedEntries`, text equality matches only literal text. Byte arrays and objects keep their own types.
+- Compare scalar values. Use `--pos "1,49,1"` for coordinates, `mID=15410` for an ID, and `inventory.itemCount>0` for an item count. Do not compare an entire list or object to a scalar.
+- Supply one predicate per option. Repeat `--where` or `--expect` for AND. Use `true` and `false` for flags. A type mismatch cannot prove inequality or an empty selection.
+- `chunk_modified` is row metadata. Use `fields.chunk_modified` to select or mask a machine field with the same name.
+- A live match needs a valid row and a fresh sample. A later good sample can still prove a hit. A single hit does not establish complete coverage.
 - Keep the original `--machine` when narrowing a capture. One ID may cover only part of a JVM class. A repeated name filter alone cannot establish coverage for another ID.
 - `--dim 0` and `--dim overworld` address the root. Use `--dim ./0` or `--dim ./overworld` for literal children. Request nested folders explicitly, such as `--dim Mods/DIM1`. A predicate like `--where dim=DIM1` matches the exact label.
 - Preserve both writer versions. The older one governs replay. Unknown versions cannot certify a pass. If `recorded_dims_only` appears, rescan the world for a total across all dimensions.
 - If `scope.reasons` or `comparison.reasons` includes `legacy_*_unverified`, recapture the original inputs. Older files can lack evidence for filters, inventory, dimensions, byte arrays or numeric types.
 - `preview_kinds` distinguishes truncation hints from real keys. `byte_paths` identifies byte arrays relative to a row’s `fields` or a check example’s `values`. For `--group-by`, paths start with `value` in the group object. A hex object can also be ordinary user data.
+- `comparison.legacy_boolean_fields` compares recorded states only. Earlier writers saved several nonzero numbers as `true`. With `comparison.preview_equality=legacy-representation` a hidden `1.0` can differ from `1`. Recapture both inputs to check the original flags or compare hidden numbers by value.
 - Grouping includes `preview_hashes`. Check for `unverified_members` on incomplete upgrade groups. If `comparison.preview_unverified` is positive, recapture both snapshots with the same version. Field masks for type and omission changes must resolve to the actual field.
 - Check research completion with `computationRemaining=0`. For live decimal readings such as `{"$decimal":"1.000000000000000001"}`, use the numeric field directly in predicates. See the [live probe guide](docs/live-probe.md).
 - Use distinct paths outside the game save for each run. Argument errors return 2 and `report_written: false` on the JSON error stream. Discard any earlier report at that path. Read `status`, `reason`, `scope` or `comparison`, and `evidence` from the current run.

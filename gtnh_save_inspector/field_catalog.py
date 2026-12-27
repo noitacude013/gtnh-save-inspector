@@ -6,10 +6,17 @@ import re
 from functools import lru_cache
 
 from .machine_decoders import (
-    DECODER_RENAMES, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, decoder_name,
+    DECODER_RENAMES, EOH_COUNTERS, EOH_JAVA_NAMES, EOH_NAMES, EOH_PREFIX, decoder_name,
 )
 from .machines import CATEGORY_PIPE, FIELD_GROUPS, Machine, Profile, registry
-from .measurements import NUMERIC_KINDS
+from .measurements import GENERIC_KINDS, NUMERIC_KINDS
+
+
+# The CLI accepts scalar operands. A position or a collection is not
+# comparable to a scalar, even when the requested area has no rows.
+ROW_CONTAINERS = frozenset(("fields", "pos", "chunk", "byte_paths", "invalid_fields", "source_identity",
+                            "preview_hashes", "preview_kinds", "preview_equality"))
+INVENTORY_COUNTS = frozenset(("inventory.itemCount", "inventory.slotsUsed", "inventory.slots"))
 
 
 # Only report units established by the source quantity. For example, chance
@@ -73,6 +80,31 @@ _INDEXED = {
     "eDATA": {"qX{index}": "int", "qY{index}": "int", "qZ{index}": "int"},
     "inputPlasmas": {"{index}fluidAmount": "long"},
 }
+
+
+def compound_child_kind(parent, child):
+    """Resolve a real child against exactly the same shapes as the CLI catalog."""
+    kind = _CHILDREN.get(parent, {}).get(child)
+    if kind or parent not in _INDEXED or not re.search("[0-9]", child):
+        return kind
+    return _INDEXED[parent].get(re.sub("[0-9]+", "{index}", child, count=1))
+
+
+def stack_id(name):
+    """A Forge item ID may be a registry name as well as a numeric ID."""
+    parent, _, key = name.partition(".")
+    return key == "id" and _CHILDREN.get(parent) is _ITEM
+
+
+def indexed_member(key, direction, name):
+    """Only the declared numbered series has a scalar contract."""
+    if direction == "prefix" and name.startswith(key):
+        index = name[len(key):]
+    elif direction == "suffix" and name.endswith(key):
+        index = name[:-len(key)]
+    else:
+        return False
+    return index.isascii() and index.isdecimal()
 
 
 def _field(name, kind, inputs=(), *, source="derived", live=False, **details):
@@ -152,7 +184,7 @@ def _machine_fields(fields, family):
                 _move(fields, name, EOH_NAMES.get(suffix, suffix), family)
         for old, new in EOH_JAVA_NAMES.items():
             _move(fields, old, new, family)
-        for container, key in (("itemOutput", "numberOfItems"), ("fluidOutput", "numberOfFluids")):
+        for container, key in EOH_COUNTERS.items():
             _add(fields, EOH_NAMES[key], "long", container, decoder=family,
                  key=EOH_PREFIX + key, container=EOH_PREFIX + container)
         # Prefix removal runs on the flattened keys as well. Only the whole
@@ -204,7 +236,7 @@ def _machine_fields(fields, family):
                    if name in fields]
         if modules:
             _add(fields, "activeModules", "list", *modules, decoder=family)
-    elif family == "MTEDroneCentre" and "droneGroups" in fields:
+    elif family == "MTEDroneCentre":
         # This count can also be a standalone NBT key omitted from the profile.
         fields.setdefault("productionSize", _field("productionSize", "int", ["size"],
                                                     source="decoder", decoder=family, key="size"))
@@ -223,13 +255,17 @@ def _compound_fields(fields, wanted):
             children = dict(children)
             for name in wanted or ():
                 root, _, child = name.partition(".")
-                if root != parent or not re.search("[0-9]", child):
-                    continue
-                pattern = re.sub("[0-9]+", "{index}", child, count=1)
-                if pattern in patterns:
-                    children[child] = patterns[pattern]
+                if root == parent:
+                    kind = compound_child_kind(root, child)
+                    if kind:
+                        children[child] = kind
         for child, kind in children.items():
             _add(fields, parent + "." + child, kind, parent, key=child, container=container)
+    for name in wanted or ():
+        root, _, child = name.partition(".")
+        item = fields.get(root, {})
+        if item.get("item_kind") and indexed_member(item["key"], item["dynamic"], child):
+            _add(fields, name, item["item_kind"], root, key=child, container=root)
 
 
 def describe_fields(profile: Profile, machine: Machine, wanted=None) -> list:
@@ -259,22 +295,101 @@ def describe_fields(profile: Profile, machine: Machine, wanted=None) -> list:
 
 
 @lru_cache(maxsize=8)
-def scalar_fields(profile_name=None):
-    """Public numeric and boolean fields, including decoder aliases."""
+def _predicate_kinds(profile_name):
+    """Public predicate domains, including decoded fields and aliases."""
     catalog = registry()
     pinned = catalog.profile_named(profile_name)
-    names = {item["name"] for profile in ([pinned] if pinned else catalog.profiles)
-             for machine in profile._by_class.values() if not machine.abstract
-             for item in describe_fields(profile, machine)
-             if item["kind"] in NUMERIC_KINDS or item["kind"] == "bool"}
-    return frozenset(names)
+    numbers, flags, nested = set(), set(), set()
+    domains = {name: {kind} for name, kind in GENERIC_KINDS.items()}
+    for profile in ([pinned] if pinned else catalog.profiles):
+        for machine in profile._by_class.values():
+            if machine.abstract:
+                continue
+            for item in describe_fields(profile, machine):
+                name, kind = item["name"], item["kind"]
+                domains.setdefault(name, set()).add(kind)
+                if kind == "bool":
+                    flags.add(name)
+                elif kind in NUMERIC_KINDS:
+                    numbers.add(name)
+                if item.get("container") or item.get("fallback"):
+                    nested.add(name)
+    return frozenset(numbers), frozenset(flags), frozenset(nested), domains
+
+
+@lru_cache(maxsize=8)
+def scalar_fields(profile_name=None):
+    """Public numeric and boolean fields, including decoder aliases."""
+    numbers, flags, _, _ = _predicate_kinds(profile_name)
+    return numbers | flags
+
+
+def unchecked_filter(name, value, profile_name, *, fallback=False):
+    """Could a pre-1.4 filter have discarded a row without checking its type?"""
+    if fallback and name in GENERIC_KINDS and name not in (
+            "progress", "max", "totalRun", "lastWorkingTick", "mEUT", "idleSinceStop", "mID",
+            "stored", "extra"):
+        return True
+    numbers, flags, nested, _ = _predicate_kinds(profile_name)
+    if name in nested or name in flags:
+        return True
+    if name in numbers:
+        return isinstance(value, (str, bool))
+    return (name in ("productionSize", "availableComputation", "runtime_full_class")
+            or "." in name and not name.startswith("inventory."))
+
+
+def incompatible_operands(rules, machine=None, profile=None):
+    """An empty selection cannot type-check its predicates against real rows."""
+    names = {key.removeprefix("fields.") for key, _, _ in rules}
+    kinds = {"mID": {"int"}, "machine": {"string"}, "dim": {"string"}}
+    for key in INVENTORY_COUNTS:
+        kinds[key] = {"int"}
+    catalog = registry()
+    pinned = catalog.profile_named(profile)
+    target = str(machine or "").strip()
+    recognized = False
+    for pack in ([pinned] if pinned else catalog.profiles):
+        resolved = (pack.machine_for_id(int(target)) if target.removeprefix("-").isdecimal()
+                    else pack.machine_for_class(target) if target else None)
+        if resolved:
+            recognized = True
+            for item in describe_fields(pack, resolved, names):
+                kinds.setdefault(item["name"], set()).add(item["kind"])
+    # A category or --all can span many classes. Reject a type only when
+    # the class-independent domain permits no such operand.
+    if not recognized and names.difference(kinds):
+        domains = _predicate_kinds(profile)[3]
+        for name in names.difference(kinds):
+            if name in domains:
+                kinds[name] = domains[name]
+    invalid = []
+    for key, _, value in rules:
+        if key in ROW_CONTAINERS:
+            invalid.append(key)
+            continue
+        name = key.removeprefix("fields.")
+        options = kinds.get(name)
+        if not options:
+            continue
+        # A name can cover several machine families. At least one declared
+        # scalar type must admit this operand. Collections admit none.
+        if type(value) is bool:
+            comparable = "bool" in options
+        elif isinstance(value, str):
+            comparable = "string" in options or stack_id(name)
+        else:
+            comparable = bool(options & NUMERIC_KINDS)
+        if not comparable:
+            invalid.append(key)
+    return invalid
 
 
 def unverified_fields(names, machine=None, profile=None):
     """Check spelling against a known schema when no rows are available."""
     originals = {name: name.removeprefix("fields.") for name in names
                  if name not in ("fields", "machine", "pos", "dim", "chunk")}
-    names = set(originals.values()) - {"mID"}
+    names = set(originals.values()) - {"mID"} - INVENTORY_COUNTS
     if not names:
         return []
     target = str(machine or "").strip()
@@ -288,5 +403,5 @@ def unverified_fields(names, machine=None, profile=None):
             recognized = True
             names.difference_update(item["name"] for item in describe_fields(pack, resolved, names))
     if not recognized:
-        names.difference_update(_DETAILS, _ALIASES, FIELD_GROUPS)
+        names.difference_update(_DETAILS, _ALIASES, FIELD_GROUPS, GENERIC_KINDS)
     return sorted(original for original, name in originals.items() if name in names)

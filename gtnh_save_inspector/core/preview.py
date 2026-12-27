@@ -8,6 +8,7 @@ import re
 from urllib.parse import unquote
 
 from .byte_values import byte_type_changes
+from .equality import number_token, same_value
 from ..measurements import DecimalReading, INVALID_READING
 
 # The writer and the evidence verifier use the same display limits.
@@ -17,8 +18,9 @@ EXTRA_LIMIT = 32
 BYTE_LIMIT = 32
 # Plugins could define these business fields before row metadata used the names.
 SHADOWABLE_METADATA = frozenset(("extractor", "source_identity", "preview_count",
-                                 "preview_kinds", "byte_paths", "byte_count"))
+                                 "preview_kinds", "preview_equality", "byte_paths", "byte_count"))
 _STEP = re.compile(r"\.|\[([0-9]+)\]")
+_NUMERIC = "numeric-v1"
 
 
 def shadows_child(name, values):
@@ -42,23 +44,52 @@ class PreviewHashes(dict):
         super().__init__()
         self.invalid = set()
         self.kinds = {}
+        self.legacy = {}
 
-    def record(self, path, tail, kind):
-        self[path] = fingerprint(tail, invalid=self.invalid, path=path)
+    def record(self, path, tail, kind, *, original=None):
+        self[path], changed = _digest(tail, invalid=self.invalid, path=path)
+        # Only make a second pass if numeric normalization changed the
+        # spelling. Ordinary integer counters and byte arrays take one pass.
+        if changed or original is not None:
+            prior = _digest(tail if original is None else original, representation=True)[0]
+            if prior != self[path]:
+                self.legacy[path] = prior
         self.kinds[path] = kind
 
-    def clip_map(self, path, visible, tail):
+    def merge(self, name, parts, source):
+        """Rename individual paths and combine many-to-one aliases identically."""
+        def combine(values):
+            return next(iter(values.values())) if len(values) == 1 else fingerprint(values)
+
+        self[name] = combine(parts)
+        if not source.legacy.keys().isdisjoint(parts):
+            self.legacy[name] = combine({key: source.legacy.get(key, value)
+                                         for key, value in parts.items()})
+
+    def equality_info(self):
+        # Associate the two tables with one another. This detects accidental
+        # omissions or mixed metadata, not intentional edits to a save.
+        return {"mode": _NUMERIC, "legacy": self.legacy,
+                "checksum": fingerprint([_NUMERIC, self, self.kinds, self.legacy])}
+
+    def clip_map(self, path, visible, tail, *, original=None):
         """A user key named '...' must not be mistaken for our size hint."""
-        self.record(path, tail, "literal" if "..." in visible else "map")
+        self.record(path, tail, "literal" if "..." in visible else "map", original=original)
         visible.setdefault("...", "%d more" % len(tail))
 
 
 def fingerprint(value, *, invalid=None, path=None):
     """Hash typed values without materialising a JSON copy of a large inventory."""
+    return _digest(value, invalid=invalid, path=path)[0]
+
+
+def _digest(value, *, invalid=None, path=None, representation=False):
     digest = hashlib.sha256()
+    changed = False
 
     def emit(item):
-        if isinstance(item, dict):
+        nonlocal changed
+        if isinstance(item, dict) and (representation or not isinstance(item, DecimalReading)):
             digest.update(b"{")
             for key in sorted(item):
                 emit(key)
@@ -78,16 +109,21 @@ def fingerprint(value, *, invalid=None, path=None):
                 tag, data = b"b", item
             elif isinstance(item, str):
                 tag, data = b"s", item.encode("utf-8", "surrogatepass")
-            else:
-                if invalid is not None and type(item) is float and not math.isfinite(item):
+            elif type(item) is float and not math.isfinite(item):
+                if invalid is not None:
                     invalid.add(path)
-                # Python's scalar representations distinguish True, 1 and 1.0.
+                tag, data = b"v", repr(item).encode("ascii")
+            elif not representation and (type(item) in (int, float) or isinstance(item, DecimalReading)):
+                token = number_token(item)
+                changed |= type(item) is not int or "e" in token
+                tag, data = b"v", token.encode("ascii")
+            else:
                 tag, data = b"v", repr(item).encode("ascii")
             digest.update(tag + len(data).to_bytes(8, "big"))
             digest.update(data)
 
     emit(value)
-    return digest.hexdigest()
+    return digest.hexdigest(), changed
 
 
 def has_preview_marker(value):
@@ -242,6 +278,12 @@ def mark_legacy_previews(data, version):
                 uncertain = _lost_output_keys(root, value, migrated)
                 if uncertain:
                     fields[root] = _LegacyOutput(value, uncertain)
+
+
+def row_selector(entry, field):
+    """Choose a single namespace for queries, masks and group evidence."""
+    return (field in entry and not field.startswith("fields.")
+            and not (field in SHADOWABLE_METADATA and field in (entry.get("fields") or {})))
 
 
 def ambiguous_metadata(entry, field):
@@ -560,8 +602,6 @@ def _plugin_children(key, value):
 def _plugin_omissions(entry, peer, masked=None):
     fields = entry.get("fields") or {}
     if isinstance(fields, _LegacyPluginFields):
-        from .snapshot import _same_value
-
         # The compact writer could drop a literal null shadowing any
         # nested reading. A retained top-level null disproves compaction.
         opposite = peer.get("fields", {})
@@ -571,9 +611,9 @@ def _plugin_omissions(entry, peer, masked=None):
             # An unmasked container change is certain. Masking the parent
             # cannot also authorize loss of a separate literal "parent.key".
             if masked is None:
-                if not _same_value(value, opposite.get(key)):
+                if not same_value(value, opposite.get(key)):
                     continue
-            elif key not in masked or _same_value(value, opposite.get(key)):
+            elif key not in masked or same_value(value, opposite.get(key)):
                 continue
             # A retained literal on the other side already establishes
             # a visible change, including a null exposing a nested value.
@@ -688,8 +728,37 @@ def _capture_hashes(entry, version, missing):
     return result
 
 
+def _comparison_hashes(entry, version, missing, *, legacy, representation):
+    """Use a common format on both sides, never a mix of digest semantics."""
+    gaps = set()
+    hashes = _capture_hashes(entry, version, gaps)
+    if gaps:
+        # A missing digest also breaks the checksum. Report its precise
+        # address only once, preserving the other entries in this table.
+        missing.update(gaps)
+        return hashes
+    if legacy:
+        return hashes
+    info = entry.get("preview_equality")
+    if not hashes and info is None:
+        return hashes
+    # Both the sparse fallback and its absence matter. A detached table
+    # must not allow a changed omission to be treated as unchanged.
+    original = (info or {}).get("legacy", {})
+    if (not hashes or not info or info.get("mode") != _NUMERIC
+            or not original.keys() <= hashes.keys()
+            or info.get("checksum") != fingerprint([_NUMERIC, hashes, entry.get("preview_kinds"), original])):
+        missing.update(hashes or ("<unlisted>",))
+        return {}
+    if representation and original:
+        return {**hashes, **original}
+    return hashes
+
+
 def _align_previews(left, right, path, common, missing):
     """Compare only mutually visible keys after a change of truncation order."""
+    if isinstance(left, DecimalReading) or isinstance(right, DecimalReading):
+        return left, right
     if isinstance(left, dict) and isinstance(right, dict):
         a, b = left.copy(), right.copy()
         if path in common and left.keys() != right.keys():
@@ -719,6 +788,8 @@ def _align_legacy_text(left, right, old_left, old_right, comparison):
     if (old_left and legacy_text_loss(left)) or (old_right and legacy_text_loss(right)):
         comparison["unobserved_fields"] += 1
         return None, None
+    if isinstance(left, DecimalReading) or isinstance(right, DecimalReading):
+        return left, right
     if isinstance(left, dict) and isinstance(right, dict):
         a, b = left.copy(), right.copy()
         if ((old_left and any(map(legacy_text_loss, left)))
@@ -754,9 +825,18 @@ def note_preview_gaps(comparison, missing):
 
 def preview_changes(before, after, comparison, *, versions=(None, None)):
     """Return omitted changes and the two comparable portions of visible data."""
+    from .legacy import _PRE_140
+
     missing = set()
-    old = _capture_hashes(before, versions[0], missing)
-    new = _capture_hashes(after, versions[1], missing)
+    legacy = tuple(version == "1.2" or version in _PRE_140 for version in versions)
+    representation = any(legacy)
+    old = _comparison_hashes(before, versions[0], missing, legacy=legacy[0], representation=representation)
+    new = _comparison_hashes(after, versions[1], missing, legacy=legacy[1], representation=representation)
+    if old or new:
+        comparison["preview_equality"] = "legacy-representation" if representation else _NUMERIC
+        if representation:
+            comparison["preview_note"] = ("Older previews distinguish numeric spellings. "
+                                          "Recapture both inputs for numeric comparison of hidden values.")
     _legacy_omissions(before, versions[0], old, new, missing, after)
     _legacy_omissions(after, versions[1], new, old, missing, before)
     left, right = before.get("fields") or {}, after.get("fields") or {}
@@ -770,9 +850,9 @@ def preview_changes(before, after, comparison, *, versions=(None, None)):
                            for version, entry in zip(versions, (before, after)))
     if old_left or old_right:
         left, right = _align_legacy_text(left, right, old_left, old_right, comparison)
-    # The 1.3.4 and 1.3.5 writers choose the same visible keys. After
+    # Writers since 1.3.4 choose the same visible keys. After
     # migrating decoder paths, a changed visible key is real evidence.
-    same_order = all(version in ("1.3.4", "1.3.5") for version in versions)
+    same_order = all(version and version not in (*_PREFIX_WRITERS, "1.3.3") for version in versions)
     if versions[0] != versions[1] and not same_order and old and new:
         common = old.keys() & new.keys()
         if ((versions[0] in _PREFIX_WRITERS) != (versions[1] in _PREFIX_WRITERS)

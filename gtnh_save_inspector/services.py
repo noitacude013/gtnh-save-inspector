@@ -121,6 +121,15 @@ def validate_snapshot(payload, label="snapshot") -> dict:
                 not isinstance(name, str) or not name or kind not in PREVIEW_KINDS
                 for name, kind in kinds.items()):
             raise ValueError("%s entry %d invalid preview kinds" % (label, index))
+        if "preview_equality" in entry:
+            info = entry["preview_equality"]
+            if (not isinstance(info, dict) or not isinstance(info.get("mode"), str)
+                    or not isinstance(info.get("checksum"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", info["checksum"])
+                    or not isinstance(info.get("legacy"), dict)
+                    or any(not name or not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                           for name, value in info["legacy"].items())):
+                raise ValueError("%s entry %d invalid preview equality metadata" % (label, index))
         gaps = entry.get("invalid_fields", [])
         if not isinstance(gaps, list) or any(not isinstance(name, str) or not name for name in gaps):
             raise ValueError("%s entry %d invalid field metadata" % (label, index))
@@ -130,6 +139,8 @@ def validate_snapshot(payload, label="snapshot") -> dict:
             raise ValueError("%s entry %d machine is not a string" % (label, index))
         if "duplicate_position" in entry and type(entry["duplicate_position"]) is not bool:
             raise ValueError("%s entry %d has invalid duplicate_position" % (label, index))
+        if entry.get("chunk_modified") is not None and type(entry["chunk_modified"]) is not bool:
+            raise ValueError("%s entry %d has invalid chunk_modified" % (label, index))
         for key in ("machine_alias", "extractor", "runtime_class", "runtime_full_class"):
             if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
                 raise ValueError("%s entry %d has invalid %s" % (label, index, key))
@@ -466,7 +477,7 @@ def _decode_tile(dim, pos, te):
         "machine": label,
         "fields": fields,
     })
-    remember_selector(entry, te, machine, extractor)
+    remember_selector(entry, te, machine, extractor, profile)
     if ambiguous:
         entry.update(ambiguous_ids=ambiguous, reason="ambiguous_profile")
     return entry
@@ -617,7 +628,7 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
     # A filtered result or trigger can hide one half of a duplicate position.
     # Preserve the evidence from the candidate set in every derived snapshot.
     from .live.convert import selects_all
-    from .live.evidence import live_identity_conflict, position_counts
+    from .live.evidence import capture_identity_conflicts, position_counts
     positions = position_counts(candidates)
     invalid = positions.pop(None, 0)
     duplicates = sum(n > 1 for n in positions.values())
@@ -637,7 +648,7 @@ def live_metadata(*, sample=None, dims=None, machine=None, where=None, include_f
         until=conditions, until_selection=until_selection,
         level_name=level_name, duplicates=duplicates, invalid=invalid,
     )
-    conflicts = sum(live_identity_conflict(entry, meta["profile"]) for entry in candidates)
+    conflicts = capture_identity_conflicts(sample, candidates, meta["profile"], machine)
     if conflicts:
         scope = meta["scope"]
         scope["identity_conflicts"] = conflicts
@@ -738,7 +749,7 @@ def diff_files(
     first = load_snapshot(path_a)
     second = load_snapshot(path_b)
     result = diff_snapshots(first, second, machine=machine, allow_partial=allow_partial,
-                            preserve_legacy=False, masks=masks)
+                            preserve_legacy=False, masks=masks, ignored=ignored)
     changes = result["changes"]
     if ignored:
         changes = filter_diff_changes(changes, ignored)

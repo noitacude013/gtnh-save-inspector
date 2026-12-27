@@ -8,6 +8,7 @@ import re
 
 from ..core.identity import registered_identity_ok
 from ..core.preview import encoded_path
+from ..core.scope import valid_live_clock, valid_live_position
 from ..core.snapshot import _entry_key
 from ..machines import registry
 from ..measurements import DecimalReading, INVALID_READING
@@ -18,8 +19,9 @@ _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:E[+-]?[0-9]{1,10})?")
 
 def validate_extension_numbers(entry, protocol, *, source=False):
     """Mark gaps before clipping, then bind numeric tags in the decoded or saved row."""
-    if type(protocol) is not int or protocol != 21 or entry.get("extractor"):
+    if entry.get("extractor"):
         return entry
+    typed = type(protocol) is int and protocol == 21
     gaps = set(entry.get("invalid_fields", ()))
 
     def invalid(path):
@@ -36,10 +38,12 @@ def validate_extension_numbers(entry, protocol, *, source=False):
                 path[0] in ("raw", "extra", "stored", "storedEntries") or "*" in path[0])
             if path and not container and ("$decimal" in value or "$invalidNumber" in value):
                 text = value.get("$decimal")
-                if value.keys() == {"$decimal"} and isinstance(text, str) and _DECIMAL.fullmatch(text):
-                    return value if source else DecimalReading(value)
+                if typed and value.keys() == {"$decimal"} and isinstance(text, str) and _DECIMAL.fullmatch(text):
+                    # Retain numeric semantics even for a value about to
+                    # move out of the visible projection.
+                    return DecimalReading(value)
                 return invalid(path)
-            if path and not container and "fluid" in value:
+            if typed and path and not container and "fluid" in value:
                 amount = value.get("amount")
                 if type(amount) not in (int, float) and not (
                         isinstance(amount, dict) and "$decimal" in amount):
@@ -91,6 +95,10 @@ def _registered_classes(catalog, name):
 
 def live_identity_conflict(entry, profile=None):
     """A reported registration and a decoded class must describe the same ID."""
+    if "extractor" in entry or "source_identity" in entry:
+        # Plugin provenance belongs only to offline rows. A live identity
+        # must not opt out of validation by claiming an offline extractor.
+        return True
     fields = entry.get("fields") or {}
     names = runtime_names(entry)
     if not names and ("runtime_class" in entry or "runtime_full_class" in entry):
@@ -98,11 +106,11 @@ def live_identity_conflict(entry, profile=None):
     if "mID" in (entry.get("invalid_fields") or ()):
         return True
     mid = fields.get("mID")
-    if "mID" in fields and type(mid) is not int:
+    if "mID" in fields and not _java_int(mid):
         return True
     raw = fields.get("raw")
     if isinstance(raw, dict) and "mID" in raw:
-        if type(raw["mID"]) is not int or (mid is not None and mid != raw["mID"]):
+        if not _java_int(raw["mID"]) or (mid is not None and mid != raw["mID"]):
             return True
         mid = raw["mID"]
     ids = fields.get("machineIds")
@@ -117,7 +125,9 @@ def live_identity_conflict(entry, profile=None):
     # which stored a registered label and ID without the optional ID list.
     if not isinstance(label, str):
         return True
-    if label.casefold() not in catalog.exact_names and "machineName" not in fields:
+    if label.casefold() not in catalog.exact_names and not any(
+            name in fields for name in ("machineName", "machineClass", "machineCategory",
+                                        "machineDisplay", "machineDisplayZh", "machineIds")):
         return False
     if mid is None:
         return True
@@ -149,6 +159,23 @@ def live_identity_conflict(entry, profile=None):
     return not registered_identity_ok(label, fields, ids, mid, records)
 
 
+def capture_identity_conflicts(sample, candidates, profile, machine):
+    """Check the JVM's input to selection, including rows rejected by Python.
+
+    A conflicting ID and class can make the class filter discard a tile
+    whose ID still belongs to the requested category. Checking only the
+    retained rows would then incorrectly certify the total for that ID.
+    """
+    from .convert import machine_to_entry, uncertain_runtime_match
+
+    rows = sample.get("machines") or []
+    if len(rows) > len(candidates):
+        candidates = (machine_to_entry(row, protocol=sample.get("probeProtocol")) for row in rows)
+    return sum(live_identity_conflict(entry, profile)
+               or uncertain_runtime_match(entry, machine, profile)
+               for entry in candidates)
+
+
 def legacy_number_unverified(entry, paths=None):
     """Before protocol 20, reflected BigInteger and decimal text shared a wire type.
 
@@ -178,6 +205,10 @@ def position_counts(candidates):
     counts = Counter()
     for entry in candidates:
         key = _entry_key(entry)
+        if key is not None and not valid_live_position(entry):
+            # Keep the claimed position in the duplicate census as well.
+            # A bad chunk must not make another row at that position unique.
+            counts[None] += 1
         counts[key] += 2 if key is not None and entry.get("duplicate_position") else 1
     return counts
 
@@ -196,14 +227,20 @@ def valid_matches(candidates, matches):
     """Keep witnesses at unique, valid positions in the pre-filter sample.
 
     Evaluate identity before --where or --until can hide a conflicting row.
-    An unrelated duplicate or a sampling cap does not invalidate a good hit.
+    A damaged row cannot witness a hit, even on one of its readable fields.
+    Another valid row remains usable despite a duplicate or a sampling cap.
     """
     if not matches:
         return []
     counts = position_counts(candidates)
     counts.pop(None, None)
     return [entry for entry in matches
-            if counts[_entry_key(entry)] == 1 and not live_identity_conflict(entry)]
+            if counts[_entry_key(entry)] == 1 and valid_live_position(entry)
+            and not entry.get("invalid_fields") and not live_identity_conflict(entry)]
+
+
+def _java_int(value):
+    return type(value) is int and -(1 << 31) <= value < (1 << 31)
 
 
 def scoped_sample(sample, dims):
@@ -214,11 +251,19 @@ def scoped_sample(sample, dims):
     # Legacy bridges have no protocol field. New coverage flags, however,
     # require an exact protocol match to interpret the associated readings.
     protocol = sample.get("probeProtocol")
-    if ("probeProtocol" in sample or "classIdExcluded" in sample or "excludedClasses" in sample) and (
-            type(protocol) is not int or protocol != 21):
+    typed = any(key in sample for key in ("probeProtocol", "classIdExcluded", "excludedClasses"))
+    if (typed and (type(protocol) is not int or protocol != 21)
+            or not valid_live_clock(sample)
+            or "count" in sample and (type(sample["count"]) is not int or sample["count"] != len(machines))
+            or "elapsedMs" in sample and (type(sample["elapsedMs"]) is not int or sample["elapsedMs"] < 0)
+            or "classIdExcluded" in sample and type(sample["classIdExcluded"]) is not bool):
+        # Contradictory wire metadata is different from a known sample cap.
+        # Such a frame cannot witness a hit, but the next good frame can.
         return dict(sample, machines=[], count=sample.get("count", len(machines)), protocolConflict=True)
     missing = sample.get("missingDims", [])
-    if not isinstance(missing, list) or any(type(d) is not int for d in missing):
+    failed = sample.get("failedDims", [])
+    if (any(not isinstance(values, list) or any(not _java_int(d) for d in values)
+            for values in (missing, failed)) or set(missing).intersection(failed)):
         # A damaged census cannot establish which row came from a loaded
         # world. Allow a subsequent well-formed frame to satisfy the watch.
         return dict(sample, machines=[], count=sample.get("count", len(machines)), dimensionConflict=True)

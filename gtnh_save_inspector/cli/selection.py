@@ -7,7 +7,8 @@ from collections import Counter
 from pathlib import Path
 
 from .. import services
-from ..core.preview import SHADOWABLE_METADATA, encoded_path, unverified_upgrade_members
+from ..core.equality import value_key
+from ..core.preview import encoded_path, row_selector, unverified_upgrade_members
 from ..core.scope import page_metadata
 from ..filters import parse_filters, payload_path, resolve_field
 from .protocol import _json_text
@@ -56,7 +57,7 @@ def selected_byte_paths(entry, field, label):
         return []
     if field == "fields":
         keys = ()
-    elif field in entry and field not in SHADOWABLE_METADATA:
+    elif row_selector(entry, field):
         return []
     else:
         keys = payload_path(entry, field)
@@ -160,7 +161,7 @@ def _group_hashes(entry, field):
         return {}
     if field == "fields":
         return {"value." + path: digest for path, digest in hashes.items()}
-    if field in entry and field not in SHADOWABLE_METADATA:
+    if row_selector(entry, field):
         return {}
     root = encoded_path(payload_path(entry, field))
     if not root:
@@ -172,8 +173,8 @@ def _group_hashes(entry, field):
 def group_rows(items, field):
     if not field:
         return {}
-    # Typed JSON keys keep true, 1 and "1" distinct. Count unavailable fields
-    # explicitly so grouping never silently drops a machine.
+    # Group by the same reading used for comparisons, retaining the first
+    # sample for display. Count unavailable fields rather than dropping rows.
     counts = Counter()
     values = {}
     for item in items:
@@ -193,11 +194,11 @@ def group_rows(items, field):
         hashes = {} if unknown else _group_hashes(item, field)
         if hashes:
             group["preview_hashes"] = hashes
-        key = (json.dumps(group["value"], sort_keys=True, ensure_ascii=False, default=str),
+        key = (value_key(group["value"]),
                json.dumps(group["byte_paths"]) if paths else "",
                json.dumps(hashes, sort_keys=True), unknown)
         counts[key] += 1
-        values[key] = group
+        values.setdefault(key, group)
     groups = [dict(values[key], count=n)
               for key, n in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))]
     return {"group_by": field, "groups": groups}

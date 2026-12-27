@@ -11,6 +11,22 @@ INVALID_READING = object()
 INTEGER_KINDS = frozenset(("byte", "short", "int", "long", "bigint"))
 NUMERIC_KINDS = INTEGER_KINDS.union(("float", "double"))
 
+# Only public, shared GT readings exposed by the built-in fallback extractors.
+# Unknown machine-specific data and plugin-defined fields have no such schema.
+GENERIC_MACHINES = ("GTMachine", "GTMultiblock")
+GENERIC_KINDS = {
+    **dict.fromkeys(("mID", "progress", "max", "mEfficiency", "mEfficiencyIncrease",
+                     "mPollution", "mRuntime", "powerPanelMaxParallel", "facing"), "int"),
+    **dict.fromkeys(("totalRun", "lastWorkingTick", "idleSinceStop", "mEUT",
+                     "mStoredEnergy", "mStoredSteam"), "long"),
+    **dict.fromkeys(("active", "works", "mWorks", "wasShutdown", "batchMode", "inputSeparation",
+                     "mLockUpgrade", "alwaysMaxParallel", "inputDisabled", "outputDisabled",
+                     "softMallet", "redstone", "muffler"), "bool"),
+    **dict.fromkeys(("owner", "ownerUuid", "voidingMode", "shutdown", "checkRecipe"), "string"),
+    "inventory": "tag", "fluid": "tag", "extra": "tag", "stored": "tag",
+    "redstoneSided": "bytes", "upgrades": "byte", "lastStop": "string",
+}
+
 
 class DecimalReading(dict):
     """Verified protocol-21 number with its original decimal spelling for JSON."""

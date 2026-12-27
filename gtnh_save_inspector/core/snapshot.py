@@ -17,12 +17,13 @@ from typing import List, Optional, Tuple
 from .. import __version__
 from ..dimensions import ambiguous_dimensions, dimension_key, resolve_dim
 from ..machines import validate_offline_machine
-from ..measurements import DecimalReading, difference, offline_gaps, reading
-from .legacy import capture_version, comparison_uncertainty, legacy_folders
+from ..measurements import DecimalReading, difference
+from .equality import same_value as _same_value
+from .legacy import capture_version, comparison_uncertainty, legacy_folders, recorded_booleans
 from ..filters import matches as entry_matches, normalize_measurements, resolve_field
 from .preview import (
     SHADOWABLE_METADATA, ambiguous_path, mask_path as _mask_path, masked_plugin_gaps,
-    note_preview_gaps, preview_changes,
+    note_preview_gaps, preview_changes, row_selector,
 )
 from .scope import Selection, assess_scope, compare_scopes, covers_snapshot_query, query_scope
 from .world import ChunkNeedle, ScanCancelled, WorldSource, ensure_output_target, iter_scan_rows
@@ -59,24 +60,9 @@ def identity_changed(change):
                 change.get("machine_before") != change.get("machine_after"))
 
 
-def _same_value(left, right):
-    """Numeric readings compare by value. JSON booleans are never numbers."""
-    if left is right:
-        return True
-    if isinstance(left, dict):
-        return (isinstance(right, dict) and left.keys() == right.keys()
-                and all(_same_value(value, right[key]) for key, value in left.items()))
-    if isinstance(left, (list, tuple)):
-        return (type(left) is type(right) and len(left) == len(right)
-                and all(_same_value(a, b) for a, b in zip(left, right)))
-    if type(left) in (int, float) and type(right) in (int, float):
-        return reading(left) == reading(right)
-    return (type(left) is bool) == (type(right) is bool) and left == right
-
-
 def _without_paths(value, paths):
     """Copy just the branches being masked, using already resolved keys."""
-    if not isinstance(value, (dict, list)):
+    if not isinstance(value, (dict, list)) or isinstance(value, DecimalReading):
         return value
     result = value.copy()
     for path in paths:
@@ -93,7 +79,7 @@ def _without_paths(value, paths):
                 else:
                     del node[key]
                 break
-            if not isinstance(node[key], (dict, list)):
+            if not isinstance(node[key], (dict, list)) or isinstance(node[key], DecimalReading):
                 break  # an earlier path already masked the parent
             node[key] = node[key].copy()
             node = node[key]
@@ -151,21 +137,37 @@ class _FieldChanges(dict):
         self.entries = entries
 
 
+def _row_selector(name, entries):
+    """An unqualified selector must not grant access to two namespaces."""
+    return any(row_selector(row, name) for row in entries)
+
+
+def _payload_label(name, entries):
+    # Escape the qualifier itself. A real plugin key "fields.x" is selected
+    # with fields.fields.x even when x is not present on either machine.
+    if name.startswith("fields.") or _row_selector(name, entries):
+        return "fields." + name
+    return name
+
+
 def remaining_fields(changes, ignored):
     """Apply the same field masks to diff display and allow-list assertions."""
-    ignored = {key.removeprefix("fields.") for key in ignored}
+    masks = set(ignored)
     if isinstance(changes, _FieldChanges):
         sources = changes.sources
         entries = changes.entries
     else:
         entries = ()
-        sources = tuple({key: item.get(side) for key, item in changes.items()}
+        sources = tuple({key.removeprefix("fields."): item.get(side)
+                         for key, item in changes.items() if not item.get("row_metadata")}
                         for side in ("before", "after"))
+    ignored = {key.removeprefix("fields.") for key in masks
+               if key.startswith("fields.") or not _row_selector(key, entries)}
     nested = {}
     for key in ignored:
         if "." not in key and "[" not in key:
             continue
-        alias = changes.get(key, {}).get("alias_of")
+        alias = changes.get(_payload_label(key, entries), {}).get("alias_of")
         if alias:
             nested.setdefault(alias, []).append((key[len(alias) + 1:],))
             continue
@@ -177,7 +179,12 @@ def remaining_fields(changes, ignored):
             if len(path) > 1 and not any(ambiguous_path(entry, path, mask=True) for entry in entries):
                 nested.setdefault(path[0], []).append(path[1:])
     result = _FieldChanges({}, sources, entries)
-    for name, values in changes.items():
+    for label, values in changes.items():
+        if values.get("row_metadata"):
+            if label not in masks:
+                result[label] = values
+            continue
+        name = label.removeprefix("fields.")
         # Synthetic report labels can also be actual hidden NBT names.
         # Only a resolved data selector may authorize an evidence change.
         if (("preview_masks" not in values and name in ignored) or values.get("alias_of") in ignored
@@ -189,7 +196,7 @@ def remaining_fields(changes, ignored):
             if _same_value(old, new):
                 continue
             values = dict(values, before=old, after=new)
-        result[name] = values
+        result[label] = values
     return result
 
 
@@ -356,8 +363,8 @@ def _restore_integer_paths(payload, *, roots=SNAPSHOT_INTEGER_ROOTS, label="snap
         parent[key] = number
 
 
-def load_json(path: str):
-    """Read a JSON document without losing a duplicate key or rounding a number."""
+def json_read_options(path):
+    """Decode saved files and live frames with identical key and number checks."""
     def unique_object(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -375,14 +382,18 @@ def load_json(path: str):
             raise ValueError("%s contains a JSON number that would lose precision: %s" % (path, text))
         return value
 
+    return dict(parse_constant=finite_number, parse_float=finite_number, object_pairs_hook=unique_object)
+
+
+def load_json(path: str):
+    """Read a JSON document without losing a duplicate key or rounding a number."""
     with open(path, "rb") as probe:
         gzipped = probe.read(2) == b"\x1f\x8b"
     opener = gzip.open if gzipped else open
     # Binary input lets json.load recognize UTF-8 BOM and Windows PowerShell
     # UTF-16 redirects as well as the native UTF-8 snapshot writer.
     with opener(path, "rb") as handle:
-        return json.load(handle, parse_constant=finite_number, parse_float=finite_number,
-                         object_pairs_hook=unique_object)
+        return json.load(handle, **json_read_options(path))
 
 
 def load(path: str) -> dict:
@@ -520,7 +531,8 @@ def assess_snapshot(payload):
                         version=payload.get("tool_version"), payload=payload)
 
 
-def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True, masks=()) -> dict:
+def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy=True,
+         masks=(), ignored=()) -> dict:
     """Compare two snapshots and return a list of changes per machine field.
 
     Existing in-memory callers (including consecutive JVM samples) pass two
@@ -563,7 +575,7 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
     versions = tuple(capture_version(meta.get("scope"), data.get("tool_version"))
                      for meta, data in ((a_meta, a), (b_meta, b)))
     comparison = compare_scopes(
-        a_meta, b_meta, counts=(len(a_entries), len(b_entries)),
+        a_meta, b_meta, counts=(len(a_entries), len(b_entries)), selected=len(keys), machine=machine,
         rows=(a_entries, b_entries), versions=versions, payloads=(a, b),
         one_sided=any(key not in amap or key not in bmap for key in keys),
         duplicates={"a": len(a_duplicates), "b": len(b_duplicates)},
@@ -574,13 +586,17 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
         # Within the same old writer and channel, different stored values
         # are proof of a change. Across --out and stdout even that was lost.
         same_writer = versions[0] == versions[1] and ("page" in a) == ("page" in b)
+        flags = set()
         for rows, other, version, meta in ((amap, bmap, versions[0], a_meta),
                                            (bmap, amap, versions[1], b_meta)):
+            flags.update(recorded_booleans(rows, keys, version, meta["scope"]))
             reason = comparison_uncertainty(keys, rows, version, meta["scope"],
                                             peers=other if same_writer else None)
             if reason and reason not in reasons:
                 comparison["status"] = "partial"
                 reasons.append(reason)
+        if flags:
+            comparison["legacy_boolean_fields"] = sorted(flags)
     if machine and comparison["status"] == "comparable":
         if not all(covers_snapshot_query(query_scope(meta["scope"], rows, version), machine, (), (),
                                          spatial=False, found=bool(keys))
@@ -679,10 +695,27 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
                     values["alias_of"] = parent
                     break
                 parent = parent.rpartition(".")[0]
+        # Preserve both values when a plugin and the row share a key. The
+        # qualified selector names the payload, never the row metadata.
+        entries = (before, after)
+        qualified = any(name.startswith("fields.") or _row_selector(name, entries)
+                        for name in field_changes)
+        if qualified:
+            field_changes = {_payload_label(name, entries): values for name, values in field_changes.items()}
         old_dirty = before.get("chunk_modified")
         new_dirty = after.get("chunk_modified")
-        if old_dirty is not None and new_dirty is not None and old_dirty != new_dirty:
-            field_changes["chunk_modified"] = {"before": old_dirty, "after": new_dirty, "delta": None}
+        if type(old_dirty) is bool and type(new_dirty) is bool:
+            if old_dirty != new_dirty:
+                field_changes["chunk_modified"] = {"before": old_dirty, "after": new_dirty, "delta": None,
+                                                   "row_metadata": True}
+        elif (old_dirty is not None or new_dirty is not None) and "chunk_modified" not in ignored:
+            # --allow-field still counts changes toward --max-changes. Only
+            # --ignore can remove this unavailable measurement from the count.
+            comparison["unobserved_fields"] += 1
+            if comparison["status"] == "comparable":
+                comparison["status"] = "partial"
+            if "unverified_chunk_modified" not in reasons:
+                reasons.append("unverified_chunk_modified")
         old_id, new_id = machine_id(before), machine_id(after)
         id_changed = old_id is not None and new_id is not None and old_id != new_id
         old_class, new_class = before.get("runtime_full_class"), after.get("runtime_full_class")
@@ -703,10 +736,10 @@ def diff(a: dict, b: dict, *, machine=None, allow_partial=False, preserve_legacy
                 record.update(selection_changed=True, matched_before=left, matched_after=right)
             # Unchanged literal keys and legacy preview order can affect
             # the meaning of a mask even when only one subtree changed.
-            if any(isinstance(value[side], (dict, list)) for value in field_changes.values()
-                   for side in ("before", "after")):
+            if qualified or any("preview_masks" in value or isinstance(value[side], (dict, list))
+                                for value in field_changes.values() for side in ("before", "after")):
                 field_changes = _FieldChanges(field_changes, (before_fields, after_fields),
-                                              (before, after))
+                                              entries)
             record["fields"] = field_changes
             if masks and not machine_changed and key not in membership_changes:
                 gaps = masked_plugin_gaps(before, after, masks)
@@ -805,7 +838,7 @@ class _SelectorExceptions:
                 "custom_aliases": self.custom_aliases or pending.custom_aliases}
 
 
-def remember_selector(entry, te, machine, extractor):
+def remember_selector(entry, te, machine, extractor, profile=None):
     """Retain selector input which the extractor's normalized fields can lose."""
     from ..machines import invalid_gt_id, registry
     if extractor is not None and not getattr(extractor, "builtin", False):
@@ -824,9 +857,9 @@ def remember_selector(entry, te, machine, extractor):
             source["machineCategory"] = machine.category
         entry["source_identity"] = source
     else:
-        gaps = offline_gaps(entry["fields"])
-        if gaps:
-            entry["invalid_fields"] = sorted(gaps.union(entry.get("invalid_fields", ())))
+        from .observations import validate_entry
+
+        validate_entry(entry, profile=profile, machine=machine)
         if machine is not None and machine.label in registry().ambiguous_classes:
             entry["fields"]["machineClass"] = machine.class_name
         alias = _legacy_alias(te)
@@ -1034,6 +1067,10 @@ def collect(
         elif bounds is not None:
             valid = _valid_position(dim, (te.get("x"), te.get("y"), te.get("z")))
         if not target:
+            # A selector or a missing extractor can hide the row before
+            # Selection.observe sees it. Record this unresolved identity here.
+            if report is not None and invalid_gt_id(te):
+                selection.invalid_fields.add("mID")
             if report is not None and extractor is not None:
                 (pending_exceptions if replayable else exceptions).observe(te, machine, profile)
             return None
@@ -1047,7 +1084,7 @@ def collect(
         fields = preserve_machine_identity(fields, te, machine, extractor)
         entry = make_entry(dim, (chunk_x, chunk_z), (te.get("x"), te.get("y"), te.get("z")),
                            label, fields)
-        remember_selector(entry, te, machine, extractor)
+        remember_selector(entry, te, machine, extractor, profile)
         if report is not None:
             (provisional if replayable else selection).observe(entry)
         if filter_rules and not entry_matches(entry, filter_rules):
@@ -1062,10 +1099,6 @@ def collect(
             selected = bounds is None or possibly_inside(te)
             if not selected and not detecting:
                 continue
-            if selected and invalid_gt_id(te):
-                # The ID filter itself can hide this row. Preserve the gap
-                # even if no extractor accepts the malformed entity.
-                selection.invalid_fields.add("mID")
             machine, profile = resolve_machine(te, vote=can_vote)
             candidate = detecting and type(te.get("mID")) is int and gt_identity(te)
             if candidate:

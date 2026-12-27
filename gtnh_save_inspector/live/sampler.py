@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from ..core.snapshot import json_read_options
+
 
 def _damaged_record(line, session):
     # The agent puts the session tag first. Only attribute damaged bytes to
@@ -22,6 +24,7 @@ def _damaged_record(line, session):
 
 def _records(path, offset, final, session, *, deadline_reached=False, limit=None):
     """Stream one poll's backlog, including offsets for skipped records."""
+    options = json_read_options(path)
     with Path(path).open("rb") as handle:
         # A busy writer must not prevent the next timeout/liveness check.
         end = handle.seek(0, 2)
@@ -40,8 +43,10 @@ def _records(path, offset, final, session, *, deadline_reached=False, limit=None
                 break
             offset += len(line)
             try:
-                sample = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Never let a repeated key, non-finite number or lossy
+                # conversion become a hit before snapshot validation runs.
+                sample = json.loads(line, **options)
+            except (ValueError, RecursionError):
                 yield offset, _damaged_record(line, session)
                 continue
             if not isinstance(sample, dict) or (
@@ -119,6 +124,7 @@ def _follow(target, max_machine_samples, offset, session, is_alive, deadline, cu
             window_ms, boundary):
     seen_machines = 0
     first_stamp = None
+    last_elapsed = None
     while True:
         exited = is_alive is not None and not is_alive()
         limit = boundary()
@@ -137,15 +143,23 @@ def _follow(target, max_machine_samples, offset, session, is_alive, deadline, cu
                 # A slow attach helper can leave multiple records queued before
                 # this generator starts. Protocol 18 uses the agent's monotonic
                 # elapsed time. Older agents provide only host timestamps.
+                elapsed = sample.get("elapsedMs")
                 if window_ms and sample.get("status") not in ("stopped", "done"):
                     if first_stamp is None and type(stamp) is int:
                         first_stamp = stamp
-                    elapsed = sample.get("elapsedMs")
                     if type(elapsed) is int:
                         if elapsed > window_ms:
                             return
                     elif type(stamp) is int and stamp - first_stamp > window_ms:
                         return
+                # Only machine frames advance the session's monotonic clock.
+                # Keep the high-water mark after a replay. Wall time and tick
+                # can repeat legitimately, especially with older agents.
+                if "machines" in sample and type(elapsed) is int and elapsed >= 0:
+                    if last_elapsed is not None and elapsed <= last_elapsed:
+                        sample = dict(sample, machines=[], protocolConflict=True)
+                    else:
+                        last_elapsed = elapsed
                 yield sample
                 if "machines" in sample:
                     seen_machines += 1
